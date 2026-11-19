@@ -10,7 +10,11 @@ from tennis_analytics.court.geometry import (
     court_markings,
     sample_segment,
 )
-from tennis_analytics.court.homography import court_to_image, line_from_points
+from tennis_analytics.court.homography import (
+    court_to_image,
+    line_from_points,
+    quadrilateral_homography,
+)
 from tennis_analytics.court.lines import (
     InfiniteLine,
     cluster_collinear,
@@ -106,6 +110,30 @@ def _corner_error(result_H: np.ndarray, true_H: np.ndarray) -> np.ndarray:
     return np.linalg.norm(got - want, axis=1)
 
 
+# A pinhole camera behind the near baseline, used to place lines that are not
+# on the ground plane (the net strap hangs above it) where a real lens would
+# put them.
+_CAMERA_BACK_M = 18.5
+_CAMERA_HEIGHT_M = 6.0
+_CAMERA_TILT_RAD = np.radians(25.0)
+_CAMERA_F_PX = 1500.0
+_CAMERA_C_PX = (960.0, 540.0)
+
+
+def _pinhole_project(points_xyz_m: np.ndarray) -> np.ndarray:
+    """Project world points ``(x, y, z)`` in metres to image pixels."""
+    x = points_xyz_m[:, 0]
+    y = points_xyz_m[:, 1]
+    z = points_xyz_m[:, 2]
+    dy = y + _CAMERA_BACK_M
+    dz = z - _CAMERA_HEIGHT_M
+    depth = dy * np.cos(_CAMERA_TILT_RAD) - dz * np.sin(_CAMERA_TILT_RAD)
+    down = -dy * np.sin(_CAMERA_TILT_RAD) - dz * np.cos(_CAMERA_TILT_RAD)
+    u = _CAMERA_F_PX * x / depth + _CAMERA_C_PX[0]
+    v = _CAMERA_F_PX * down / depth + _CAMERA_C_PX[1]
+    return np.stack([u, v], axis=1)
+
+
 def _template_pairs(H: np.ndarray):
     pairs = []
     for court_line in court_markings()[:4]:
@@ -172,12 +200,41 @@ def test_fit_recovers_full_court_when_near_service_line_is_missing_but_far_lines
     assert float(np.max(error)) < 5.0
 
 
+def test_fit_ignores_a_stadium_fence_and_a_raised_net_strap() -> None:
+    """Fence paint and the elevated net band must not shorten or shift the court.
+
+    On the tournament footage the net's white strap hangs 1.07 m above the
+    ground, so in a 4K frame it sits about 110 px higher than the ground line
+    under it, and the stadium fence adds a bright horizontal far above the far
+    baseline. The penalty that scored strong horizontals punished the true
+    court - neither line is a ground marking it can explain - and rewarded
+    candidates that ran their template through the fence instead.
+    """
+    corners_px = _pinhole_project(np.column_stack([CORNERS_M, np.zeros(len(CORNERS_M))]))
+    H = quadrilateral_homography(CORNERS_M, corners_px)
+    mask = _render_mask(H)
+    # The net's white band: past both doubles sidelines on the court centre
+    # line, hanging 1.07 m above the ground plane.
+    strap = _pinhole_project(np.array([[-6.4, 0.0, 1.07], [6.4, 0.0, 1.07]]))
+    cv2.line(mask, tuple(np.round(strap[0]).astype(int)), tuple(np.round(strap[1]).astype(int)), 255, 8)
+    # A bright fence edge a few metres behind the far baseline, long enough to
+    # be one of the heaviest horizontals detected, well above it in the image.
+    fence = _pinhole_project(np.array([[-25.0, 18.0, 0.0], [25.0, 18.0, 0.0]]))
+    cv2.line(mask, tuple(np.round(fence[0]).astype(int)), tuple(np.round(fence[1]).astype(int)), 255, 5)
+
+    result = fit_court(_lines_from(mask), mask)
+    assert result is not None
+    error = _corner_error(result.H, H)
+    assert float(np.median(error)) < 5.0
+    assert float(np.max(error)) < 10.0
+
+
 def test_extract_keypoints_classifies_visible_occluded_and_out_of_frame() -> None:
     """Every one of the 14 intersections is reported with a truthful status."""
     H = sample_camera_H()
     mask = _render_mask(H)
     # A player standing on the near T erases the white under centre_near.
-    pt = np.round(court_to_image(H, np.array([[0.0, -5.485]]))[0]).astype(int)
+    pt = np.round(court_to_image(H, np.array([[0.0, -6.40]]))[0]).astype(int)
     cv2.circle(mask, (int(pt[0]), int(pt[1])), 15, 0, -1)
 
     keypoints = extract_keypoints(H, mask)
@@ -194,7 +251,7 @@ def test_extract_keypoints_classifies_visible_occluded_and_out_of_frame() -> Non
     assert by_name["baseline_near_right"].status == "out_of_frame"
     for kp in keypoints:
         assert np.all(np.isfinite(np.asarray(kp.image_xy_px, dtype=float)))
-    assert by_name["centre_near"].court_xy_m == pytest.approx((0.0, -5.485))
+    assert by_name["centre_near"].court_xy_m == pytest.approx((0.0, -6.40))
 
 
 def test_fit_recovers_radial_distortion_k1() -> None:

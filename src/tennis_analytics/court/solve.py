@@ -70,8 +70,10 @@ MIN_AREA_FRACTION = 0.02
 EVIDENCE_SAMPLES = 40
 REFINE_SAMPLES = 40
 # Longest lines carry the most trustworthy angles, and bounding the pool keeps
-# the candidate search (pairs of pairs of template assignments) fast.
-MAX_CANDIDATE_LINES_PER_FAMILY = 8
+# the candidate search (pairs of pairs of template assignments) fast. At 4K a
+# stadium holds more bright slanted edges than a small hall, and a pool that
+# drops a true court line to keep a few short ones loses the court outright.
+MAX_CANDIDATE_LINES_PER_FAMILY = 12
 
 # Lines trusted enough to be part of the final least-squares fit. They are the
 # full painted width of the court, so each one fixes either the width or the
@@ -95,12 +97,15 @@ HORIZONTAL_MARKING_NAMES = ("baseline_near", "service_near", "service_far", "bas
 # Template pairs the two selected image horizontals may be, in image order
 # (lower, upper). Fixing the pair to (baseline_near, service_near) shortens
 # the court whenever the near service line is hidden or the net is mistaken
-# for it, so several assignments compete on evidence instead.
+# for it, so several assignments compete on evidence instead. Seeding from the
+# two service lines is not offered: it fixes no line at the near end, so it
+# floats the whole court upward, and on the sample2 frames it was the false
+# winner the evidence check had to fight rather than an alternative that ever
+# describes the court honestly.
 HORIZONTAL_ASSIGNMENTS = (
     ("baseline_near", "service_near"),
     ("baseline_near", "service_far"),
     ("baseline_near", "baseline_far"),
-    ("service_near", "service_far"),
 )
 # Template pair for the two slanted lines: the doubles side lines. The outer
 # most lengthwise lines of a cropped court could in principle be the singles
@@ -108,21 +113,13 @@ HORIZONTAL_ASSIGNMENTS = (
 # evidence check - its two interior strokes land on the singles template and
 # the interior evidence gate has nothing left to object to.
 VERTICAL_ASSIGNMENTS = (("sideline_left", "sideline_right"),)
-# A candidate must reproduce the held-out interior lines, and its score grows
-# with how many horizontal markings it confirms, so a full-length court that
-# matches three or four horizontals always beats a shortened court whose far
-# baseline sits on the net or on the far service line.
+# A candidate must reproduce the held-out interior lines, and its score sums
+# the support of all nine markings with the horizontals counted once more, so
+# a full-length court that matches three or four horizontals always beats a
+# shortened court whose far baseline sits on the net or on the far service
+# line.
 EVIDENCE_MIN_SUPPORT = 0.40
 SUPPORTED_LINE_SUPPORT = 0.50
-SUPPORTED_HORIZONTAL_BONUS = 0.15
-# A detected horizontal line this close to the longest one spans a court-scale
-# feature - a baseline, a service line, the net's band - and a candidate must
-# account for it. Each unexplained line costs more than the horizontal bonus
-# buys, so a court that hides its contradictions (a fit whose baseline_near
-# runs through empty pixels below the frame while the true near baseline is
-# still visible) can never outrank one that explains the frame.
-MIN_STRONG_HORIZONTAL_WEIGHT_FRACTION = 0.5
-UNEXPLAINED_LINE_PENALTY = 0.4
 KEYPOINT_PROBE_RADIUS_PX = 6.0
 # Refining nine parameters (eight corners plus k1) against four lines can fit
 # noise, so the distortion takes part only with five or more associated lines,
@@ -156,12 +153,6 @@ _COURT_CORNERS = np.array(
     ],
     dtype=float,
 )
-
-# Where the net crosses the ground plane. It is not a painted marking and never
-# takes part in a fit, but its white band is a real court-scale horizontal
-# line, so it excuses such a line in the frame instead of dooming every
-# candidate that sees it. The span runs a little past the doubles sidelines.
-_NET_MARKING = CourtLine("net", (-6.4, 0.0), (6.4, 0.0))
 
 
 @dataclass(frozen=True)
@@ -342,118 +333,40 @@ def _is_plausible(H: np.ndarray, image_shape: tuple[int, int]) -> bool:
     return area >= MIN_AREA_FRACTION * width * height
 
 
-def _line_v_at(line: InfiniteLine, u: float) -> float:
-    """Return the image ``v`` where a near-horizontal line crosses ``u``."""
-    if abs(line.normal[1]) < 1e-9:
-        return float("inf")
-    return float(-(line.normal[0] * u + line.offset) / line.normal[1])
-
-
-def _strong_explanatory_horizontals(
-    lines: Sequence[InfiniteLine],
-    image_shape: tuple[int, int],
-) -> list[InfiniteLine]:
-    """Return detected horizontal lines long enough that a court must explain them."""
-    height, width = image_shape
-    horizontals = [line for line in lines if line_angle_from_horizontal(line) <= HORIZONTAL_TOL_DEG]
-    if not horizontals:
-        return []
-    max_weight = max(line.weight for line in horizontals)
-    strong: list[InfiniteLine] = []
-    for line in horizontals:
-        if line.weight < MIN_STRONG_HORIZONTAL_WEIGHT_FRACTION * max_weight:
-            continue
-        v_centre = _line_v_at(line, width / 2.0)
-        if 0.0 <= v_centre < height:
-            strong.append(line)
-    return strong
-
-
-def _marking_sample_points(H: np.ndarray, image_shape: tuple[int, int]) -> dict[str, np.ndarray]:
-    """Return each template line and the net, projected, with enough samples inside."""
-    samples: dict[str, np.ndarray] = {}
-    for marking in list(court_markings()) + [_NET_MARKING]:
-        points = _visible_samples(H, marking, EVIDENCE_SAMPLES, image_shape=image_shape)
-        if points is None:
-            continue
-        finite = points[np.all(np.isfinite(points), axis=1)]
-        if finite.shape[0] >= 12:
-            samples[marking.name] = finite
-    return samples
-
-
-def _unexplained_line_penalty(
-    H: np.ndarray,
-    observed_lines: Sequence[InfiniteLine],
-    tolerance_px: float,
-    image_shape: tuple[int, int],
-) -> float:
-    """Penalty for court-scale white lines the candidate leaves unexplained.
-
-    Every strong horizontal white line inside the image must sit within
-    ``tolerance_px`` of some projected marking - or of the net, the one
-    court-scale line that is white without being painted on the ground. A
-    shortened court keeps its contradictions invisible by projecting them
-    off-frame, but the white pixels they contradict stay in view, and this is
-    where those candidates pay for it.
-    """
-    if not observed_lines:
-        return 0.0
-    samples = list(_marking_sample_points(H, image_shape).values())
-    penalty = 0.0
-    for observed in observed_lines:
-        coefficients = np.array([observed.normal[0], observed.normal[1], observed.offset])
-        explained = any(
-            float(np.median(np.abs(points @ coefficients[:2] + coefficients[2]))) < tolerance_px
-            for points in samples
-        )
-        if not explained:
-            penalty += UNEXPLAINED_LINE_PENALTY
-    return penalty
-
-
 def _score_candidate(
     H: np.ndarray,
     distance: np.ndarray,
     tolerance_px: float,
-    observed_lines: Sequence[InfiniteLine],
 ) -> tuple[float, int] | None:
     """Score a seed homography against every painted marking of the court.
 
     The three held-out interior lines gate the candidate: they were not part of
     the seed, so they catch a fit that lands its own four lines on white
-    pixels yet misplaces everything else. The score then rewards the mean
-    support across every marking that projects inside the image, plus a bonus
-    per horizontal marking confirmed on white pixels, minus a penalty for any
-    court-scale white line the candidate cannot explain. The bonus rejects a
-    shortened court whose far baseline sits on the net or on the far service
-    line; the penalty rejects one that hides its own contradictions off-frame.
+    pixels yet misplaces everything else. The score then sums the support of
+    all nine markings, counting the four horizontal markings once more, and a
+    marking that leaves the frame supports nothing - a candidate cannot win by
+    hiding its contradictions off-frame. A full-length court whose horizontals
+    sit on paint therefore outscores a shortened one, and white lines the
+    court does not own - a stadium fence, the net band hanging above the
+    ground - take no part in the score at all.
 
     Returns ``(score, horizontal_markings_on_white_pixels)``, the latter being
     a lower bound on the final ``inlier_lines``.
     """
-    supports: dict[str, float | None] = {}
-    for name in EVIDENCE_NAMES:
-        evidence = _line_evidence(H, _markings_by_name()[name], distance, tolerance_px)
-        supports[name] = None if evidence is None else evidence[0]
-    interior = [supports[name] for name in EVIDENCE_NAMES if supports[name] is not None]
+    supports: dict[str, float] = {}
+    interior: list[float] = []
+    for marking in court_markings():
+        evidence = _line_evidence(H, marking, distance, tolerance_px)
+        if evidence is not None and marking.name in EVIDENCE_NAMES:
+            interior.append(evidence[0])
+        supports[marking.name] = 0.0 if evidence is None else evidence[0]
     if not interior or float(np.mean(interior)) < EVIDENCE_MIN_SUPPORT:
         return None
-    for marking in court_markings():
-        if marking.name in supports:
-            continue
-        evidence = _line_evidence(H, marking, distance, tolerance_px)
-        supports[marking.name] = None if evidence is None else evidence[0]
-    visible = [fraction for fraction in supports.values() if fraction is not None]
-    if not visible:
-        return None
+    horizontal_supports = [supports[name] for name in HORIZONTAL_MARKING_NAMES]
     supported_horizontals = sum(
-        1
-        for name in HORIZONTAL_MARKING_NAMES
-        if supports[name] is not None and supports[name] >= SUPPORTED_LINE_SUPPORT
+        1 for fraction in horizontal_supports if fraction >= SUPPORTED_LINE_SUPPORT
     )
-    penalty = _unexplained_line_penalty(H, observed_lines, tolerance_px, distance.shape)
-    score = float(np.mean(visible)) + SUPPORTED_HORIZONTAL_BONUS * supported_horizontals - penalty
+    score = float(sum(supports.values())) + 0.5 * float(sum(horizontal_supports))
     return score, supported_horizontals
 
 
@@ -827,7 +740,6 @@ def fit_court(
 
     distance = _distance_map(mask)
     markings = _markings_by_name()
-    strong_horizontals = _strong_explanatory_horizontals(lines, mask.shape[:2])
 
     best: tuple[float, np.ndarray, list[tuple[CourtLine, InfiniteLine]], int] | None = None
     for near, upper in permutations(horizontal, 2):
@@ -851,7 +763,7 @@ def fit_court(
                         continue
                     if not _corner_order_is_valid(H) or not _is_plausible(H, mask.shape):
                         continue
-                    scored = _score_candidate(H, distance, tol_px, strong_horizontals)
+                    scored = _score_candidate(H, distance, tol_px)
                     if scored is None:
                         continue
                     score, supported_horizontals = scored
@@ -866,6 +778,10 @@ def fit_court(
     k1 = 0.0
     if len(strong) > len(seed):
         H, k1 = _refine(H, associated, distance, n_samples)
+    # The inlier floor is the fit's consensus set, RANSAC-style: the seed
+    # lines are detected white that the homography explains by construction,
+    # so they count even where segment sampling underreports them; a
+    # refinement may only raise the floor to the full associated set.
     inlier_floor = max(len(seed), supported_horizontals)
     if len(strong) > len(seed):
         inlier_floor = max(inlier_floor, len(associated))
