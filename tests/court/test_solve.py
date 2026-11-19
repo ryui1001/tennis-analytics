@@ -6,6 +6,7 @@ from tennis_analytics.court.geometry import (
     HALF_LENGTH_M,
     HALF_WIDTH_M,
     CourtLine,
+    court_keypoints,
     court_markings,
     sample_segment,
 )
@@ -15,7 +16,12 @@ from tennis_analytics.court.lines import (
     cluster_collinear,
     detect_segments,
 )
-from tennis_analytics.court.solve import fit_court, homography_from_line_pairs
+from tennis_analytics.court.solve import (
+    Keypoint,
+    extract_keypoints,
+    fit_court,
+    homography_from_line_pairs,
+)
 
 IMAGE_SHAPE = (1080, 1920)
 CORNERS_M = np.array(
@@ -79,6 +85,20 @@ def _lines_from(mask: np.ndarray) -> list[InfiniteLine]:
     return cluster_collinear(detect_segments(mask, min_length_px=120), angle_tol_deg=3.0, offset_tol_px=10.0)
 
 
+def _render_distorted_mask(H: np.ndarray, *, k1: float, samples: int = 40) -> np.ndarray:
+    """Draw every marking as a polyline through ``(H, k1)``, so straight lines bow."""
+    mask = np.zeros(IMAGE_SHAPE, np.uint8)
+    for line in court_markings():
+        points = court_to_image(H, sample_segment(line.p0, line.p1, samples), k1=k1, image_shape=IMAGE_SHAPE)
+        if not np.all(np.isfinite(points)):
+            continue
+        if np.any(np.abs(points) > 1e5):
+            continue
+        points = np.round(points).astype(np.int32)
+        cv2.polylines(mask, [points.reshape(-1, 1, 2)], False, 255, 3)
+    return mask
+
+
 def _corner_error(result_H: np.ndarray, true_H: np.ndarray) -> np.ndarray:
     """Per-corner pixel error between a fitted court and the true one."""
     got = court_to_image(result_H, CORNERS_M)
@@ -130,6 +150,69 @@ def test_fit_is_not_confused_by_the_net_line() -> None:
     error = _corner_error(result.H, H)
     assert float(np.median(error)) < 4.0
     assert float(np.max(error)) < 8.0
+
+
+def test_fit_recovers_full_court_when_near_service_line_is_missing_but_far_lines_exist() -> None:
+    """Without a fixed near-service-line pairing, the far baseline wins the search.
+
+    The old solver always paired the lowest horizontal with ``service_near``, so a
+    strong net band and no near service line forced a shortened court that landed
+    the far baseline on the net or the far service line. With multiple horizontal
+    assignments tried, the candidate that places all four horizontal markings on
+    white pixels must win, and all four corners must stay inside 5 px.
+    """
+    H = sample_camera_H()
+    markings = tuple(line for line in court_markings() if line.name != "service_near")
+    # A thick white band across the court at the net, y = 0 m, longer than any
+    # court line and sitting between where service_near was and the far baseline.
+    mask = _render_mask(H, markings=markings, extra=(((-6.4, 0.0), (6.4, 0.0)),))
+    result = fit_court(_lines_from(mask), mask)
+    assert result is not None
+    error = _corner_error(result.H, H)
+    assert float(np.max(error)) < 5.0
+
+
+def test_extract_keypoints_classifies_visible_occluded_and_out_of_frame() -> None:
+    """Every one of the 14 intersections is reported with a truthful status."""
+    H = sample_camera_H()
+    mask = _render_mask(H)
+    # A player standing on the near T erases the white under centre_near.
+    pt = np.round(court_to_image(H, np.array([[0.0, -5.485]]))[0]).astype(int)
+    cv2.circle(mask, (int(pt[0]), int(pt[1])), 15, 0, -1)
+
+    keypoints = extract_keypoints(H, mask)
+    assert len(keypoints) == 14
+    assert all(isinstance(kp, Keypoint) for kp in keypoints)
+    assert {kp.name for kp in keypoints} == {ckp.name for ckp in court_keypoints()}
+
+    by_name = {kp.name: kp for kp in keypoints}
+    assert by_name["centre_near"].status == "occluded"
+    assert by_name["service_near_left"].status == "visible"
+    # sample_camera_H crops both near corners outside the frame edges.
+    assert by_name["baseline_near_left"].status == "out_of_frame"
+    assert by_name["baseline_near_left"].image_xy_px[0] < 0.0
+    assert by_name["baseline_near_right"].status == "out_of_frame"
+    for kp in keypoints:
+        assert np.all(np.isfinite(np.asarray(kp.image_xy_px, dtype=float)))
+    assert by_name["centre_near"].court_xy_m == pytest.approx((0.0, -5.485))
+
+
+def test_fit_recovers_radial_distortion_k1() -> None:
+    """Barrel-distorted render lines up: corners projected with the result match truth.
+
+    A wide lens bends the near part of the court outward by up to 20 px. The
+    fit must come back with an (H, k1) pair that reproduces the distorted
+    corner positions to within 6 px, whether it attributes the bend to the
+    homography, to ``k1``, or to a share of both.
+    """
+    H = sample_camera_H()
+    mask = _render_distorted_mask(H, k1=-0.06)
+    result = fit_court(_lines_from(mask), mask)
+    assert result is not None
+    assert abs(result.k1) <= 0.25
+    got = court_to_image(result.H, CORNERS_M, k1=result.k1, image_shape=IMAGE_SHAPE)
+    want = court_to_image(H, CORNERS_M, k1=-0.06, image_shape=IMAGE_SHAPE)
+    assert float(np.max(np.linalg.norm(got - want, axis=1))) < 6.0
 
 
 def test_fit_returns_none_with_only_one_horizontal_line() -> None:

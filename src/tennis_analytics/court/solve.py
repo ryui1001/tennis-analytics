@@ -13,12 +13,19 @@ What holds instead is a weaker, reliable structure:
 * the lines along the court (side lines) are not, and the outermost two of
   them on either side of the near baseline are the doubles side lines.
 
-So a fit is built from the near baseline, the near service line and the two
-doubles side lines, and it is then *checked* against markings it was not built
-from: the two singles side lines and the centre service line. Those are long,
-sharp, in the near half of the image, and they constrain the far end because
-they run the whole length of the court. A homography that lands four lines on
-white pixels but puts the singles lines in the wrong place is rejected.
+A fit is seeded from a pair of horizontal lines and a pair of slanted ones.
+The two horizontals seen in the image cannot be trusted to be the near
+baseline and the near service line - a service line may be hidden, and the
+net's white band looks like any other cross line - so every pair is tried
+against several template assignments. Each candidate is then *checked*
+against all nine painted markings, not only the four lines it was built
+from: a homography that lands four lines on white pixels but puts the
+singles lines or the far markings in the wrong place is rejected, and a
+court that matches three or four horizontal markings always outscores a
+shortened one. The winning fit is refined against every long line it can
+associate with, jointly with one radial distortion coefficient ``k1``, and
+the 14 court intersections are projected and labelled visible, occluded or
+out of frame.
 """
 
 from collections.abc import Sequence
@@ -33,6 +40,7 @@ from tennis_analytics.court.geometry import (
     HALF_LENGTH_M,
     HALF_WIDTH_M,
     CourtLine,
+    court_keypoints,
     court_markings,
     sample_segment,
 )
@@ -50,7 +58,7 @@ from tennis_analytics.court.vanishing import line_intersection
 
 HORIZONTAL_TOL_DEG = 8.0
 SUPPORT_TOLERANCE_PX = 6.0
-ASSOCIATION_TOLERANCE_PX = 5.0
+ASSOCIATION_TOLERANCE_PX = 15.0
 MIN_NEAR_WIDTH_FRACTION = 0.20
 MIN_FAR_WIDTH_FRACTION = 0.03
 # Perspective must not run backwards: seen from behind a baseline, the near end
@@ -61,6 +69,9 @@ MIN_NEAR_TO_FAR_RATIO = 1.02
 MIN_AREA_FRACTION = 0.02
 EVIDENCE_SAMPLES = 40
 REFINE_SAMPLES = 40
+# Longest lines carry the most trustworthy angles, and bounding the pool keeps
+# the candidate search (pairs of pairs of template assignments) fast.
+MAX_CANDIDATE_LINES_PER_FAMILY = 8
 
 # Lines trusted enough to be part of the final least-squares fit. They are the
 # full painted width of the court, so each one fixes either the width or the
@@ -73,8 +84,68 @@ STRONG_LINE_NAMES = (
     "sideline_left",
     "sideline_right",
 )
+# Strong lines plus the two full-length singles lines: the long markings an
+# association pass may match. centre_service is short and interior, so it only
+# ever checks a fit, never moves it.
+FIT_LINE_NAMES = STRONG_LINE_NAMES + ("singles_left", "singles_right")
 # Markings deliberately left out of the fit and used only to test it.
 EVIDENCE_NAMES = ("singles_left", "singles_right", "centre_service")
+HORIZONTAL_MARKING_NAMES = ("baseline_near", "service_near", "service_far", "baseline_far")
+
+# Template pairs the two selected image horizontals may be, in image order
+# (lower, upper). Fixing the pair to (baseline_near, service_near) shortens
+# the court whenever the near service line is hidden or the net is mistaken
+# for it, so several assignments compete on evidence instead.
+HORIZONTAL_ASSIGNMENTS = (
+    ("baseline_near", "service_near"),
+    ("baseline_near", "service_far"),
+    ("baseline_near", "baseline_far"),
+    ("service_near", "service_far"),
+)
+# Template pair for the two slanted lines: the doubles side lines. The outer
+# most lengthwise lines of a cropped court could in principle be the singles
+# lines, but offering that assignment lets a painted rectangle fool the
+# evidence check - its two interior strokes land on the singles template and
+# the interior evidence gate has nothing left to object to.
+VERTICAL_ASSIGNMENTS = (("sideline_left", "sideline_right"),)
+# A candidate must reproduce the held-out interior lines, and its score grows
+# with how many horizontal markings it confirms, so a full-length court that
+# matches three or four horizontals always beats a shortened court whose far
+# baseline sits on the net or on the far service line.
+EVIDENCE_MIN_SUPPORT = 0.40
+SUPPORTED_LINE_SUPPORT = 0.50
+SUPPORTED_HORIZONTAL_BONUS = 0.15
+# A detected horizontal line this close to the longest one spans a court-scale
+# feature - a baseline, a service line, the net's band - and a candidate must
+# account for it. Each unexplained line costs more than the horizontal bonus
+# buys, so a court that hides its contradictions (a fit whose baseline_near
+# runs through empty pixels below the frame while the true near baseline is
+# still visible) can never outrank one that explains the frame.
+MIN_STRONG_HORIZONTAL_WEIGHT_FRACTION = 0.5
+UNEXPLAINED_LINE_PENALTY = 0.4
+KEYPOINT_PROBE_RADIUS_PX = 6.0
+# Refining nine parameters (eight corners plus k1) against four lines can fit
+# noise, so the distortion takes part only with five or more associated lines,
+# stays inside a wide but sane range, and must reduce the cost by 5%.
+MIN_LINES_FOR_K1 = 5
+K1_BOUND = 0.25
+MIN_K1_MAGNITUDE = 1e-3
+K1_COST_MARGIN = 0.95
+# The distortion is a shallow direction of the fit cost, so optimising it
+# freely lets corners slide along their own white lines into a distant basin.
+# The mask stage therefore probes k1 on a grid, fitting only the well-posed
+# eight corners at each probe (warm-started from the previous one), and
+# polishes jointly only around the winner.
+K1_GRID = (0.0, -0.05, 0.05, -0.10, 0.10, -0.15, 0.15, -0.20, 0.20, -0.25, 0.25)
+# In the mask fit a sample this far (pixels, 1080p scale) from any white stops
+# pulling: the cropped, occluded or absent part of a line must not drag the
+# court toward unrelated paint.
+MASK_FIT_CAP_PX = 12.0
+# When the mask stage hands the corners to the optimiser it keeps them this
+# close (pixels, 1080p scale) to the line-based solution: enough to move a
+# corner onto its painted position against a slightly biased detected line,
+# too tight to let an off-frame corner slide away along lines it cannot see.
+MASK_CORNER_TRUST_PX = 8.0
 
 _COURT_CORNERS = np.array(
     [
@@ -86,6 +157,22 @@ _COURT_CORNERS = np.array(
     dtype=float,
 )
 
+# Where the net crosses the ground plane. It is not a painted marking and never
+# takes part in a fit, but its white band is a real court-scale horizontal
+# line, so it excuses such a line in the frame instead of dooming every
+# candidate that sees it. The span runs a little past the doubles sidelines.
+_NET_MARKING = CourtLine("net", (-6.4, 0.0), (6.4, 0.0))
+
+
+@dataclass(frozen=True)
+class Keypoint:
+    """One court intersection projected into the image, with its visibility."""
+
+    name: str
+    court_xy_m: tuple[float, float]
+    image_xy_px: tuple[float, float]
+    status: str  # "visible" | "occluded" | "out_of_frame"
+
 
 @dataclass(frozen=True, eq=False)
 class FitResult:
@@ -93,13 +180,18 @@ class FitResult:
 
     ``support`` is the fraction of samples on the held-out markings that land
     within a few pixels of a white line. ``reproj_error_px`` is the median
-    distance of those samples to the nearest white pixel.
+    distance of those samples to the nearest white pixel. ``inlier_lines`` is
+    how many of the nine markings the fit puts on white pixels. ``H`` maps
+    court metres to ideal (undistorted) pixels; ``k1`` is the radial
+    distortion that carries them onto the real image.
     """
 
     H: np.ndarray
     reproj_error_px: float
     inlier_lines: int
     support: float
+    k1: float = 0.0
+    keypoints: tuple[Keypoint, ...] = ()
 
 
 def _markings_by_name() -> dict[str, CourtLine]:
@@ -149,10 +241,17 @@ def _distance_map(mask: np.ndarray) -> np.ndarray:
     return cv2.distanceTransform(inverted, cv2.DIST_L2, 5)
 
 
-def _visible_samples(H: np.ndarray, line: CourtLine, n: int) -> np.ndarray | None:
-    """Project ``line`` and return the sample points that fall inside the image."""
+def _visible_samples(
+    H: np.ndarray,
+    line: CourtLine,
+    n: int,
+    *,
+    k1: float = 0.0,
+    image_shape: tuple[int, int] | None = None,
+) -> np.ndarray | None:
+    """Project ``line`` and return its sample points, or ``None`` at the horizon."""
     try:
-        points = court_to_image(H, sample_segment(line.p0, line.p1, n))
+        points = court_to_image(H, sample_segment(line.p0, line.p1, n), k1=k1, image_shape=image_shape)
     except ValueError:
         return None
     return points
@@ -163,10 +262,12 @@ def _line_evidence(
     line: CourtLine,
     distance: np.ndarray,
     tolerance_px: float,
+    *,
+    k1: float = 0.0,
 ) -> tuple[float, float, int] | None:
     """Return ``(fraction near a white pixel, median distance, samples)``."""
     height, width = distance.shape
-    points = _visible_samples(H, line, EVIDENCE_SAMPLES)
+    points = _visible_samples(H, line, EVIDENCE_SAMPLES, k1=k1, image_shape=(height, width))
     if points is None:
         return None
     inside = (
@@ -241,17 +342,119 @@ def _is_plausible(H: np.ndarray, image_shape: tuple[int, int]) -> bool:
     return area >= MIN_AREA_FRACTION * width * height
 
 
-def _evidence(H: np.ndarray, distance: np.ndarray, tolerance_px: float) -> float | None:
-    """Return the mean fraction of held-out samples that land on white pixels."""
-    markings = _markings_by_name()
-    fractions = []
+def _line_v_at(line: InfiniteLine, u: float) -> float:
+    """Return the image ``v`` where a near-horizontal line crosses ``u``."""
+    if abs(line.normal[1]) < 1e-9:
+        return float("inf")
+    return float(-(line.normal[0] * u + line.offset) / line.normal[1])
+
+
+def _strong_explanatory_horizontals(
+    lines: Sequence[InfiniteLine],
+    image_shape: tuple[int, int],
+) -> list[InfiniteLine]:
+    """Return detected horizontal lines long enough that a court must explain them."""
+    height, width = image_shape
+    horizontals = [line for line in lines if line_angle_from_horizontal(line) <= HORIZONTAL_TOL_DEG]
+    if not horizontals:
+        return []
+    max_weight = max(line.weight for line in horizontals)
+    strong: list[InfiniteLine] = []
+    for line in horizontals:
+        if line.weight < MIN_STRONG_HORIZONTAL_WEIGHT_FRACTION * max_weight:
+            continue
+        v_centre = _line_v_at(line, width / 2.0)
+        if 0.0 <= v_centre < height:
+            strong.append(line)
+    return strong
+
+
+def _marking_sample_points(H: np.ndarray, image_shape: tuple[int, int]) -> dict[str, np.ndarray]:
+    """Return each template line and the net, projected, with enough samples inside."""
+    samples: dict[str, np.ndarray] = {}
+    for marking in list(court_markings()) + [_NET_MARKING]:
+        points = _visible_samples(H, marking, EVIDENCE_SAMPLES, image_shape=image_shape)
+        if points is None:
+            continue
+        finite = points[np.all(np.isfinite(points), axis=1)]
+        if finite.shape[0] >= 12:
+            samples[marking.name] = finite
+    return samples
+
+
+def _unexplained_line_penalty(
+    H: np.ndarray,
+    observed_lines: Sequence[InfiniteLine],
+    tolerance_px: float,
+    image_shape: tuple[int, int],
+) -> float:
+    """Penalty for court-scale white lines the candidate leaves unexplained.
+
+    Every strong horizontal white line inside the image must sit within
+    ``tolerance_px`` of some projected marking - or of the net, the one
+    court-scale line that is white without being painted on the ground. A
+    shortened court keeps its contradictions invisible by projecting them
+    off-frame, but the white pixels they contradict stay in view, and this is
+    where those candidates pay for it.
+    """
+    if not observed_lines:
+        return 0.0
+    samples = list(_marking_sample_points(H, image_shape).values())
+    penalty = 0.0
+    for observed in observed_lines:
+        coefficients = np.array([observed.normal[0], observed.normal[1], observed.offset])
+        explained = any(
+            float(np.median(np.abs(points @ coefficients[:2] + coefficients[2]))) < tolerance_px
+            for points in samples
+        )
+        if not explained:
+            penalty += UNEXPLAINED_LINE_PENALTY
+    return penalty
+
+
+def _score_candidate(
+    H: np.ndarray,
+    distance: np.ndarray,
+    tolerance_px: float,
+    observed_lines: Sequence[InfiniteLine],
+) -> tuple[float, int] | None:
+    """Score a seed homography against every painted marking of the court.
+
+    The three held-out interior lines gate the candidate: they were not part of
+    the seed, so they catch a fit that lands its own four lines on white
+    pixels yet misplaces everything else. The score then rewards the mean
+    support across every marking that projects inside the image, plus a bonus
+    per horizontal marking confirmed on white pixels, minus a penalty for any
+    court-scale white line the candidate cannot explain. The bonus rejects a
+    shortened court whose far baseline sits on the net or on the far service
+    line; the penalty rejects one that hides its own contradictions off-frame.
+
+    Returns ``(score, horizontal_markings_on_white_pixels)``, the latter being
+    a lower bound on the final ``inlier_lines``.
+    """
+    supports: dict[str, float | None] = {}
     for name in EVIDENCE_NAMES:
-        evidence = _line_evidence(H, markings[name], distance, tolerance_px)
-        if evidence is not None:
-            fractions.append(evidence[0])
-    if not fractions:
+        evidence = _line_evidence(H, _markings_by_name()[name], distance, tolerance_px)
+        supports[name] = None if evidence is None else evidence[0]
+    interior = [supports[name] for name in EVIDENCE_NAMES if supports[name] is not None]
+    if not interior or float(np.mean(interior)) < EVIDENCE_MIN_SUPPORT:
         return None
-    return float(np.mean(fractions))
+    for marking in court_markings():
+        if marking.name in supports:
+            continue
+        evidence = _line_evidence(H, marking, distance, tolerance_px)
+        supports[marking.name] = None if evidence is None else evidence[0]
+    visible = [fraction for fraction in supports.values() if fraction is not None]
+    if not visible:
+        return None
+    supported_horizontals = sum(
+        1
+        for name in HORIZONTAL_MARKING_NAMES
+        if supports[name] is not None and supports[name] >= SUPPORTED_LINE_SUPPORT
+    )
+    penalty = _unexplained_line_penalty(H, observed_lines, tolerance_px, distance.shape)
+    score = float(np.mean(visible)) + SUPPORTED_HORIZONTAL_BONUS * supported_horizontals - penalty
+    return score, supported_horizontals
 
 
 def _sides(near: InfiniteLine, first: InfiniteLine, second: InfiniteLine):
@@ -263,19 +466,24 @@ def _sides(near: InfiniteLine, first: InfiniteLine, second: InfiniteLine):
     return (first, second) if first_hit[0] < second_hit[0] else (second, first)
 
 
-def _associate(H: np.ndarray, lines: Sequence[InfiniteLine]) -> list[tuple[CourtLine, InfiniteLine]]:
-    """Match every marking to the closest observed line, one observed line each."""
+def _associate(
+    H: np.ndarray,
+    lines: Sequence[InfiniteLine],
+    assoc_tol_px: float,
+) -> list[tuple[CourtLine, InfiniteLine]]:
+    """Match every long marking to the closest observed line, one observed line each."""
     candidates: list[tuple[float, str, int]] = []
-    for name, marking in _markings_by_name().items():
+    markings = _markings_by_name()
+    for name in FIT_LINE_NAMES:
+        marking = markings[name]
         for index, observed in enumerate(lines):
             distance = _line_distance(H, marking, observed)
-            if distance is not None and distance < ASSOCIATION_TOLERANCE_PX:
+            if distance is not None and distance < assoc_tol_px:
                 candidates.append((distance, name, index))
     candidates.sort()
     pairings: list[tuple[CourtLine, InfiniteLine]] = []
     used_names: set[str] = set()
     used_lines: set[int] = set()
-    markings = _markings_by_name()
     for _, name, index in candidates:
         if name in used_names or index in used_lines:
             continue
@@ -289,12 +497,17 @@ def _residuals(
     H: np.ndarray,
     pairs: Sequence[tuple[CourtLine, InfiniteLine]],
     n_samples: int,
+    *,
+    k1: float = 0.0,
+    image_shape: tuple[int, int] | None = None,
 ) -> np.ndarray:
     values = []
     n_points = n_samples + 1
     for court_line, observed in pairs:
         try:
-            points = court_to_image(H, sample_segment(court_line.p0, court_line.p1, n_points))
+            points = court_to_image(
+                H, sample_segment(court_line.p0, court_line.p1, n_points), k1=k1, image_shape=image_shape
+            )
         except ValueError:
             return np.full(len(pairs) * n_points, 1e4)
         coefficients = np.array([observed.normal[0], observed.normal[1], observed.offset])
@@ -302,31 +515,136 @@ def _residuals(
     return np.concatenate(values)
 
 
+def _distance_residuals(
+    values: np.ndarray,
+    pairs: Sequence[tuple[CourtLine, InfiniteLine]],
+    distance: np.ndarray,
+    n_samples: int,
+) -> np.ndarray:
+    """Distance-map residuals of every associated line under ``[corners_8, k1]``.
+
+    A projected sample contributes its distance to the nearest white pixel, so
+    unlike the line residuals this stage sees the actual painted pixels: where
+    a homography leaves the court a few pixels off, and where a wide lens
+    bends a line away from the white it should sit on. The distance is capped
+    and off-frame samples contribute nothing: a part of a line that is
+    cropped, occluded or simply was never drawn must not drag the court
+    toward unrelated white paint, and the cost must not depend on how far off
+    frame a candidate court sits. Sliding a line off its own white to launder
+    the cost is not a shortcut either: every pixel of the way there the line
+    stops sitting on white, and the residuals say so.
+    """
+    corners = np.asarray(values[:8], dtype=float).reshape(4, 2)
+    k1 = float(values[8])
+    H = quadrilateral_homography(_COURT_CORNERS, corners)
+    height, width = distance.shape
+    cap = MASK_FIT_CAP_PX * max(1.0, width / 1920.0)
+    n_points = n_samples + 1
+    residuals = []
+    for court_line, _ in pairs:
+        points = _visible_samples(H, court_line, n_points, k1=k1, image_shape=(height, width))
+        if points is None:
+            return np.full(n_points * len(pairs), cap)
+        inside = (
+            np.all(np.isfinite(points), axis=1)
+            & (points[:, 0] >= 0.0)
+            & (points[:, 0] < width)
+            & (points[:, 1] >= 0.0)
+            & (points[:, 1] < height)
+        )
+        values_on_line = np.zeros(n_points)
+        if inside.any():
+            kept = points[inside]
+            u = np.clip(np.round(kept[:, 0]), 0, width - 1).astype(int)
+            v = np.clip(np.round(kept[:, 1]), 0, height - 1).astype(int)
+            values_on_line[inside] = np.minimum(distance[v, u], cap)
+        residuals.append(values_on_line)
+    return np.concatenate(residuals)
+
+
+def _refit_line(observed: InfiniteLine, white: np.ndarray) -> InfiniteLine:
+    """Re-estimate a detected line from the white pixels that lie along it.
+
+    A Hough segment's line comes from two integer endpoints, so its angle
+    carries a quantisation error that grows with the distance from the
+    segment - a few pixels by the time a near sideline is extrapolated to its
+    off-frame corner, which is exactly where the corner fit reads it. The
+    painted band itself is the honest measurement: take the white pixels near
+    the detected line and fit the centre of their cloud through total least
+    squares. Junction blobs where other markings cross are dropped by a
+    tighter second pass around the first fit.
+    """
+    d0 = np.abs(white @ observed.normal + observed.offset)
+    corridor = white[d0 <= 4.0]
+    if len(corridor) < 64:
+        return observed
+
+    def fit(points: np.ndarray) -> tuple[np.ndarray, float]:
+        centred = points - points.mean(axis=0)
+        _, _, vh = np.linalg.svd(centred, full_matrices=False)
+        normal = vh[1]
+        if normal @ observed.normal < 0.0:
+            normal = -normal
+        return normal, -float(normal @ points.mean(axis=0))
+
+    normal, offset = fit(corridor)
+    keep = np.abs(corridor @ normal + offset) <= 2.5
+    if keep.sum() >= 64:
+        normal, offset = fit(corridor[keep])
+    return InfiniteLine(normal, offset, observed.weight)
+
+
 def _refine(
     H: np.ndarray,
     pairs: Sequence[tuple[CourtLine, InfiniteLine]],
+    distance: np.ndarray,
     n_samples: int,
-) -> np.ndarray:
-    """Minimise the point-line residuals over the eight corner coordinates.
+) -> tuple[np.ndarray, float]:
+    """Refine the eight corners, then jointly with the distortion ``k1``.
 
-    Only the lines in ``STRONG_LINE_NAMES`` take part. Each detected line
-    carries one angle and one offset error, correlated along the whole line, so
-    every line counts once rather than in proportion to its length, and the
-    residuals are sampled finely enough to pin both down. The loss is robust
-    because a strong line can still be matched to the wrong marking: on the
-    tournament footage the net's white band sits about 15 pixels from the far
-    baseline, and a single such mistake must not pull a fitted court over.
+    Only the lines in ``STRONG_LINE_NAMES`` take part. Each detected line is
+    first re-estimated from the white pixels along it (see ``_refit_line``),
+    because the corner fit sits exactly on the line it is given and inherits
+    every degree of its error. After that every line counts once rather than
+    in proportion to its length - one angle and one offset error, correlated
+    along the whole line - and the residuals are sampled finely enough to pin
+    both down. The loss is robust because a strong line can still be matched
+    to the wrong marking: on the tournament footage the net's white band sits
+    about 15 pixels from the far baseline, and a single such mistake must not
+    pull a fitted court over.
+
+    First the corners move against the associated lines with ``k1 = 0.0``. With
+    five or more strong lines a second pass optimises the nine parameters
+    together behind the cost gate, and a final mask stage has the last word:
+    it probes ``k1`` on a grid - the distortion is a shallow direction of the
+    cost, so the probe reads the painted pixels at fixed corners rather than
+    chasing a gradient - and then polishes the corners once against the
+    distance map, inside a tight trust region around the line-based solution.
+    A non-zero ``k1`` - from either pass - survives only when it reduces the
+    cost by 5% over the honest ``k1 = 0.0`` fit, so against a truly
+    distortion-free image the extra freedom fits noise nowhere.
     """
     strong = [(line, observed) for line, observed in pairs if line.name in STRONG_LINE_NAMES]
     if len(strong) < 4:
-        return H
+        return H, 0.0
+    white = np.argwhere(distance == 0)[:, ::-1].astype(float)
+    strong = [(line, _refit_line(observed, white)) for line, observed in strong]
 
-    def residuals(corners: np.ndarray) -> np.ndarray:
+    # Corner coordinates stay within five frame lengths of the origin: beyond
+    # that a "court" is meaningless anyway, and the distortion solver starts
+    # to overflow on such absurd pixel distances.
+    corner_bound = 5.0 * max(distance.shape)
+    corner_and_k1_bounds = (
+        [-corner_bound] * 8 + [-K1_BOUND],
+        [corner_bound] * 8 + [K1_BOUND],
+    )
+
+    def corner_residuals(corners: np.ndarray) -> np.ndarray:
         candidate = quadrilateral_homography(_COURT_CORNERS, np.asarray(corners, dtype=float).reshape(4, 2))
-        return _residuals(candidate, strong, n_samples)
+        return _residuals(candidate, strong, n_samples, image_shape=distance.shape)
 
-    result = least_squares(
-        residuals,
+    corner_fit = least_squares(
+        corner_residuals,
         court_to_image(H, _COURT_CORNERS).ravel(),
         method="trf",
         loss="soft_l1",
@@ -335,27 +653,146 @@ def _refine(
         xtol=1e-12,
         ftol=1e-12,
     )
-    return quadrilateral_homography(_COURT_CORNERS, result.x.reshape(4, 2))
+    corners, k1 = corner_fit.x, 0.0
+    if len(strong) >= MIN_LINES_FOR_K1:
+        # A free joint optimisation of corners and k1 can slide corners along
+        # their own white lines into a distant basin, so this pass is kept -
+        # as everywhere - behind the cost gate, and the trustworthy k1 search
+        # below is the grid probe, not this fit.
+
+        def joint_residuals(values: np.ndarray) -> np.ndarray:
+            candidate = quadrilateral_homography(_COURT_CORNERS, np.asarray(values[:8], dtype=float).reshape(4, 2))
+            return _residuals(
+                candidate, strong, n_samples, k1=float(values[8]), image_shape=distance.shape
+            )
+
+        joint_fit = least_squares(
+            joint_residuals,
+            np.concatenate([corner_fit.x, [0.0]]),
+            method="trf",
+            loss="soft_l1",
+            f_scale=2.0,
+            bounds=corner_and_k1_bounds,
+            x_scale="jac",
+            xtol=1e-12,
+            ftol=1e-12,
+        )
+        if abs(joint_fit.x[8]) >= MIN_K1_MAGNITUDE and joint_fit.cost < K1_COST_MARGIN * corner_fit.cost:
+            corners, k1 = joint_fit.x[:8], float(joint_fit.x[8])
+
+        # The mask stage. Detected lines carry an angle and offset error that
+        # is invisible to a pure line fit - the true court often fits a
+        # detected line's pixels better than any line exactly through the
+        # corner - so the final word is the painted pixels themselves through
+        # the distance map. First k1 is probed on a grid with the corners
+        # fixed at the line-based solution (a free corner sitting off frame
+        # is invisible to the mask as well, and would slide along its own
+        # lines); then the corners make one polish against the mask at the
+        # selected k1, inside a tight local trust region.
+        def mask_mean(k1_value: float, start: np.ndarray) -> float:
+            residuals = _distance_residuals(np.concatenate([start, [k1_value]]), pairs, distance, n_samples)
+            return float(np.mean(np.abs(residuals)))
+
+        probe_costs = {probe: mask_mean(probe, corners) for probe in K1_GRID}
+        best_probe = min(probe_costs, key=probe_costs.get)
+        selected = 0.0
+        if (
+            abs(best_probe) >= MIN_K1_MAGNITUDE
+            and probe_costs[best_probe] < K1_COST_MARGIN * probe_costs[0.0]
+        ):
+            selected = best_probe
+
+        trust = MASK_CORNER_TRUST_PX * max(1.0, distance.shape[1] / 1920.0)
+        polish = least_squares(
+            lambda c: _distance_residuals(np.concatenate([c, [selected]]), pairs, distance, n_samples),
+            corners,
+            method="trf",
+            loss="soft_l1",
+            f_scale=2.0,
+            bounds=(corners - trust, corners + trust),
+            x_scale="jac",
+            diff_step=1.0,  # residuals are pixel-quantised: a 1e-8 step sees no change
+            xtol=1e-9,
+            ftol=1e-9,
+            max_nfev=200,
+        )
+        if float(np.mean(np.abs(polish.fun))) < mask_mean(0.0, corners):
+            corners, k1 = np.asarray(polish.x, dtype=float), selected
+        refined = quadrilateral_homography(_COURT_CORNERS, corners.reshape(4, 2))
+        if _is_plausible(refined, distance.shape):
+            return refined, k1
+    return quadrilateral_homography(_COURT_CORNERS, np.asarray(corners, dtype=float).reshape(4, 2)), k1
+
+
+def extract_keypoints(H: np.ndarray, mask: np.ndarray, *, k1: float = 0.0) -> tuple[Keypoint, ...]:
+    """Project the 14 court intersections through ``(H, k1)`` and label each one.
+
+    ``out_of_frame`` means the intersection lands outside the image, ``occluded``
+    that it lands inside but no white line pixel is within the probe radius -
+    the signature of a player or a shadow covering the line - and ``visible``
+    that a painted line really passes under it.
+    """
+    height, width = mask.shape[:2]
+    scale = max(1.0, width / 1920.0)
+    radius = max(1, round(KEYPOINT_PROBE_RADIUS_PX * scale))
+    keypoints: list[Keypoint] = []
+    for template in court_keypoints():
+        court_xy_m = (float(template.xy_m[0]), float(template.xy_m[1]))
+        try:
+            point = court_to_image(
+                H, np.array([court_xy_m], dtype=float), k1=k1, image_shape=(height, width)
+            )
+        except ValueError:
+            point = np.array([[np.nan, np.nan]])
+        u, v = float(point[0, 0]), float(point[0, 1])
+        if not np.isfinite(point[0]).all() or not (0.0 <= u < width) or not (0.0 <= v < height):
+            status = "out_of_frame"
+        elif _probe_has_white(mask, u, v, radius):
+            status = "visible"
+        else:
+            status = "occluded"
+        keypoints.append(Keypoint(template.name, court_xy_m, (u, v), status))
+    return tuple(keypoints)
+
+
+def _probe_has_white(mask: np.ndarray, u: float, v: float, radius: int) -> bool:
+    """Return whether any white pixel lies within ``radius`` of ``(u, v)``."""
+    height, width = mask.shape[:2]
+    u0 = max(0, int(np.floor(u)) - radius)
+    u1 = min(width, int(np.ceil(u)) + radius + 1)
+    v0 = max(0, int(np.floor(v)) - radius)
+    v1 = min(height, int(np.ceil(v)) + radius + 1)
+    window = mask[v0:v1, u0:u1]
+    ys, xs = np.mgrid[v0:v1, u0:u1]
+    within = (xs - u) ** 2 + (ys - v) ** 2 <= float(radius * radius)
+    return bool(np.any((window > 0) & within))
 
 
 def _summarise(
     H: np.ndarray,
     distance: np.ndarray,
     tolerance_px: float,
-    inlier_lines: int,
+    *,
+    inlier_floor: int = 0,
+    k1: float = 0.0,
+    keypoints: tuple[Keypoint, ...] = (),
 ) -> FitResult:
-    markings = _markings_by_name()
+    """Measure the finished fit: held-out support, per-marking inliers, keypoints."""
     fractions = []
     distances = []
-    for name in EVIDENCE_NAMES:
-        evidence = _line_evidence(H, markings[name], distance, tolerance_px)
+    inlier_lines = 0
+    for marking in court_markings():
+        evidence = _line_evidence(H, marking, distance, tolerance_px, k1=k1)
         if evidence is None:
             continue
-        fractions.append(evidence[0])
-        distances.append(evidence[1])
+        if evidence[0] >= SUPPORTED_LINE_SUPPORT:
+            inlier_lines += 1
+        if marking.name in EVIDENCE_NAMES:
+            fractions.append(evidence[0])
+            distances.append(evidence[1])
     support = float(np.mean(fractions)) if fractions else 0.0
     reproj = float(np.median(distances)) if distances else float("inf")
-    return FitResult(H, reproj, inlier_lines, support)
+    return FitResult(H, reproj, max(inlier_lines, inlier_floor), support, k1=k1, keypoints=keypoints)
 
 
 def fit_court(
@@ -370,48 +807,67 @@ def fit_court(
     ``None`` means the lines do not locate a court that the image can confirm:
     too few lines, every candidate assignment degenerate, or no candidate puts
     the held-out markings on white pixels.
+
+    Pixel tolerances scale with the frame width against a 1920px reference, so
+    the same thresholds mean the same thing at 1080p and at 4K.
     """
     if not lines or mask is None or not np.any(mask):
         return None
+
+    scale = max(1.0, mask.shape[1] / 1920.0)
+    tol_px = tolerance_px * scale
+    assoc_tol_px = ASSOCIATION_TOLERANCE_PX * scale
 
     horizontal = [line for line in lines if line_angle_from_horizontal(line) <= HORIZONTAL_TOL_DEG]
     slanted = [line for line in lines if line_angle_from_horizontal(line) > HORIZONTAL_TOL_DEG]
     if len(horizontal) < 2 or len(slanted) < 2:
         return None
+    horizontal = sorted(horizontal, key=lambda line: line.weight, reverse=True)[:MAX_CANDIDATE_LINES_PER_FAMILY]
+    slanted = sorted(slanted, key=lambda line: line.weight, reverse=True)[:MAX_CANDIDATE_LINES_PER_FAMILY]
 
     distance = _distance_map(mask)
     markings = _markings_by_name()
+    strong_horizontals = _strong_explanatory_horizontals(lines, mask.shape[:2])
 
-    best: tuple[float, np.ndarray, list[tuple[CourtLine, InfiniteLine]]] | None = None
-    for near, second in permutations(horizontal, 2):
-        if line_y_intercept(near) <= line_y_intercept(second):
+    best: tuple[float, np.ndarray, list[tuple[CourtLine, InfiniteLine]], int] | None = None
+    for near, upper in permutations(horizontal, 2):
+        if line_y_intercept(near) <= line_y_intercept(upper):
             continue
         for first, other in combinations(slanted, 2):
             sides = _sides(near, first, other)
             if sides is None:
                 continue
-            seed = [
-                (markings["baseline_near"], near),
-                (markings["service_near"], second),
-                (markings["sideline_left"], sides[0]),
-                (markings["sideline_right"], sides[1]),
-            ]
-            try:
-                H = homography_from_line_pairs(seed)
-            except (ValueError, np.linalg.LinAlgError):
-                continue
-            if not _corner_order_is_valid(H) or not _is_plausible(H, mask.shape):
-                continue
-            score = _evidence(H, distance, tolerance_px)
-            if score is None:
-                continue
-            if best is None or score > best[0]:
-                best = (score, H, seed)
+            for near_name, upper_name in HORIZONTAL_ASSIGNMENTS:
+                for left_name, right_name in VERTICAL_ASSIGNMENTS:
+                    seed = [
+                        (markings[near_name], near),
+                        (markings[upper_name], upper),
+                        (markings[left_name], sides[0]),
+                        (markings[right_name], sides[1]),
+                    ]
+                    try:
+                        H = homography_from_line_pairs(seed)
+                    except (ValueError, np.linalg.LinAlgError):
+                        continue
+                    if not _corner_order_is_valid(H) or not _is_plausible(H, mask.shape):
+                        continue
+                    scored = _score_candidate(H, distance, tol_px, strong_horizontals)
+                    if scored is None:
+                        continue
+                    score, supported_horizontals = scored
+                    if best is None or score > best[0]:
+                        best = (score, H, seed, supported_horizontals)
     if best is None:
         return None
 
-    _, H, seed = best
-    strong = [pair for pair in _associate(H, lines) if pair[0].name in STRONG_LINE_NAMES]
+    _, H, seed, supported_horizontals = best
+    associated = _associate(H, lines, assoc_tol_px)
+    strong = [pair for pair in associated if pair[0].name in STRONG_LINE_NAMES]
+    k1 = 0.0
     if len(strong) > len(seed):
-        H = _refine(H, strong, n_samples)
-    return _summarise(H, distance, tolerance_px, max(len(strong), len(seed)))
+        H, k1 = _refine(H, associated, distance, n_samples)
+    inlier_floor = max(len(seed), supported_horizontals)
+    if len(strong) > len(seed):
+        inlier_floor = max(inlier_floor, len(associated))
+    keypoints = extract_keypoints(H, mask, k1=k1)
+    return _summarise(H, distance, tol_px, inlier_floor=inlier_floor, k1=k1, keypoints=keypoints)
