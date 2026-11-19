@@ -64,3 +64,13 @@ def test_parallel_but_offset_segments_stay_separate() -> None:
         Segment(np.array([0.0, 30.0]), np.array([20.0, 30.0])),
     ]
     assert len(cluster_collinear(segs, offset_tol_px=3.0)) == 2
+
+
+def test_cluster_records_total_segment_length() -> None:
+    segs = [
+        Segment(np.array([0.0, 0.0]), np.array([20.0, 0.0])),
+        Segment(np.array([40.0, 0.0]), np.array([80.0, 0.0])),
+    ]
+    lines = cluster_collinear(segs)
+    assert len(lines) == 1
+    assert np.isclose(lines[0].weight, 60.0)

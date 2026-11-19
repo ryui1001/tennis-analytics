@@ -38,10 +38,15 @@ class Segment:
 
 @dataclass(frozen=True, eq=False)
 class InfiniteLine:
-    """A line ``normal @ x + offset == 0`` with a unit normal."""
+    """A line ``normal @ x + offset == 0`` with a unit normal.
+
+    ``weight`` is the total length of the segments merged into the line, and is
+    used to rank lines when only two per direction are needed.
+    """
 
     normal: np.ndarray
     offset: float
+    weight: float = 0.0
 
 
 def _canonical(normal: np.ndarray, offset: float) -> tuple[np.ndarray, float]:
@@ -81,7 +86,7 @@ def detect_segments(mask: np.ndarray, *, min_length_px: float = 40.0) -> list[Se
 def segment_to_line(segment: Segment) -> InfiniteLine:
     """Return the infinite line that carries the segment."""
     direction = segment.p1 - segment.p0
-    normal, offset = _canonical(np.array([-direction[1], direction[0]]), 0.0)
+    normal, _ = _canonical(np.array([-direction[1], direction[0]]), 0.0)
     return InfiniteLine(normal, -float(normal @ segment.p0))
 
 
@@ -125,4 +130,4 @@ def cluster_collinear(
         )
         group["normal"] = normal
         group["offset"] = canonical_offset
-    return [InfiniteLine(group["normal"], group["offset"]) for group in groups]
+    return [InfiniteLine(group["normal"], group["offset"], group["weight"]) for group in groups]
