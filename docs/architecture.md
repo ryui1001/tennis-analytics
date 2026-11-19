@@ -55,6 +55,7 @@ flowchart LR
   "H": [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
   "reproj_error_px": 0.0,
   "inlier_lines": 0,
+  "support": 0.0,
   "court_coverage": 0.0,
   "confidence": "high",
   "source_frames": [0]
@@ -62,6 +63,11 @@ flowchart LR
 ```
 
 `H` はコート座標 `(x, y, 1)`（メートル）を画像座標 `(u, v, 1)`（画素）へ写す。
+
+<!-- TODO(translate): the translation server was not running when this was added. -->
+`support` is the fraction of samples on the court markings that the fit was not
+computed from, namely the two singles sidelines and the centre service line,
+that land within a few pixels of a detected white line.
 
 ### `players.csv`
 
