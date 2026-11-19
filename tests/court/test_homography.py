@@ -1,13 +1,16 @@
 import cv2
 import numpy as np
+import pytest
 
 from tennis_analytics.court.homography import (
     court_to_image,
+    distort_points,
     image_to_court,
     line_from_points,
     point_line_distance,
     quadrilateral_homography,
     transfer_line,
+    undistort_points,
 )
 
 H = np.array([[0.01, 0.0, 100.0], [0.0, 0.01, 50.0], [0.0, 0.0, 1.0]])
@@ -67,3 +70,31 @@ def test_quadrilateral_homography_agrees_with_openCV_on_a_mild_view() -> None:
     expected = cv2.getPerspectiveTransform(src.astype(np.float32), dst.astype(np.float32))
     H = quadrilateral_homography(src, dst)
     assert np.allclose(H / H[2, 2], expected / expected[2, 2], atol=1e-6)
+
+
+def test_distort_and_undistort_round_trip() -> None:
+    shape = (1080, 1920)
+    pts = np.array([[100.0, 200.0], [960.0, 540.0], [1800.0, 950.0]])
+    for k1 in (-0.08, 0.0, 0.06):
+        undist = undistort_points(pts, k1, shape)
+        recovered = distort_points(undist, k1, shape)
+        assert np.allclose(recovered, pts, atol=1e-5)
+
+
+def test_court_and_image_round_trip_with_radial_distortion() -> None:
+    H = np.array([[100.0, 0.0, 960.0], [0.0, 80.0, 540.0], [0.0, 0.0, 1.0]])
+    shape = (1080, 1920)
+    pts_m = np.array([[-5.485, -11.885], [0.0, 0.0], [5.485, 5.485]])
+    px = court_to_image(H, pts_m, k1=-0.05, image_shape=shape)
+    back = image_to_court(H, px, k1=-0.05, image_shape=shape)
+    assert np.allclose(back, pts_m, atol=1e-6)
+
+
+def test_undistort_points_rejects_bad_shape() -> None:
+    with pytest.raises(ValueError, match=r"shape \(n, 2\)"):
+        undistort_points(np.array([100.0, 200.0]), -0.08, (1080, 1920))
+
+
+def test_distort_points_rejects_bad_shape() -> None:
+    with pytest.raises(ValueError, match=r"shape \(n, 2\)"):
+        distort_points(np.array([[100.0, 200.0, 1.0]]), -0.08, (1080, 1920))

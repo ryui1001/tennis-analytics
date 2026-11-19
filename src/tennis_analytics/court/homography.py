@@ -3,10 +3,15 @@
 import numpy as np
 
 
-def _apply_homography(H: np.ndarray, pts: np.ndarray) -> np.ndarray:
+def _check_points(pts: np.ndarray) -> np.ndarray:
     pts = np.asarray(pts, dtype=float)
     if pts.ndim != 2 or pts.shape[1] != 2:
         raise ValueError("points must have shape (n, 2)")
+    return pts
+
+
+def _apply_homography(H: np.ndarray, pts: np.ndarray) -> np.ndarray:
+    pts = _check_points(pts)
     homogeneous = np.hstack([pts, np.ones((len(pts), 1))])
     mapped = homogeneous @ np.asarray(H, dtype=float).T
     if np.any(np.isclose(mapped[:, 2], 0.0)):
@@ -14,13 +19,79 @@ def _apply_homography(H: np.ndarray, pts: np.ndarray) -> np.ndarray:
     return mapped[:, :2] / mapped[:, 2:3]
 
 
-def court_to_image(H: np.ndarray, pts_m: np.ndarray) -> np.ndarray:
-    """Map court-plane points in metres to image pixels."""
-    return _apply_homography(H, pts_m)
+def _distortion_centre(image_shape: tuple[int, int]) -> tuple[np.ndarray, float]:
+    """Principal point ``(W / 2, H / 2)`` and focal scale ``max(W, H)``."""
+    h, w = image_shape
+    return np.array([w / 2.0, h / 2.0]), float(max(w, h))
 
 
-def image_to_court(H: np.ndarray, pts_px: np.ndarray) -> np.ndarray:
-    """Map image pixels to court-plane points in metres."""
+def undistort_points(
+    pts_px: np.ndarray, k1: float, image_shape: tuple[int, int]
+) -> np.ndarray:
+    """Remove first-order radial distortion from pixel coordinates."""
+    pts_px = _check_points(pts_px)
+    centre, f = _distortion_centre(image_shape)
+    d = pts_px - centre
+    r2 = (d[:, 0] ** 2 + d[:, 1] ** 2) / f**2
+    return centre + d * (1.0 + k1 * r2)[:, np.newaxis]
+
+
+def distort_points(
+    pts_undist_px: np.ndarray, k1: float, image_shape: tuple[int, int]
+) -> np.ndarray:
+    """Apply first-order radial distortion to undistorted pixel coordinates.
+
+    Inverts ``d_d (1 + k1 |d_d|^2 / f^2) = d_u`` with damped Newton steps,
+    because the distorted radius appears on both sides of the equation.
+    """
+    pts_undist_px = _check_points(pts_undist_px)
+    if k1 == 0.0:
+        return pts_undist_px.copy()
+    centre, f = _distortion_centre(image_shape)
+    d_u = pts_undist_px - centre
+    d_d = d_u.copy()
+    for _ in range(8):
+        r2 = (d_d[:, 0] ** 2 + d_d[:, 1] ** 2) / f**2
+        scale = 1.0 + k1 * r2
+        derivative = 1.0 + 3.0 * k1 * r2
+        d_d = d_d - (d_d * scale[:, np.newaxis] - d_u) / np.maximum(derivative, 0.2)[
+            :, np.newaxis
+        ]
+    return centre + d_d
+
+
+def court_to_image(
+    H: np.ndarray,
+    pts_m: np.ndarray,
+    *,
+    k1: float = 0.0,
+    image_shape: tuple[int, int] | None = None,
+) -> np.ndarray:
+    """Map court-plane points in metres to image pixels.
+
+    When ``k1`` and ``image_shape`` are given, radial distortion is applied
+    after the planar mapping.
+    """
+    pts_px = _apply_homography(H, pts_m)
+    if k1 != 0.0 and image_shape is not None:
+        pts_px = distort_points(pts_px, k1, image_shape)
+    return pts_px
+
+
+def image_to_court(
+    H: np.ndarray,
+    pts_px: np.ndarray,
+    *,
+    k1: float = 0.0,
+    image_shape: tuple[int, int] | None = None,
+) -> np.ndarray:
+    """Map image pixels to court-plane points in metres.
+
+    When ``k1`` and ``image_shape`` are given, radial distortion is removed
+    before the planar mapping.
+    """
+    if k1 != 0.0 and image_shape is not None:
+        pts_px = undistort_points(pts_px, k1, image_shape)
     return _apply_homography(np.linalg.inv(np.asarray(H, dtype=float)), pts_px)
 
 
