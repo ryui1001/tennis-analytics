@@ -8,7 +8,8 @@ build/
 dist/
 
 # Local data and model weights (large files)
-data/
+datasets/
+results/
 videos/
 outputs/
 weights/
