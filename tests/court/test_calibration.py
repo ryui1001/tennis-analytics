@@ -105,7 +105,6 @@ def test_load_fills_defaults_for_files_without_the_new_fields(tmp_path: Path) ->
                 "H": np.eye(3).tolist(),
                 "reproj_error_px": 1.0,
                 "inlier_lines": 4,
-                "support": 0.9,
                 "court_coverage": 0.5,
                 "confidence": "high",
                 "source_frames": [0],
@@ -116,6 +115,7 @@ def test_load_fills_defaults_for_files_without_the_new_fields(tmp_path: Path) ->
     assert cal.k1 == 0.0
     assert cal.image_shape == (1080, 1920)
     assert cal.keypoints == ()
+    assert cal.support == 0.0
 
 
 def test_saved_file_matches_the_documented_shape(tmp_path: Path) -> None:
@@ -269,6 +269,26 @@ def test_calibrate_video_fails_without_any_frames() -> None:
     cal = calibrate_video([])
     assert cal.confidence == "failed"
     assert cal.source_frames == []
+
+
+def test_calibrate_video_needs_courts_not_white_pixels_to_pass_its_gate() -> None:
+    """The majority gate once counted any frame with any white pixel.
+
+    Three frames showing only a banner - white paint that is not a court -
+    plus two court frames used to satisfy the gate; the pool then voted the
+    banners away, and the fit rode on two frames' worth of court out of
+    five. A frame counts toward the majority only when its own mask holds
+    line families a court could explain.
+    """
+    H = _synthetic_H()
+    court_frame = _render_court(H, size=(480, 640))
+    frames = [court_frame.copy(), court_frame.copy()]
+    for row in (60, 200, 350):
+        banner = np.full((480, 640, 3), (40, 90, 40), np.uint8)
+        cv2.rectangle(banner, (100, row), (500, row + 18), (255, 255, 255), -1)
+        frames.append(banner)
+    cal = calibrate_video(frames)
+    assert cal.confidence == "failed"
 
 
 def test_temporal_consensus_mask_keeps_paint_and_drops_a_moving_player() -> None:

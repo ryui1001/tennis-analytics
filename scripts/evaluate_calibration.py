@@ -16,11 +16,11 @@ from tennis_analytics.court.calibration import (
     temporal_consensus_mask,
 )
 from tennis_analytics.court.evaluation import (
+    acceptance_verdict,
     corner_drift_median_px,
     evaluate_calibration,
     high_confidence_rate,
     per_marking_median_distance_px,
-    threshold_failures,
     video_calibration_summary,
 )
 from tennis_analytics.court.lines import court_line_mask
@@ -66,7 +66,13 @@ def main() -> None:
     # overlays: at 4K a frame costs seconds, and the frames come out of the
     # decoder only once.
     cals = [calibrate(frame, source_frame=index) for index, (_, frame) in enumerate(frames)]
-    result = evaluate_calibration(frames, annotations, negatives=args.negative, calibrations=cals)
+    result = evaluate_calibration(
+        frames,
+        annotations,
+        video=args.video.name,
+        negatives=args.negative,
+        calibrations=cals,
+    )
     result["high_confidence_rate"] = high_confidence_rate(cals)
     result["per_frame_corner_drift_median_px"] = corner_drift_median_px(cals)
 
@@ -77,7 +83,13 @@ def main() -> None:
         [frame for _, frame in frames], source_frames=list(range(len(frames)))
     )
     pooled = temporal_consensus_mask([court_line_mask(frame) for _, frame in frames])
-    marking_errors = None if pooled is None else per_marking_median_distance_px(video_cal, pooled)
+    # A failed pooled calibration has no court to measure: reprojecting its
+    # identity matrix would print hundreds of pixels of nonsense.
+    marking_errors = (
+        None
+        if pooled is None or video_cal.confidence == "failed"
+        else per_marking_median_distance_px(video_cal, pooled)
+    )
     result["video_calibration"] = video_calibration_summary(
         video_cal, per_marking_median_distance_px=marking_errors
     )
@@ -131,11 +143,13 @@ def main() -> None:
     print(f"calibration: {calibration_path}")
     print(f"evidence: {summary_path}")
 
-    failures = threshold_failures(result)
-    if failures:
-        for failure in failures:
-            print(f"FAIL: {failure}")
+    verdict = acceptance_verdict(result)
+    for criterion, state in verdict.items():
+        print(f"verdict {criterion}: {state}")
+    if any(state != "pass" for state in verdict.values()):
+        print("S1 acceptance: NOT passed (fail or unmeasured criteria above)")
         sys.exit(1)
+    print("S1 acceptance: passed")
 
 
 if __name__ == "__main__":

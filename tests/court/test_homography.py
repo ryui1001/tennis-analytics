@@ -1,3 +1,4 @@
+import math
 import warnings
 
 import cv2
@@ -113,3 +114,25 @@ def test_distort_points_stays_finite_and_silent_for_astronomical_trial_steps() -
         warnings.simplefilter("error", RuntimeWarning)
         out = distort_points(pts, -0.08, shape)
     assert np.all(np.isfinite(out))
+
+
+def test_undistort_points_saturates_beyond_the_distortion_fold() -> None:
+    """Beyond the fold r(1 + k1 r^2) has no real inverse. The old fixed-point
+    iteration diverged to +/-inf; the inversion must instead saturate at the
+    fold radius and stay finite, because solver trial points routinely live
+    there."""
+    shape = (1080, 1920)
+    k1 = -0.25
+    centre, f = np.array([960.0, 540.0]), 1920.0
+    pts = np.array([[6160.0, 540.0], [-3200.0, 1900.0], [1e6, 1e6]])
+    assert np.all(np.hypot(*(pts - centre).T) / f > math.sqrt(-1.0 / (3.0 * k1)))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        out = undistort_points(pts, k1, shape)
+    assert np.all(np.isfinite(out))
+    radii = np.hypot(*(out - centre).T) / f
+    r_fold = math.sqrt(-1.0 / (3.0 * k1))
+    assert np.all(radii <= r_fold + 1e-9)
+    round_trip = distort_points(out, k1, shape)
+    assert np.all(np.isfinite(round_trip))
+    assert np.all(np.hypot(*(round_trip - centre).T) / f <= r_fold + 1e-9)

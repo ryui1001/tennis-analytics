@@ -4,11 +4,11 @@ import numpy as np
 from tennis_analytics.court.annotation import CornerAnnotation
 from tennis_analytics.court.calibration import Calibration, calibrate
 from tennis_analytics.court.evaluation import (
+    acceptance_verdict,
     corner_drift_median_px,
     evaluate_calibration,
     high_confidence_rate,
     per_marking_median_distance_px,
-    threshold_failures,
     video_calibration_summary,
 )
 from tennis_analytics.court.geometry import HALF_LENGTH_M, HALF_WIDTH_M, court_markings
@@ -59,6 +59,7 @@ def test_evaluate_reports_required_keys() -> None:
         "success_rate",
         "median_corner_error_px",
         "false_success_on_negative",
+        "negative_frames",
     }
 
 
@@ -97,22 +98,145 @@ def test_court_frame_marked_negative_is_a_false_success() -> None:
     assert result["false_success_on_negative"] == 1
 
 
-def test_threshold_failures_are_reported() -> None:
-    failing = {
-        "frames": 10,
-        "success_rate": 0.8,
-        "median_corner_error_px": 12.0,
-        "false_success_on_negative": 1,
-    }
-    reported = threshold_failures(failing)
-    assert len(reported) == 3
-    passing = {
-        "frames": 10,
+def test_annotations_from_other_videos_are_ignored() -> None:
+    """Timestamps collide between two videos; only the annotated video scores.
+
+    The acceptance run loads every annotation file in one directory, so a
+    sample2 mark at the same timestamp as a sample1 frame must not score it.
+    """
+    H = synthetic_H()
+    frame = _render_court(H)
+    annotation = CornerAnnotation(
+        "sample2-wide.mp4", 0, 0.0, court_to_image(H, CORNERS_M).tolist()
+    )
+    result = evaluate_calibration([(0.0, frame)], [annotation], video="sample1-near.mp4")
+    assert result["median_corner_error_px"] is None
+
+
+def test_annotation_of_the_same_video_is_still_scored() -> None:
+    H = synthetic_H()
+    frame = _render_court(H)
+    annotation = CornerAnnotation("x.mp4", 0, 0.0, court_to_image(H, CORNERS_M).tolist())
+    result = evaluate_calibration([(0.0, frame)], [annotation], video="x.mp4")
+    assert result["median_corner_error_px"] < 5.0
+
+
+def test_failed_calibration_is_not_scored_against_annotations() -> None:
+    """A failed calibration carries an identity matrix; its "corner error"
+    measures the identity, not the fit, and must not enter the median."""
+    annotation = CornerAnnotation(
+        "x.mp4", 0, 0.0, court_to_image(synthetic_H(), CORNERS_M).tolist()
+    )
+    result = evaluate_calibration([(0.0, _blank())], [annotation])
+    assert result["median_corner_error_px"] is None
+
+
+def test_negative_frames_are_not_in_the_success_rate_denominator() -> None:
+    """Negative frames are expected to fail; counting them as failures would
+    punish a run for the very evidence the criterion asks for."""
+    frame = _render_court(synthetic_H())
+    frames = [(0.0, frame), (1.0, frame), (2.0, _blank())]
+    result = evaluate_calibration(frames, [], negatives=[2.0])
+    assert result["frames"] == 3
+    assert result["negative_frames"] == 1
+    assert result["success_rate"] == 1.0
+
+
+def test_failed_video_calibration_summary_carries_no_pretended_measurements() -> None:
+    """A failed pooled calibration has no lines to measure; reporting zero
+    drift or per-marking distances for it would dress up a failure."""
+    failed = Calibration(np.eye(3), 0.0, 0, 0.0, 0.0, "failed", [0])
+    summary = video_calibration_summary(
+        failed, per_marking_median_distance_px={"baseline_near": 12.0}
+    )
+    assert summary["confidence"] == "failed"
+    assert "per_marking_median_distance_px" not in summary
+    assert summary["corner_drift_px"] is None
+
+
+def test_white_band_near_the_far_lines_cannot_hijack_the_fit() -> None:
+    """Regression (final review C2): a 10 px banner drawn between the far
+    service line and the far baseline pulled the court onto itself while the
+    fit still reported high confidence - measured at 4b70ad4 with corner
+    errors of 65/228/84 px at y=650/670/730. The seeded assignments and the
+    full-court evidence score must now refuse the banner-eating candidate at
+    high confidence; a frame the scene genuinely overpowers may survive only
+    as ``failed`` or ``low``.
+    """
+    H = synthetic_H()
+    truth = court_to_image(H, CORNERS_M)
+    for y in (650, 670, 730):
+        frame = _render_court(H)
+        cv2.rectangle(frame, (540, y), (1370, y + 10), (255, 255, 255), -1)
+        cal = calibrate(frame)
+        if cal.confidence != "high":
+            continue
+        pred = court_to_image(cal.H, CORNERS_M, k1=cal.k1, image_shape=cal.image_shape)
+        error = float(np.max(np.linalg.norm(pred - truth, axis=1)))
+        assert error < 12.0, f"band at y={y}: conf={cal.confidence} error={error:.1f} px"
+
+
+def _passing_result() -> dict:
+    return {
+        "frames": 20,
         "success_rate": 0.95,
+        "negative_frames": 3,
         "median_corner_error_px": 4.0,
         "false_success_on_negative": 0,
+        "per_frame_corner_drift_median_px": [1.0, 1.2, 0.8, 1.5],
+        "video_calibration": {
+            "confidence": "high",
+            "per_marking_median_distance_px": {
+                "baseline_near": 3.0,
+                "baseline_far": 4.0,
+                "service_near": 2.0,
+                "service_far": 3.5,
+            },
+        },
     }
-    assert threshold_failures(passing) == []
+
+
+def test_verdict_passes_every_criterion_with_full_evidence() -> None:
+    verdict = acceptance_verdict(_passing_result())
+    assert verdict == {
+        "success_rate": "pass",
+        "corner_accuracy": "pass",
+        "line_reprojection": "pass",
+        "negative_false_successes": "pass",
+        "corner_drift": "pass",
+        "video_calibration": "pass",
+    }
+
+
+def test_verdict_marks_missing_evidence_unmeasured() -> None:
+    """No annotations and no negative frames is missing evidence, not a pass."""
+    result = _passing_result()
+    result["median_corner_error_px"] = None
+    result["negative_frames"] = 0
+    result["per_frame_corner_drift_median_px"] = None
+    result["video_calibration"] = {"confidence": "failed"}
+    verdict = acceptance_verdict(result)
+    assert verdict["corner_accuracy"] == "unmeasured"
+    assert verdict["negative_false_successes"] == "unmeasured"
+    assert verdict["corner_drift"] == "unmeasured"
+    assert verdict["line_reprojection"] == "unmeasured"
+    assert verdict["video_calibration"] == "fail"
+
+
+def test_verdict_fails_each_breached_criterion() -> None:
+    result = _passing_result()
+    result["success_rate"] = 0.8
+    result["median_corner_error_px"] = 12.0
+    result["false_success_on_negative"] = 1
+    result["per_frame_corner_drift_median_px"] = [1.0, 6.0, 0.8, 1.5]
+    result["video_calibration"]["per_marking_median_distance_px"]["service_far"] = 25.0
+    verdict = acceptance_verdict(result)
+    assert verdict["success_rate"] == "fail"
+    assert verdict["corner_accuracy"] == "fail"
+    assert verdict["line_reprojection"] == "fail"
+    assert verdict["negative_false_successes"] == "fail"
+    assert verdict["corner_drift"] == "fail"
+    assert verdict["video_calibration"] == "pass"
 
 
 def _blank() -> np.ndarray:
@@ -203,4 +327,17 @@ def test_per_marking_median_distance_is_small_on_a_rendered_court() -> None:
     # must sit on its painted pixels (the rendered lines are 3 px wide).
     assert errors
     assert max(errors.values()) < 2.0
+    assert set(errors) <= {line.name for line in court_markings()}
+
+
+def test_per_marking_distance_skips_samples_that_round_onto_the_edge() -> None:
+    """A sample at ``width - 0.2`` passes the bounds check but its rounded
+    column equals ``width``; indexing the distance map with it raised
+    IndexError. Such samples must be skipped, not measured off the edge."""
+    mask = np.zeros((240, 100), np.uint8)
+    mask[:, 40:70] = 255
+    h_affine = np.array([[10.0, 0.0, 58.65], [0.0, 10.0, 120.0], [0.0, 0.0, 1.0]])
+    cal = Calibration(h_affine, 1.0, 4, 0.9, 0.5, "high", [0])
+    errors = per_marking_median_distance_px(cal, mask)
+    assert errors
     assert set(errors) <= {line.name for line in court_markings()}

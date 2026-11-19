@@ -47,9 +47,15 @@ def test_markings_name_every_painted_line() -> None:
 
 
 def test_service_lines_are_6_40_metres_from_the_net() -> None:
+    """The rulebook measure is net-to-service-line: 6.40 m.
+
+    The service centre line spans the two service lines and is 12.80 m long
+    (ISTF/ASTF rules), so each service line sits y = ±6.40 in a net-centred
+    frame. 5.485 m is the baseline-to-service-line distance, not the y value.
+    """
     lines = {line.name: line for line in court_markings()}
-    assert np.isclose(lines["service_near"].p0[1], -(11.885 - 6.40))
-    assert np.isclose(lines["service_far"].p0[1], 11.885 - 6.40)
+    assert np.isclose(lines["service_near"].p0[1], -6.40)
+    assert np.isclose(lines["service_far"].p0[1], 6.40)
 
 
 def test_singles_sidelines_sit_1_37_metres_inside_the_doubles_sidelines() -> None:
@@ -69,7 +75,7 @@ def test_centre_service_line_runs_between_the_service_lines() -> None:
     centre = lines["centre_service"]
     assert np.isclose(centre.p0[0], 0.0)
     assert np.isclose(centre.p1[0], 0.0)
-    assert np.isclose(abs(centre.p1[1] - centre.p0[1]), 2 * (11.885 - 6.40))
+    assert np.isclose(abs(centre.p1[1] - centre.p0[1]), 2 * 6.40)
 
 
 def test_court_keypoints_has_fourteen_named_intersections() -> None:
@@ -85,6 +91,6 @@ def test_court_keypoints_has_fourteen_named_intersections() -> None:
     ]
     by_name = {kp.name: kp.xy_m for kp in kps}
     assert np.allclose(by_name["baseline_far_left"], (-5.485, 11.885))
-    assert np.allclose(by_name["service_near_left"], (-4.115, -5.485))
-    assert np.allclose(by_name["centre_near"], (0.0, -5.485))
+    assert np.allclose(by_name["service_near_left"], (-4.115, -6.40))
+    assert np.allclose(by_name["centre_near"], (0.0, -6.40))
 

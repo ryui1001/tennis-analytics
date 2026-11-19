@@ -44,8 +44,8 @@ def test_overlay_draws_inner_markings_in_yellow() -> None:
     out = draw_court_overlay(np.zeros((480, 640, 3), np.uint8), cal)
     # centre_service crosses the net at court (0, 0) -> pixel (320, 240).
     assert _pixel(out, 240, 320) == [0, 220, 255]
-    # service_near sits at y = -5.485 m -> v = 240 - 18 * 5.485 = 141.3.
-    assert _pixel(out, 141, 320) == [0, 220, 255]
+    # service_near sits at y = -6.40 m -> v = 240 - 18 * 6.40 = 124.8.
+    assert _pixel(out, 125, 320) == [0, 220, 255]
 
 
 def test_overlay_draws_outer_boundary_in_red() -> None:

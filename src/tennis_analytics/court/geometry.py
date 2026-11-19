@@ -15,7 +15,11 @@ SERVICE_LINE_FROM_NET_M = 6.40
 HALF_LENGTH_M = COURT_LENGTH_M / 2
 HALF_WIDTH_M = COURT_WIDTH_M / 2
 HALF_SINGLES_WIDTH_M = SINGLES_WIDTH_M / 2
-SERVICE_LINE_Y_M = HALF_LENGTH_M - SERVICE_LINE_FROM_NET_M
+# y is measured from the net, and the rulebook places the service line 6.40 m
+# from the net (the service centre line spans the two service lines and is
+# 12.80 m long). 11.885 - 6.40 = 5.485 m is the baseline-to-service-line
+# distance; an earlier revision of this constant mistook it for the y value.
+SERVICE_LINE_Y_M = SERVICE_LINE_FROM_NET_M
 
 
 @dataclass(frozen=True)

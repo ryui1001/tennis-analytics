@@ -1,5 +1,7 @@
 """Homography application and line transfer between court metres and pixels."""
 
+import math
+
 import numpy as np
 
 
@@ -28,12 +30,23 @@ def _distortion_centre(image_shape: tuple[int, int]) -> tuple[np.ndarray, float]
 def undistort_points(
     pts_px: np.ndarray, k1: float, image_shape: tuple[int, int]
 ) -> np.ndarray:
-    """Remove first-order radial distortion from pixel coordinates."""
+    """Remove first-order radial distortion from pixel coordinates.
+
+    For ``k1 < 0`` the model maps radii past ``r_fold = sqrt(-1/(3 k1))``
+    back through the principal point, and ``distort_points`` cannot invert
+    the result. Observed offsets are therefore saturated at the fold so the
+    output stays on the same side as the input and remains invertible.
+    """
     pts_px = _check_points(pts_px)
     centre, f = _distortion_centre(image_shape)
     d = pts_px - centre
-    r2 = (d[:, 0] ** 2 + d[:, 1] ** 2) / f**2
-    return centre + d * (1.0 + k1 * r2)[:, np.newaxis]
+    raw_r = np.hypot(d[:, 0], d[:, 1])
+    r = np.clip(raw_r / f, 0.0, 8.0)
+    if k1 < 0.0:
+        np.clip(r, 0.0, math.sqrt(-1.0 / (3.0 * k1)), out=r)
+    radius = r * (1.0 + k1 * r * r) * f
+    unit = np.divide(d, raw_r[:, np.newaxis], out=np.zeros_like(d), where=raw_r[:, np.newaxis] > 0.0)
+    return centre + unit * radius[:, np.newaxis]
 
 
 def distort_points(
@@ -46,7 +59,10 @@ def distort_points(
 
     Offsets are clamped to eight focal scales: least-squares trial steps can
     land astronomically far off-frame and squaring such an offset overflows
-    float64, while no in-frame point comes anywhere near the clamp.
+    float64, while no in-frame point comes anywhere near the clamp. For
+    ``k1 < 0`` the map folds at ``r_fold = sqrt(-1/(3 k1))``; offsets beyond
+    the fold's image saturate to the fold radius instead of iterating
+    through the flip, so every output is finite and invertible.
     """
     pts_undist_px = _check_points(pts_undist_px)
     if k1 == 0.0:
@@ -54,15 +70,30 @@ def distort_points(
     centre, f = _distortion_centre(image_shape)
     limit = 8.0 * f
     d_u = np.clip(pts_undist_px - centre, -limit, limit)
+    if k1 < 0.0:
+        r_fold = math.sqrt(-1.0 / (3.0 * k1))
+        cap = min(r_fold, 8.0) * f
+    else:
+        r_fold = 0.0
+        cap = limit
     d_d = d_u.copy()
     for _ in range(8):
-        np.clip(d_d, -limit, limit, out=d_d)
+        np.clip(d_d, -cap, cap, out=d_d)
         r2 = (d_d[:, 0] ** 2 + d_d[:, 1] ** 2) / f**2
         scale = 1.0 + k1 * r2
         derivative = 1.0 + 3.0 * k1 * r2
         d_d = d_d - (d_d * scale[:, np.newaxis] - d_u) / np.maximum(derivative, 0.2)[
             :, np.newaxis
         ]
+    np.clip(d_d, -cap, cap, out=d_d)
+    if k1 < 0.0:
+        s = np.hypot(d_u[:, 0], d_u[:, 1]) / f
+        s_fold = r_fold * (1.0 + k1 * r_fold * r_fold)
+        beyond = s >= s_fold
+        if beyond.any():
+            raw = s[beyond] * f
+            unit = d_u[beyond] / raw[:, np.newaxis]
+            d_d[beyond] = unit * (r_fold * f)
     return centre + d_d
 
 

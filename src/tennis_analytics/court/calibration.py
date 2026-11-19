@@ -10,8 +10,13 @@ import numpy as np
 
 from tennis_analytics.court.geometry import HALF_LENGTH_M, HALF_WIDTH_M
 from tennis_analytics.court.homography import court_to_image
-from tennis_analytics.court.lines import cluster_collinear, court_line_mask, detect_segments
-from tennis_analytics.court.solve import FitResult, Keypoint, fit_court
+from tennis_analytics.court.lines import (
+    cluster_collinear,
+    court_line_mask,
+    detect_segments,
+    line_angle_from_horizontal,
+)
+from tennis_analytics.court.solve import HORIZONTAL_TOL_DEG, FitResult, Keypoint, fit_court
 
 CONFIDENCE_LEVELS = ("high", "low", "failed")
 MAX_REPROJ_ERROR_PX = 20.0
@@ -168,8 +173,10 @@ def save_calibration(cal: Calibration, path: Path, *, video: str) -> None:
 def load_calibration(path: Path) -> Calibration:
     """Read a calibration file, rejecting a homography that is not 3x3.
 
-    Files written before ``k1``, ``image_shape`` and ``keypoints`` existed stay
-    readable: those fields fall back to their dataclass defaults.
+    Files written before ``support``, ``k1``, ``image_shape`` and ``keypoints``
+    existed stay readable: those fields fall back to their dataclass defaults,
+    and a support of zero keeps such a file out of any decision the field
+    gates.
     """
     payload = json.loads(Path(path).read_text())
     H = np.asarray(payload["H"], dtype=float)
@@ -180,7 +187,7 @@ def load_calibration(path: Path) -> Calibration:
         H=H,
         reproj_error_px=float(payload["reproj_error_px"]),
         inlier_lines=int(payload["inlier_lines"]),
-        support=float(payload["support"]),
+        support=float(payload.get("support", 0.0)),
         court_coverage=float(payload["court_coverage"]),
         confidence=str(payload["confidence"]),
         source_frames=[int(frame) for frame in payload["source_frames"]],
@@ -292,6 +299,27 @@ def temporal_consensus_mask(masks: Sequence[np.ndarray]) -> np.ndarray | None:
     return np.where(pooled, 255, 0).astype(np.uint8)
 
 
+def _may_hold_court(mask: np.ndarray, min_length_px: float) -> bool:
+    """True when a frame's own mask carries line families a court could explain.
+
+    ``mask.any()`` would credit crowd rows and replay banners as detections;
+    requiring two horizontal and two slanted line clusters is the cheapest
+    structure a court homography needs, so a frame joins the pooling
+    majority only when it plausibly sees the court at all.
+    """
+    segments = detect_segments(mask, min_length_px=min_length_px)
+    if not segments:
+        return False
+    lines = cluster_collinear(
+        segments,
+        angle_tol_deg=CLUSTER_ANGLE_TOL_DEG,
+        offset_tol_px=CLUSTER_OFFSET_TOL_PX,
+    )
+    horizontals = sum(1 for line in lines if line_angle_from_horizontal(line) <= HORIZONTAL_TOL_DEG)
+    slanted = len(lines) - horizontals
+    return horizontals >= 2 and slanted >= 2
+
+
 def calibrate_video(
     frames: Sequence[np.ndarray],
     *,
@@ -315,13 +343,13 @@ def calibrate_video(
     failed = _failed_calibration(src_ids, image_shape)
 
     masks = [court_line_mask(frame) for frame in frames]
-    if sum(1 for mask in masks if mask.any()) * 2 < len(frames):
+    min_length_px = max(40.0, MIN_SEGMENT_LENGTH_FRACTION * frames[0].shape[1])
+    if sum(1 for mask in masks if _may_hold_court(mask, min_length_px)) * 2 < len(frames):
         return failed
     pooled_mask = temporal_consensus_mask(masks)
     if pooled_mask is None:
         return failed
 
-    min_length_px = max(40.0, MIN_SEGMENT_LENGTH_FRACTION * frames[0].shape[1])
     result = _fit_mask(pooled_mask, min_length_px)
     if result is None:
         return failed
