@@ -8,13 +8,15 @@ import pytest
 from tennis_analytics.court.calibration import (
     Calibration,
     calibrate,
+    calibrate_video,
     classify_confidence,
     court_coverage,
     load_calibration,
     save_calibration,
 )
 from tennis_analytics.court.geometry import court_markings
-from tennis_analytics.court.homography import court_to_image
+from tennis_analytics.court.homography import court_to_image, quadrilateral_homography
+from tennis_analytics.court.solve import Keypoint
 
 
 def test_confidence_levels() -> None:
@@ -22,7 +24,11 @@ def test_confidence_levels() -> None:
     assert classify_confidence(**args) == "high"
     assert classify_confidence(**{**args, "reproj_error_px": 25.0}) == "low"
     assert classify_confidence(**{**args, "inlier_lines": 3}) == "failed"
-    assert classify_confidence(**{**args, "coverage": 0.2}) == "low"
+    # The revised floor is 10% of the image (S1 design section 5): the standard
+    # fixed-camera compositions cover 0.13 - 0.28, so only extreme pull-backs
+    # or spurious detections may sit below it.
+    assert classify_confidence(**{**args, "coverage": 0.13}) == "high"
+    assert classify_confidence(**{**args, "coverage": 0.05}) == "low"
 
 
 def test_weak_held_out_support_is_a_failure() -> None:
@@ -53,6 +59,62 @@ def test_save_and_load_round_trip(tmp_path: Path) -> None:
     path = tmp_path / "calibration.json"
     save_calibration(cal, path, video="x.mp4")
     assert load_calibration(path) == cal
+
+
+def test_round_trip_keeps_distortion_image_shape_and_keypoints(tmp_path: Path) -> None:
+    keypoints = (
+        Keypoint("baseline_far_left", (-5.485, 11.885), (230.5, 100.25), "visible"),
+        Keypoint("centre_near", (0.0, -5.485), (320.0, 250.75), "occluded"),
+    )
+    cal = Calibration(
+        np.eye(3),
+        1.5,
+        4,
+        0.95,
+        0.7,
+        "high",
+        [0, 5],
+        k1=-0.037,
+        image_shape=(720, 1280),
+        keypoints=keypoints,
+    )
+    path = tmp_path / "calibration.json"
+    save_calibration(cal, path, video="x.mp4")
+    assert load_calibration(path) == cal
+
+    payload = json.loads(path.read_text())
+    assert payload["k1"] == -0.037
+    assert payload["image_shape"] == [720, 1280]
+    assert payload["keypoints"][0] == {
+        "name": "baseline_far_left",
+        "court_xy_m": [-5.485, 11.885],
+        "image_xy_px": [230.5, 100.25],
+        "status": "visible",
+    }
+    assert payload["keypoints"][1]["status"] == "occluded"
+
+
+def test_load_fills_defaults_for_files_without_the_new_fields(tmp_path: Path) -> None:
+    """Calibrations saved before the k1 / image_shape / keypoints fields exist."""
+    path = tmp_path / "old.json"
+    path.write_text(
+        json.dumps(
+            {
+                "video": "x.mp4",
+                "H": np.eye(3).tolist(),
+                "reproj_error_px": 1.0,
+                "inlier_lines": 4,
+                "support": 0.9,
+                "court_coverage": 0.5,
+                "confidence": "high",
+                "source_frames": [0],
+            }
+        )
+    )
+    cal = load_calibration(path)
+    assert cal.k1 == 0.0
+    assert cal.image_shape == (1080, 1920)
+    assert cal.keypoints == ()
 
 
 def test_saved_file_matches_the_documented_shape(tmp_path: Path) -> None:
@@ -108,6 +170,19 @@ def synthetic_H() -> np.ndarray:
     )
 
 
+def _synthetic_H() -> np.ndarray:
+    """The same behind-the-baseline view fitted into a 640x480 frame.
+
+    Solving from four chosen corner pixels keeps every marking far enough from
+    its neighbours that the collinear clustering cannot merge two lines, which
+    a uniform down-scale of ``synthetic_H`` would at this frame size.
+    """
+    return quadrilateral_homography(
+        _COURT_CORNERS,
+        np.array([[5.0, 445.0], [635.0, 445.0], [410.0, 100.0], [230.0, 100.0]]),
+    )
+
+
 def _render_court(H: np.ndarray, size: tuple[int, int] = FRAME_SIZE) -> np.ndarray:
     """Paint a court-coloured surface and its markings as a camera would see them."""
     frame = np.full((*size, 3), SURROUND, np.uint8)
@@ -131,6 +206,8 @@ def test_calibrate_succeeds_on_rendered_court() -> None:
     assert cal.confidence in {"high", "low"}
     assert cal.inlier_lines >= 4
     assert cal.source_frames == [0]
+    assert cal.image_shape == FRAME_SIZE
+    assert len(cal.keypoints) == 14
     error = np.linalg.norm(
         court_to_image(cal.H, _COURT_CORNERS) - court_to_image(synthetic_H(), _COURT_CORNERS),
         axis=1,
@@ -163,3 +240,31 @@ def test_calibrate_fails_on_blank_frame() -> None:
     assert cal.confidence == "failed"
     assert cal.inlier_lines == 0
     assert cal.source_frames == [0]
+    assert cal.image_shape == FRAME_SIZE
+
+
+def test_calibrate_video_eliminates_transient_occlusions_and_stabilises_corners() -> None:
+    H = _synthetic_H()
+    base = _render_court(H, size=(480, 640))
+    frames = []
+    for i in range(6):
+        f = base.copy()
+        # Simulate a moving player occluding a different part of the lines on each frame
+        cv2.rectangle(f, (80 + i * 70, 150), (140 + i * 70, 380), (40, 90, 40), -1)
+        frames.append(f)
+    cal = calibrate_video(frames)
+    assert cal.confidence == "high"
+    assert len(cal.keypoints) == 14
+    assert cal.source_frames == [0, 1, 2, 3, 4, 5]
+
+
+def test_calibrate_video_fails_when_frames_have_no_court() -> None:
+    blank = np.full((480, 640, 3), (40, 90, 40), np.uint8)
+    cal = calibrate_video([blank, blank, blank])
+    assert cal.confidence == "failed"
+
+
+def test_calibrate_video_fails_without_any_frames() -> None:
+    cal = calibrate_video([])
+    assert cal.confidence == "failed"
+    assert cal.source_frames == []

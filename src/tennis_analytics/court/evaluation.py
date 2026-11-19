@@ -39,7 +39,9 @@ def _nearest_annotation(
 
 def _corner_error_px(cal: Calibration, annotation: CornerAnnotation) -> float:
     expected = np.asarray(annotation.corners_px, dtype=float)
-    predicted = court_to_image(cal.H, _CORNERS_M)
+    predicted = court_to_image(
+        cal.H, _CORNERS_M, k1=cal.k1, image_shape=cal.image_shape
+    )
     return float(np.max(np.linalg.norm(predicted - expected, axis=1)))
 
 

@@ -1,6 +1,7 @@
 """Calibration result, confidence classification and the on-disk format."""
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -10,12 +11,12 @@ import numpy as np
 from tennis_analytics.court.geometry import HALF_LENGTH_M, HALF_WIDTH_M
 from tennis_analytics.court.homography import court_to_image
 from tennis_analytics.court.lines import cluster_collinear, court_line_mask, detect_segments
-from tennis_analytics.court.solve import fit_court
+from tennis_analytics.court.solve import FitResult, Keypoint, fit_court
 
 CONFIDENCE_LEVELS = ("high", "low", "failed")
 MAX_REPROJ_ERROR_PX = 20.0
 MIN_INLIER_LINES = 4
-MIN_COURT_COVERAGE = 0.4
+MIN_COURT_COVERAGE = 0.10
 MIN_SUPPORT = 0.4
 MIN_SUPPORT_FOR_HIGH = 0.7
 # Lines are required to be this fraction of the frame width, so that the
@@ -24,6 +25,10 @@ MIN_SUPPORT_FOR_HIGH = 0.7
 MIN_SEGMENT_LENGTH_FRACTION = 0.06
 CLUSTER_ANGLE_TOL_DEG = 3.0
 CLUSTER_OFFSET_TOL_PX = 10.0
+# A pooled pixel counts as a painted line only if the frames that saw the court
+# show it white this often. A player or a shadow never stands still long enough
+# to reach the share, while every real line survives every frame.
+POOL_WHITE_CONSENSUS = 0.35
 
 _COURT_CORNERS = np.array(
     [
@@ -42,6 +47,10 @@ class Calibration:
 
     ``support`` is the fraction of samples on court markings the fit was *not*
     computed from that land within a few pixels of a detected white line.
+    ``H`` maps court metres to ideal (undistorted) pixels; ``k1`` is the radial
+    distortion that carries them onto the real image, whose size ``image_shape``
+    gives the distortion centre for. ``keypoints`` are the 14 court
+    intersections projected through ``(H, k1)``, each with its visibility.
     """
 
     H: np.ndarray
@@ -51,6 +60,9 @@ class Calibration:
     court_coverage: float
     confidence: str
     source_frames: list[int]
+    k1: float = 0.0
+    image_shape: tuple[int, int] = (1080, 1920)
+    keypoints: tuple[Keypoint, ...] = ()
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, Calibration):
@@ -63,6 +75,9 @@ class Calibration:
             and self.court_coverage == other.court_coverage
             and self.confidence == other.confidence
             and list(self.source_frames) == list(other.source_frames)
+            and self.k1 == other.k1
+            and tuple(self.image_shape) == tuple(other.image_shape)
+            and tuple(self.keypoints) == tuple(other.keypoints)
         )
 
 
@@ -90,15 +105,35 @@ def classify_confidence(
     return "high"
 
 
-def court_coverage(H: np.ndarray, image_shape: tuple[int, int]) -> float:
+def court_coverage(H: np.ndarray, image_shape: tuple[int, int], *, k1: float = 0.0) -> float:
     """Return the fraction of the image covered by the projected court."""
     height, width = image_shape
-    court = court_to_image(H, _COURT_CORNERS).astype(np.float32)
+    court = court_to_image(H, _COURT_CORNERS, k1=k1, image_shape=image_shape).astype(np.float32)
     image = np.array(
         [[0.0, 0.0], [width, 0.0], [width, height], [0.0, height]], dtype=np.float32
     )
     area, _ = cv2.intersectConvexConvex(court, image)
     return float(area / (width * height))
+
+
+def _keypoint_to_json(keypoint: Keypoint) -> dict:
+    return {
+        "name": keypoint.name,
+        "court_xy_m": list(keypoint.court_xy_m),
+        "image_xy_px": list(keypoint.image_xy_px),
+        "status": keypoint.status,
+    }
+
+
+def _keypoint_from_json(payload: dict) -> Keypoint:
+    court_xy = [float(value) for value in payload["court_xy_m"]]
+    image_xy = [float(value) for value in payload["image_xy_px"]]
+    return Keypoint(
+        str(payload["name"]),
+        (court_xy[0], court_xy[1]),
+        (image_xy[0], image_xy[1]),
+        str(payload["status"]),
+    )
 
 
 def save_calibration(cal: Calibration, path: Path, *, video: str) -> None:
@@ -112,16 +147,24 @@ def save_calibration(cal: Calibration, path: Path, *, video: str) -> None:
         "court_coverage": cal.court_coverage,
         "confidence": cal.confidence,
         "source_frames": list(cal.source_frames),
+        "k1": cal.k1,
+        "image_shape": list(cal.image_shape),
+        "keypoints": [_keypoint_to_json(keypoint) for keypoint in cal.keypoints],
     }
     Path(path).write_text(json.dumps(payload, indent=2) + "\n")
 
 
 def load_calibration(path: Path) -> Calibration:
-    """Read a calibration file, rejecting a homography that is not 3x3."""
+    """Read a calibration file, rejecting a homography that is not 3x3.
+
+    Files written before ``k1``, ``image_shape`` and ``keypoints`` existed stay
+    readable: those fields fall back to their dataclass defaults.
+    """
     payload = json.loads(Path(path).read_text())
     H = np.asarray(payload["H"], dtype=float)
     if H.shape != (3, 3):
         raise ValueError(f"homography must be 3x3, got {H.shape}")
+    image_shape = tuple(int(value) for value in payload.get("image_shape", (1080, 1920)))
     return Calibration(
         H=H,
         reproj_error_px=float(payload["reproj_error_px"]),
@@ -130,35 +173,33 @@ def load_calibration(path: Path) -> Calibration:
         court_coverage=float(payload["court_coverage"]),
         confidence=str(payload["confidence"]),
         source_frames=[int(frame) for frame in payload["source_frames"]],
+        k1=float(payload.get("k1", 0.0)),
+        image_shape=image_shape,
+        keypoints=tuple(
+            _keypoint_from_json(keypoint) for keypoint in payload.get("keypoints", ())
+        ),
     )
 
 
-def calibrate(frame: np.ndarray, *, source_frame: int = 0) -> Calibration:
-    """Estimate the court homography for one frame.
-
-    Every early exit returns ``confidence="failed"`` with an identity matrix and
-    zeroed measurements, so a caller can never mistake a failure for a usable
-    transform.
-    """
-    failed = Calibration(np.eye(3), 0.0, 0, 0.0, 0.0, "failed", [source_frame])
-
-    mask = court_line_mask(frame)
-    if not mask.any():
-        return failed
-    min_length_px = max(40.0, MIN_SEGMENT_LENGTH_FRACTION * frame.shape[1])
-    segments = detect_segments(mask, min_length_px=min_length_px)
-    if not segments:
-        return failed
-    lines = cluster_collinear(
-        segments,
-        angle_tol_deg=CLUSTER_ANGLE_TOL_DEG,
-        offset_tol_px=CLUSTER_OFFSET_TOL_PX,
+def _failed_calibration(source_frames: list[int], image_shape: tuple[int, int]) -> Calibration:
+    return Calibration(
+        np.eye(3),
+        0.0,
+        0,
+        0.0,
+        0.0,
+        "failed",
+        source_frames,
+        image_shape=image_shape,
     )
-    result = fit_court(lines, mask)
-    if result is None:
-        return failed
 
-    coverage = court_coverage(result.H, frame.shape[:2])
+
+def _calibration_from_fit(
+    result: FitResult,
+    image_shape: tuple[int, int],
+    source_frames: list[int],
+) -> Calibration:
+    coverage = court_coverage(result.H, image_shape, k1=result.k1)
     confidence = classify_confidence(
         reproj_error_px=result.reproj_error_px,
         inlier_lines=result.inlier_lines,
@@ -172,5 +213,83 @@ def calibrate(frame: np.ndarray, *, source_frame: int = 0) -> Calibration:
         support=result.support,
         court_coverage=coverage,
         confidence=confidence,
-        source_frames=[source_frame],
+        source_frames=source_frames,
+        k1=result.k1,
+        image_shape=image_shape,
+        keypoints=result.keypoints,
     )
+
+
+def _fit_mask(mask: np.ndarray, min_length_px: float) -> FitResult | None:
+    segments = detect_segments(mask, min_length_px=min_length_px)
+    if not segments:
+        return None
+    lines = cluster_collinear(
+        segments,
+        angle_tol_deg=CLUSTER_ANGLE_TOL_DEG,
+        offset_tol_px=CLUSTER_OFFSET_TOL_PX,
+    )
+    return fit_court(lines, mask)
+
+
+def calibrate(frame: np.ndarray, *, source_frame: int = 0) -> Calibration:
+    """Estimate the court homography for one frame.
+
+    Every early exit returns ``confidence="failed"`` with an identity matrix and
+    zeroed measurements, so a caller can never mistake a failure for a usable
+    transform.
+    """
+    image_shape = (int(frame.shape[0]), int(frame.shape[1]))
+    failed = _failed_calibration([source_frame], image_shape)
+
+    mask = court_line_mask(frame)
+    if not mask.any():
+        return failed
+    min_length_px = max(40.0, MIN_SEGMENT_LENGTH_FRACTION * frame.shape[1])
+    result = _fit_mask(mask, min_length_px)
+    if result is None:
+        return failed
+
+    return _calibration_from_fit(result, image_shape, [source_frame])
+
+
+def calibrate_video(
+    frames: Sequence[np.ndarray],
+    *,
+    source_frames: Sequence[int] | None = None,
+) -> Calibration:
+    """Estimate one calibration from several frames of the same fixed camera.
+
+    Each frame's white-line mask is pooled with a temporal consensus: a pixel
+    is kept only if the frames that saw the court agree it is white often
+    enough (``POOL_WHITE_CONSENSUS``). Players and shadows move and never reach
+    that share, so the pooled mask shows the painted lines undisturbed, and the
+    fit is computed once for the whole video instead of drifting frame by
+    frame.
+    """
+    if source_frames is None:
+        src_ids = list(range(len(frames)))
+    else:
+        src_ids = [int(frame) for frame in source_frames]
+    if not frames:
+        return _failed_calibration(src_ids, (1080, 1920))
+
+    image_shape = (int(frames[0].shape[0]), int(frames[0].shape[1]))
+    failed = _failed_calibration(src_ids, image_shape)
+
+    masks = [court_line_mask(frame) for frame in frames]
+    valid_masks = [mask for mask in masks if mask.any()]
+    if len(valid_masks) * 2 < len(frames):
+        return failed
+
+    pooled_mask = np.where(
+        np.mean([mask > 0 for mask in valid_masks], axis=0) >= POOL_WHITE_CONSENSUS,
+        255,
+        0,
+    ).astype(np.uint8)
+    min_length_px = max(40.0, MIN_SEGMENT_LENGTH_FRACTION * frames[0].shape[1])
+    result = _fit_mask(pooled_mask, min_length_px)
+    if result is None:
+        return failed
+
+    return _calibration_from_fit(result, image_shape, src_ids)
