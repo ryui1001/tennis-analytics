@@ -13,19 +13,32 @@ from tennis_analytics.court.calibration import (
     load_calibration,
     save_calibration,
 )
-from tennis_analytics.court.geometry import court_template
+from tennis_analytics.court.geometry import court_markings
 from tennis_analytics.court.homography import court_to_image
 
 
 def test_confidence_levels() -> None:
-    assert classify_confidence(reproj_error_px=2.0, inlier_lines=4, coverage=0.8) == "high"
-    assert classify_confidence(reproj_error_px=25.0, inlier_lines=4, coverage=0.8) == "low"
-    assert classify_confidence(reproj_error_px=2.0, inlier_lines=3, coverage=0.8) == "failed"
-    assert classify_confidence(reproj_error_px=2.0, inlier_lines=4, coverage=0.2) == "low"
+    args = {"reproj_error_px": 2.0, "inlier_lines": 4, "coverage": 0.8, "support": 0.95}
+    assert classify_confidence(**args) == "high"
+    assert classify_confidence(**{**args, "reproj_error_px": 25.0}) == "low"
+    assert classify_confidence(**{**args, "inlier_lines": 3}) == "failed"
+    assert classify_confidence(**{**args, "coverage": 0.2}) == "low"
+
+
+def test_weak_held_out_support_is_a_failure() -> None:
+    """Markings the fit was not built from must confirm it, or the fit is out.
+
+    Four lines always admit a homography; what makes a fit trustworthy is that
+    the singles and centre lines the solver never saw land on painted white.
+    """
+    args = {"reproj_error_px": 2.0, "inlier_lines": 6, "coverage": 0.8}
+    assert classify_confidence(**{**args, "support": 0.95}) == "high"
+    assert classify_confidence(**{**args, "support": 0.5}) == "low"
+    assert classify_confidence(**{**args, "support": 0.2}) == "failed"
 
 
 def test_coverage_is_full_when_court_fills_image() -> None:
-    # 60 画素/メートルなら、コートの幅が画像幅を覆い、高さは上下とも画面外に出る。
+    # At 60 px per metre the court spans the frame width and both ends leave the image.
     H = np.array([[60.0, 0.0, 320.0], [0.0, 60.0, 240.0], [0.0, 0.0, 1.0]])
     assert court_coverage(H, (480, 640)) > 0.9
 
@@ -36,14 +49,14 @@ def test_coverage_is_zero_when_court_is_outside_the_image() -> None:
 
 
 def test_save_and_load_round_trip(tmp_path: Path) -> None:
-    cal = Calibration(np.eye(3), 1.5, 4, 0.7, "high", [0])
+    cal = Calibration(np.eye(3), 1.5, 4, 0.95, 0.7, "high", [0])
     path = tmp_path / "calibration.json"
     save_calibration(cal, path, video="x.mp4")
     assert load_calibration(path) == cal
 
 
 def test_saved_file_matches_the_documented_shape(tmp_path: Path) -> None:
-    cal = Calibration(np.eye(3), 1.5, 4, 0.7, "high", [0])
+    cal = Calibration(np.eye(3), 1.5, 4, 0.95, 0.7, "high", [0])
     path = tmp_path / "calibration.json"
     save_calibration(cal, path, video="x.mp4")
     payload = json.loads(path.read_text())
@@ -71,14 +84,36 @@ def test_load_rejects_a_homography_that_is_not_3x3(tmp_path: Path) -> None:
         load_calibration(path)
 
 
+SURROUND = (90, 110, 90)
+SURFACE = (200, 120, 60)
+FRAME_SIZE = (1080, 1920)
+_COURT_CORNERS = np.array(
+    [[-5.485, -11.885], [5.485, -11.885], [5.485, 11.885], [-5.485, 11.885]]
+)
+
+
 def synthetic_H() -> np.ndarray:
-    return np.array([[16.0, 2.0, 320.0], [1.0, -12.0, 230.0], [0.004, 0.005, 1.0]])
+    """A camera standing close behind the near baseline of a 1920x1080 frame.
+
+    This is the view the tournament footage is shot in: the near baseline spans
+    the frame, the far end is compressed to a few hundred pixels, and the two
+    side lines differ in image angle by roughly 40 degrees.
+    """
+    return np.array(
+        [
+            [1640.0, 954.0, 19743.1],
+            [0.0, 538.7, 13697.4],
+            [0.0, 1.0, 20.695],
+        ]
+    )
 
 
-def _render_court(H: np.ndarray, size: tuple[int, int]) -> np.ndarray:
-    height, width = size
-    frame = np.full((height, width, 3), (40, 90, 40), np.uint8)
-    for line in court_template():
+def _render_court(H: np.ndarray, size: tuple[int, int] = FRAME_SIZE) -> np.ndarray:
+    """Paint a court-coloured surface and its markings as a camera would see them."""
+    frame = np.full((*size, 3), SURROUND, np.uint8)
+    corners = np.round(court_to_image(H, _COURT_CORNERS)).astype(np.int32)
+    cv2.fillConvexPoly(frame, corners, SURFACE)
+    for line in court_markings():
         ends = court_to_image(H, np.array([line.p0, line.p1], dtype=float))
         cv2.line(
             frame,
@@ -91,15 +126,39 @@ def _render_court(H: np.ndarray, size: tuple[int, int]) -> np.ndarray:
 
 
 def test_calibrate_succeeds_on_rendered_court() -> None:
-    frame = _render_court(synthetic_H(), size=(480, 640))
+    frame = _render_court(synthetic_H())
     cal = calibrate(frame, source_frame=0)
     assert cal.confidence in {"high", "low"}
     assert cal.inlier_lines >= 4
     assert cal.source_frames == [0]
+    error = np.linalg.norm(
+        court_to_image(cal.H, _COURT_CORNERS) - court_to_image(synthetic_H(), _COURT_CORNERS),
+        axis=1,
+    )
+    assert float(np.median(error)) < 5.0
+
+
+def test_calibrate_fails_on_a_bright_surface_that_is_not_a_court() -> None:
+    """A painted rectangle is not a court.
+
+    Four white lines always admit a homography. What makes a fit trustworthy is
+    that the singles and centre markings the solver never used land on painted
+    white as well, and an arbitrary quadrangle has none of them.
+    """
+    frame = np.full((*FRAME_SIZE, 3), SURROUND, np.uint8)
+    quad = np.array([[300, 400], [1500, 400], [1700, 950], [150, 950]], np.int32)
+    cv2.fillConvexPoly(frame, quad, SURFACE)
+    for p0, p1 in ((quad[0], quad[1]), (quad[1], quad[2]), (quad[2], quad[3]), (quad[3], quad[0])):
+        cv2.line(frame, tuple(p0), tuple(p1), (255, 255, 255), 5)
+    for x in (700, 1100):
+        cv2.line(frame, (x, 400), (x + 60, 950), (255, 255, 255), 5)
+    cal = calibrate(frame)
+    assert cal.confidence == "failed"
+    assert cal.support < 0.2
 
 
 def test_calibrate_fails_on_blank_frame() -> None:
-    frame = np.full((480, 640, 3), (40, 90, 40), np.uint8)
+    frame = np.full((*FRAME_SIZE, 3), SURROUND, np.uint8)
     cal = calibrate(frame)
     assert cal.confidence == "failed"
     assert cal.inlier_lines == 0

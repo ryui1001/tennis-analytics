@@ -5,31 +5,116 @@ from tennis_analytics.court.lines import (
     InfiniteLine,
     Segment,
     cluster_collinear,
+    court_line_mask,
+    court_region,
     detect_segments,
+    line_angle_from_horizontal,
+    line_y_intercept,
     segment_to_line,
-    white_line_mask,
 )
 
-
-def test_white_line_is_kept_and_background_is_dropped() -> None:
-    frame = np.full((200, 200, 3), (60, 120, 60), np.uint8)
-    cv2.line(frame, (10, 100), (190, 100), (255, 255, 255), 3)
-    mask = white_line_mask(frame)
-    assert mask[100, 100] == 255
-    assert mask[10, 10] == 0
-
-
-def test_empty_scene_returns_empty_mask() -> None:
-    frame = np.full((50, 50, 3), (60, 120, 60), np.uint8)
-    assert int(white_line_mask(frame).sum()) == 0
+SURROUND = (90, 110, 90)
+COURT_BLUE = (200, 120, 60)
+# The same surface a shadow crosses: halving BGR keeps the L*a*b* hue within a
+# degree of the lit colour (-82 deg) while halving chroma, which is exactly what
+# a fixed camera sees when clouds move over a court.
+COURT_IN_SHADOW = (80, 48, 24)
+COURT_QUAD = np.array([[120, 200], [520, 200], [600, 460], [40, 460]], dtype=np.int32)
 
 
-def test_mask_is_single_channel_uint8() -> None:
-    frame = np.full((20, 30, 3), (60, 120, 60), np.uint8)
-    mask = white_line_mask(frame)
-    assert mask.shape == (20, 30)
+def _scene() -> np.ndarray:
+    frame = np.full((480, 640, 3), SURROUND, np.uint8)
+    cv2.fillConvexPoly(frame, COURT_QUAD, COURT_BLUE)
+    return frame
+
+
+def test_court_region_covers_the_blue_surface_only() -> None:
+    region = court_region(_scene())
+    assert region.shape == (480, 640)
+    assert region[330, 320] == 255
+    assert region[20, 20] == 0
+
+
+def test_court_region_is_empty_when_there_is_no_court() -> None:
+    frame = np.full((480, 640, 3), SURROUND, np.uint8)
+    assert int(court_region(frame).sum()) == 0
+
+
+def test_court_region_spans_a_shadow_across_the_surface() -> None:
+    """A shadow must not cut the surface in half.
+
+    Sun and cloud move the surface chroma by more than a third while its hue
+    stays put, so a fixed chroma floor keeps the lit half and throws away every
+    line painted on the shaded one.
+    """
+    frame = np.full((480, 640, 3), SURROUND, np.uint8)
+    cv2.fillConvexPoly(frame, COURT_QUAD, COURT_BLUE)
+    shaded = COURT_QUAD.copy()
+    shaded[1, 0] = shaded[2, 0] = 320
+    cv2.fillConvexPoly(frame, shaded, COURT_IN_SHADOW)
+
+    region = court_region(frame)
+    assert region[400, 80] == 255, "shaded half of the surface"
+    assert region[400, 300] == 255, "shaded half of the surface"
+    assert region[400, 560] == 255, "lit half of the surface"
+    assert region[20, 20] == 0
+
+
+def test_court_region_does_not_grow_into_an_object_of_another_hue() -> None:
+    """Growing the surface by colour must stop at objects that are merely loud.
+
+    A red van parked beside the fence is far more chromatic than the court, and
+    touching the surface in the image, but it is not the surface.
+    """
+    frame = np.full((480, 640, 3), SURROUND, np.uint8)
+    cv2.fillConvexPoly(frame, COURT_QUAD, COURT_BLUE)
+    cv2.rectangle(frame, (600, 300), (639, 460), (40, 40, 200), -1)
+
+    region = court_region(frame)
+    assert region[430, 620] == 0, "the van is not surface"
+    assert region[430, 570] == 255, "the court beside it is"
+
+
+def test_court_line_mask_keeps_a_line_on_the_court() -> None:
+    frame = _scene()
+    cv2.line(frame, (150, 300), (500, 300), (255, 255, 255), 4)
+    mask = court_line_mask(frame)
+    assert mask[300, 320] == 255
+
+
+def test_court_line_mask_drops_a_bright_object_off_the_court() -> None:
+    frame = _scene()
+    cv2.line(frame, (20, 100), (600, 100), (255, 255, 255), 4)
+    mask = court_line_mask(frame)
+    assert int(mask[95:106, 200:400].sum()) == 0
+
+
+def test_court_line_mask_is_empty_without_a_court() -> None:
+    frame = np.full((480, 640, 3), SURROUND, np.uint8)
+    cv2.line(frame, (20, 300), (600, 300), (255, 255, 255), 4)
+    assert int(court_line_mask(frame).sum()) == 0
+
+
+def test_court_line_mask_is_single_channel_uint8() -> None:
+    mask = court_line_mask(_scene())
+    assert mask.shape == (480, 640)
     assert mask.dtype == np.uint8
     assert set(np.unique(mask)) <= {0, 255}
+
+
+def test_angle_from_horizontal_ignores_line_direction() -> None:
+    horizontal = InfiniteLine(np.array([0.0, 1.0]), -100.0)
+    vertical = InfiniteLine(np.array([1.0, 0.0]), -100.0)
+    slant = InfiniteLine(np.array([np.sin(np.radians(20)), -np.cos(np.radians(20))]), 0.0)
+    assert np.isclose(line_angle_from_horizontal(horizontal), 0.0)
+    assert np.isclose(line_angle_from_horizontal(vertical), 90.0)
+    assert np.isclose(line_angle_from_horizontal(slant), 20.0)
+
+
+def test_line_y_intercept_is_where_the_line_crosses_x_zero() -> None:
+    assert np.isclose(line_y_intercept(InfiniteLine(np.array([0.0, 1.0]), -100.0)), 100.0)
+    slant = InfiniteLine(np.array([0.5, 1.0]) / np.hypot(0.5, 1.0), 0.0)
+    assert np.isclose(line_y_intercept(slant), 0.0)
 
 
 def test_detect_segments_keeps_long_lines_and_drops_short_ones() -> None:

@@ -10,8 +10,12 @@ import numpy as np
 
 COURT_LENGTH_M = 23.77
 COURT_WIDTH_M = 10.97
+SINGLES_WIDTH_M = 8.23
+SERVICE_LINE_FROM_NET_M = 6.40
 HALF_LENGTH_M = COURT_LENGTH_M / 2
 HALF_WIDTH_M = COURT_WIDTH_M / 2
+HALF_SINGLES_WIDTH_M = SINGLES_WIDTH_M / 2
+SERVICE_LINE_Y_M = HALF_LENGTH_M - SERVICE_LINE_FROM_NET_M
 
 
 @dataclass(frozen=True)
@@ -30,6 +34,34 @@ def court_template() -> tuple[CourtLine, ...]:
         CourtLine("baseline_far", (-HALF_WIDTH_M, HALF_LENGTH_M), (HALF_WIDTH_M, HALF_LENGTH_M)),
         CourtLine("sideline_left", (-HALF_WIDTH_M, -HALF_LENGTH_M), (-HALF_WIDTH_M, HALF_LENGTH_M)),
         CourtLine("sideline_right", (HALF_WIDTH_M, -HALF_LENGTH_M), (HALF_WIDTH_M, HALF_LENGTH_M)),
+    )
+
+
+def court_markings() -> tuple[CourtLine, ...]:
+    """Return every painted line of the doubles court.
+
+    The first four entries are the outer rectangle, the lines that fix the
+    homography. The rest are interior markings used to check a fitted
+    homography against evidence it was not computed from.
+    """
+    return (
+        CourtLine("baseline_near", (-HALF_WIDTH_M, -HALF_LENGTH_M), (HALF_WIDTH_M, -HALF_LENGTH_M)),
+        CourtLine("baseline_far", (-HALF_WIDTH_M, HALF_LENGTH_M), (HALF_WIDTH_M, HALF_LENGTH_M)),
+        CourtLine("sideline_left", (-HALF_WIDTH_M, -HALF_LENGTH_M), (-HALF_WIDTH_M, HALF_LENGTH_M)),
+        CourtLine("sideline_right", (HALF_WIDTH_M, -HALF_LENGTH_M), (HALF_WIDTH_M, HALF_LENGTH_M)),
+        CourtLine(
+            "service_near",
+            (-HALF_SINGLES_WIDTH_M, -SERVICE_LINE_Y_M),
+            (HALF_SINGLES_WIDTH_M, -SERVICE_LINE_Y_M),
+        ),
+        CourtLine(
+            "service_far",
+            (-HALF_SINGLES_WIDTH_M, SERVICE_LINE_Y_M),
+            (HALF_SINGLES_WIDTH_M, SERVICE_LINE_Y_M),
+        ),
+        CourtLine("singles_left", (-HALF_SINGLES_WIDTH_M, -HALF_LENGTH_M), (-HALF_SINGLES_WIDTH_M, HALF_LENGTH_M)),
+        CourtLine("singles_right", (HALF_SINGLES_WIDTH_M, -HALF_LENGTH_M), (HALF_SINGLES_WIDTH_M, HALF_LENGTH_M)),
+        CourtLine("centre_service", (0.0, -SERVICE_LINE_Y_M), (0.0, SERVICE_LINE_Y_M)),
     )
 
 

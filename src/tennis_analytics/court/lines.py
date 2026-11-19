@@ -1,27 +1,116 @@
-"""White line detection: mask, segments and collinear clustering."""
+"""Court line detection: surface region, white-line mask, segments and clustering.
+
+The mask is built in two steps. ``court_region`` isolates the playing surface by
+its colour family, which survives the shadows and cloud cover that move its
+absolute colour strength, so bright structures outside the court can never
+contribute a line. ``court_line_mask`` then keeps pixels that are locally
+brighter than that surface and close to white. A global brightness threshold
+cannot do this job: the blue surface itself is bright, and shadows move the line
+brightness by tens of levels.
+"""
 
 from dataclasses import dataclass
 
 import cv2
 import numpy as np
 
+COURT_SEED_CHROMA_MIN = 30.0
+COURT_CHROMA_MIN = 12.0
+COURT_HUE_TOL_DEG = 30.0
+LINE_TOPHAT_MIN = 18
+LINE_CHROMA_MAX = 22.0
 
-def white_line_mask(
+
+def court_region(
     frame: np.ndarray,
     *,
-    lightness_min: int = 180,
-    chroma_max: float = 40.0,
+    seed_chroma_min: float = COURT_SEED_CHROMA_MIN,
+    chroma_min: float = COURT_CHROMA_MIN,
+    hue_tol_deg: float = COURT_HUE_TOL_DEG,
+    close_px: int = 25,
+    grow_px: int = 10,
 ) -> np.ndarray:
-    """Return a 0/255 mask of bright, unsaturated pixels."""
-    lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
-    lightness = lab[:, :, 0].astype(np.float32)
-    a = lab[:, :, 1].astype(np.float32) - 128.0
-    b = lab[:, :, 2].astype(np.float32) - 128.0
+    """Return a 0/255 mask of the playing surface.
+
+    The surface is found by colour *family*, not by colour strength. A strongly
+    chromatic patch seeds the search, and the region then grows to every pixel
+    whose L*a*b* chroma direction lies within ``hue_tol_deg`` of that seed's
+    average. The reason is illumination: cloud and shadow move the surface
+    chroma from 39 down to 33 on a frame, which straddles any fixed threshold,
+    while its hue stays inside a few degrees. A threshold that chases brightness
+    therefore keeps the lit half of the court and throws away every line painted
+    on the shaded half.
+
+    Filling the outer contour of the largest region recovers the surface under
+    the net, the players and the shadows that would otherwise split it.
+    """
+    lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB).astype(np.float32)
+    a = lab[:, :, 1] - 128.0
+    b = lab[:, :, 2] - 128.0
     chroma = np.hypot(a, b)
-    keep = (lightness >= lightness_min) & (chroma <= chroma_max)
-    mask = np.zeros(frame.shape[:2], dtype=np.uint8)
-    mask[keep] = 255
-    return mask
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_px, close_px))
+
+    seed = np.where(chroma >= seed_chroma_min, 255, 0).astype(np.uint8)
+    seed = cv2.morphologyEx(seed, cv2.MORPH_CLOSE, kernel)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(seed, 8)
+    if count <= 1:
+        return np.zeros(frame.shape[:2], dtype=np.uint8)
+    largest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    reference = np.array([a[labels == largest].mean(), b[labels == largest].mean()])
+    if float(np.linalg.norm(reference)) < 1e-6:
+        return np.zeros(frame.shape[:2], dtype=np.uint8)
+
+    # cos of the angle between a pixel's chroma direction and the seed's average.
+    cosine = (a * reference[0] + b * reference[1]) / (np.maximum(chroma, 1e-6) * np.linalg.norm(reference))
+    surface = np.where((chroma >= chroma_min) & (cosine >= np.cos(np.radians(hue_tol_deg))), 255, 0).astype(
+        np.uint8
+    )
+    surface = cv2.morphologyEx(surface, cv2.MORPH_CLOSE, kernel)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(surface, 8)
+    if count <= 1:
+        return np.zeros(frame.shape[:2], dtype=np.uint8)
+    largest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    blob = np.where(labels == largest, 255, 0).astype(np.uint8)
+    contours, _ = cv2.findContours(blob, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    filled = np.zeros_like(blob)
+    cv2.drawContours(filled, contours, -1, 255, -1)
+    return cv2.dilate(
+        filled, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (grow_px, grow_px))
+    )
+
+
+def court_line_mask(
+    frame: np.ndarray,
+    *,
+    tophat_min: int = LINE_TOPHAT_MIN,
+    chroma_max: float = LINE_CHROMA_MAX,
+    tophat_px: int = 21,
+) -> np.ndarray:
+    """Return a 0/255 mask of white lines painted on the court surface."""
+    region = court_region(frame)
+    if not region.any():
+        return np.zeros(frame.shape[:2], dtype=np.uint8)
+    lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB).astype(np.float32)
+    lightness = lab[:, :, 0].astype(np.uint8)
+    chroma = np.hypot(lab[:, :, 1] - 128.0, lab[:, :, 2] - 128.0)
+    raised = cv2.morphologyEx(
+        lightness, cv2.MORPH_TOPHAT, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (tophat_px, tophat_px))
+    )
+    keep = (raised >= tophat_min) & (chroma <= chroma_max)
+    mask = np.where(keep, 255, 0).astype(np.uint8)
+    return cv2.bitwise_and(mask, region)
+
+
+def line_angle_from_horizontal(line: "InfiniteLine") -> float:
+    """Return the angle between the line and the image's horizontal, in degrees."""
+    direction = np.array([-line.normal[1], line.normal[0]])
+    angle = float(np.degrees(np.arctan2(direction[1], direction[0])) % 180.0)
+    return min(angle, 180.0 - angle)
+
+
+def line_y_intercept(line: "InfiniteLine") -> float:
+    """Return the image ``v`` where the line crosses ``u = 0``."""
+    return float(-line.offset / line.normal[1])
 
 
 @dataclass(frozen=True, eq=False)

@@ -1,3 +1,4 @@
+import cv2
 import numpy as np
 
 from tennis_analytics.court.homography import (
@@ -5,6 +6,7 @@ from tennis_analytics.court.homography import (
     image_to_court,
     line_from_points,
     point_line_distance,
+    quadrilateral_homography,
     transfer_line,
 )
 
@@ -36,3 +38,32 @@ def test_transfer_line_maps_court_line_to_image_line() -> None:
 def test_point_line_distance_is_perpendicular_distance() -> None:
     pts = np.array([[0.0, 50.0], [10.0, 60.0]])
     assert np.allclose(point_line_distance(pts, np.array([0.0, 1.0, -50.0])), (0.0, 10.0))
+
+
+COURT_CORNERS = np.array(
+    [[-5.485, -11.885], [5.485, -11.885], [5.485, 11.885], [-5.485, 11.885]]
+)
+STEEP_CAMERA = np.array(
+    [[1640.0, 954.0, 19743.1], [0.0, 538.7, 13697.4], [0.0, 1.0, 20.695]]
+)
+
+
+def test_quadrilateral_homography_maps_every_corner_exactly() -> None:
+    """A corner-to-corner solve must round-trip to a fraction of a pixel.
+
+    The solver refines the four court corners, so it needs a quadrilateral
+    homography in float64: the finite-difference Jacobian it evaluates moves
+    the corners by around 1e-4 pixels, below the resolution a float32 mapping
+    can express.
+    """
+    dst = court_to_image(STEEP_CAMERA, COURT_CORNERS)
+    H = quadrilateral_homography(COURT_CORNERS, dst)
+    assert np.max(np.linalg.norm(court_to_image(H, COURT_CORNERS) - dst, axis=1)) < 1e-6
+
+
+def test_quadrilateral_homography_agrees_with_openCV_on_a_mild_view() -> None:
+    src = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
+    dst = np.array([[10.0, 20.0], [110.0, 21.0], [115.0, 130.0], [8.0, 128.0]])
+    expected = cv2.getPerspectiveTransform(src.astype(np.float32), dst.astype(np.float32))
+    H = quadrilateral_homography(src, dst)
+    assert np.allclose(H / H[2, 2], expected / expected[2, 2], atol=1e-6)

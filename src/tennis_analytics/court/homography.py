@@ -24,6 +24,27 @@ def image_to_court(H: np.ndarray, pts_px: np.ndarray) -> np.ndarray:
     return _apply_homography(np.linalg.inv(np.asarray(H, dtype=float)), pts_px)
 
 
+def quadrilateral_homography(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
+    """Return the homography mapping four ``src`` points onto four ``dst`` points.
+
+    Same four-point solve as ``cv2.getPerspectiveTransform``, but in float64.
+    A least-squares refinement of the corners moves them by around 1e-4 pixels,
+    and a float32 mapping rounds those steps away, which stops the optimiser
+    from making any progress.
+    """
+    src = np.asarray(src, dtype=float).reshape(4, 2)
+    dst = np.asarray(dst, dtype=float).reshape(4, 2)
+    rows: list[list[float]] = []
+    values: list[float] = []
+    for (x, y), (u, v) in zip(src, dst):
+        rows.append([x, y, 1.0, 0.0, 0.0, 0.0, -u * x, -u * y])
+        values.append(u)
+        rows.append([0.0, 0.0, 0.0, x, y, 1.0, -v * x, -v * y])
+        values.append(v)
+    solution, *_ = np.linalg.lstsq(np.asarray(rows), np.asarray(values), rcond=None)
+    return np.append(solution, 1.0).reshape(3, 3)
+
+
 def _normalise_line(line: np.ndarray) -> np.ndarray:
     line = np.asarray(line, dtype=float)
     norm = np.hypot(line[0], line[1])

@@ -9,13 +9,21 @@ import numpy as np
 
 from tennis_analytics.court.geometry import HALF_LENGTH_M, HALF_WIDTH_M
 from tennis_analytics.court.homography import court_to_image
-from tennis_analytics.court.lines import cluster_collinear, detect_segments, white_line_mask
+from tennis_analytics.court.lines import cluster_collinear, court_line_mask, detect_segments
 from tennis_analytics.court.solve import fit_court
 
 CONFIDENCE_LEVELS = ("high", "low", "failed")
 MAX_REPROJ_ERROR_PX = 20.0
 MIN_INLIER_LINES = 4
 MIN_COURT_COVERAGE = 0.4
+MIN_SUPPORT = 0.4
+MIN_SUPPORT_FOR_HIGH = 0.7
+# Lines are required to be this fraction of the frame width, so that the
+# threshold means the same thing at 1080p and at 4K, as the acceptance criteria
+# are written in 1080p terms.
+MIN_SEGMENT_LENGTH_FRACTION = 0.06
+CLUSTER_ANGLE_TOL_DEG = 3.0
+CLUSTER_OFFSET_TOL_PX = 10.0
 
 _COURT_CORNERS = np.array(
     [
@@ -30,11 +38,16 @@ _COURT_CORNERS = np.array(
 
 @dataclass(frozen=True, eq=False)
 class Calibration:
-    """A court homography together with the evidence for trusting it."""
+    """A court homography together with the evidence for trusting it.
+
+    ``support`` is the fraction of samples on court markings the fit was *not*
+    computed from that land within a few pixels of a detected white line.
+    """
 
     H: np.ndarray
     reproj_error_px: float
     inlier_lines: int
+    support: float
     court_coverage: float
     confidence: str
     source_frames: list[int]
@@ -46,17 +59,33 @@ class Calibration:
             np.array_equal(self.H, other.H)
             and self.reproj_error_px == other.reproj_error_px
             and self.inlier_lines == other.inlier_lines
+            and self.support == other.support
             and self.court_coverage == other.court_coverage
             and self.confidence == other.confidence
             and list(self.source_frames) == list(other.source_frames)
         )
 
 
-def classify_confidence(*, reproj_error_px: float, inlier_lines: int, coverage: float) -> str:
-    """Map the measurements to ``high``, ``low`` or ``failed``."""
-    if inlier_lines < MIN_INLIER_LINES:
+def classify_confidence(
+    *,
+    reproj_error_px: float,
+    inlier_lines: int,
+    coverage: float,
+    support: float,
+) -> str:
+    """Map the measurements to ``high``, ``low`` or ``failed``.
+
+    ``support`` decides between ``failed`` and ``low``. Four detected lines can
+    always be fitted exactly by some homography, so a fit that the unwatched
+    markings contradict is no calibration at all, however few pixels it claims.
+    """
+    if inlier_lines < MIN_INLIER_LINES or support < MIN_SUPPORT:
         return "failed"
-    if reproj_error_px > MAX_REPROJ_ERROR_PX or coverage < MIN_COURT_COVERAGE:
+    if (
+        reproj_error_px > MAX_REPROJ_ERROR_PX
+        or coverage < MIN_COURT_COVERAGE
+        or support < MIN_SUPPORT_FOR_HIGH
+    ):
         return "low"
     return "high"
 
@@ -79,6 +108,7 @@ def save_calibration(cal: Calibration, path: Path, *, video: str) -> None:
         "H": cal.H.tolist(),
         "reproj_error_px": cal.reproj_error_px,
         "inlier_lines": cal.inlier_lines,
+        "support": cal.support,
         "court_coverage": cal.court_coverage,
         "confidence": cal.confidence,
         "source_frames": list(cal.source_frames),
@@ -96,6 +126,7 @@ def load_calibration(path: Path) -> Calibration:
         H=H,
         reproj_error_px=float(payload["reproj_error_px"]),
         inlier_lines=int(payload["inlier_lines"]),
+        support=float(payload["support"]),
         court_coverage=float(payload["court_coverage"]),
         confidence=str(payload["confidence"]),
         source_frames=[int(frame) for frame in payload["source_frames"]],
@@ -109,16 +140,21 @@ def calibrate(frame: np.ndarray, *, source_frame: int = 0) -> Calibration:
     zeroed measurements, so a caller can never mistake a failure for a usable
     transform.
     """
-    failed = Calibration(np.eye(3), 0.0, 0, 0.0, "failed", [source_frame])
+    failed = Calibration(np.eye(3), 0.0, 0, 0.0, 0.0, "failed", [source_frame])
 
-    mask = white_line_mask(frame)
+    mask = court_line_mask(frame)
     if not mask.any():
         return failed
-    segments = detect_segments(mask)
+    min_length_px = max(40.0, MIN_SEGMENT_LENGTH_FRACTION * frame.shape[1])
+    segments = detect_segments(mask, min_length_px=min_length_px)
     if not segments:
         return failed
-    lines = cluster_collinear(segments)
-    result = fit_court(lines)
+    lines = cluster_collinear(
+        segments,
+        angle_tol_deg=CLUSTER_ANGLE_TOL_DEG,
+        offset_tol_px=CLUSTER_OFFSET_TOL_PX,
+    )
+    result = fit_court(lines, mask)
     if result is None:
         return failed
 
@@ -127,11 +163,13 @@ def calibrate(frame: np.ndarray, *, source_frame: int = 0) -> Calibration:
         reproj_error_px=result.reproj_error_px,
         inlier_lines=result.inlier_lines,
         coverage=coverage,
+        support=result.support,
     )
     return Calibration(
         H=result.H,
         reproj_error_px=result.reproj_error_px,
         inlier_lines=result.inlier_lines,
+        support=result.support,
         court_coverage=coverage,
         confidence=confidence,
         source_frames=[source_frame],

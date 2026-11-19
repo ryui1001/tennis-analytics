@@ -1,6 +1,6 @@
 import numpy as np
 
-from tennis_analytics.court.geometry import court_template, sample_segment
+from tennis_analytics.court.geometry import court_markings, court_template, sample_segment
 
 
 def test_template_has_four_outer_lines() -> None:
@@ -23,3 +23,45 @@ def test_sample_segment_includes_both_endpoints() -> None:
     assert np.allclose(pts[0], (0.0, 0.0))
     assert np.allclose(pts[-1], (3.0, 4.0))
     assert np.allclose(pts[1], (0.75, 1.0))
+
+
+def test_markings_name_every_painted_line() -> None:
+    names = {line.name for line in court_markings()}
+    assert names == {
+        "baseline_near",
+        "baseline_far",
+        "sideline_left",
+        "sideline_right",
+        "service_near",
+        "service_far",
+        "singles_left",
+        "singles_right",
+        "centre_service",
+    }
+
+
+def test_service_lines_are_6_40_metres_from_the_net() -> None:
+    lines = {line.name: line for line in court_markings()}
+    assert np.isclose(lines["service_near"].p0[1], -(11.885 - 6.40))
+    assert np.isclose(lines["service_far"].p0[1], 11.885 - 6.40)
+
+
+def test_singles_sidelines_sit_1_37_metres_inside_the_doubles_sidelines() -> None:
+    lines = {line.name: line for line in court_markings()}
+    assert np.isclose(lines["singles_left"].p0[0], -4.115)
+    assert np.isclose(lines["singles_right"].p0[0], 4.115)
+
+
+def test_service_lines_span_only_the_singles_width() -> None:
+    lines = {line.name: line for line in court_markings()}
+    for name in ("service_near", "service_far"):
+        assert np.isclose(abs(lines[name].p1[0] - lines[name].p0[0]), 8.23)
+
+
+def test_centre_service_line_runs_between_the_service_lines() -> None:
+    lines = {line.name: line for line in court_markings()}
+    centre = lines["centre_service"]
+    assert np.isclose(centre.p0[0], 0.0)
+    assert np.isclose(centre.p1[0], 0.0)
+    assert np.isclose(abs(centre.p1[1] - centre.p0[1]), 2 * (11.885 - 6.40))
+

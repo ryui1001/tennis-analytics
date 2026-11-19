@@ -6,7 +6,7 @@ from tennis_analytics.viz.overlay import draw_court_overlay
 
 def _calibration() -> Calibration:
     H = np.array([[40.0, 0.0, 320.0], [0.0, 40.0, 240.0], [0.0, 0.0, 1.0]])
-    return Calibration(H, 1.0, 4, 0.9, "high", [0])
+    return Calibration(H, 1.0, 4, 0.95, 0.9, "high", [0])
 
 
 def test_overlay_draws_something() -> None:
