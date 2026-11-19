@@ -73,5 +73,6 @@ criteria are met is the implementer's decision.
 ## Language
 
 - `AGENTS.md`, code, comments and commit messages: English.
-- `README.md`, `docs/`, `STATUS.md`: Japanese, produced by writing English first
-  and translating, so terminology stays consistent.
+- `README.md`, `docs/`, `STATUS.md`: Japanese, written directly in natural
+  Japanese. The PLaMo translation server was retired on 2026-11-19, so the
+  write-in-English-then-translate step no longer applies.

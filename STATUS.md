@@ -1,42 +1,44 @@
-# Status
+# ステータス
 
-## Current stage
+## 現在の段階
 
-S1 court calibration. Implemented on branch `s1-court-calibration`; measured
-on real footage. Not yet accepted: the criteria that need hand-marked frames
-cannot be measured until those frames exist.
+S1 コート校正。ブランチ `s1-court-calibration` で実装し、実映像で
+測定した。受入判定は未完了: 手動マーキングのフレームを必要とする基準は、
+そのフレームができるまで測定できない。
 
-## Done
+## 完了
 
-- Private repository `ryui1001/tennis-analytics`, layout as in `README.md`.
-- Two sample videos under `datasets/samples/`:
-  `sample1-near-1080p60.mp4` (1920x1080, 60 fps, 23 min) and
-  `sample2-wide-2160p60.mp4` (3840x2160, 60 fps, 10 min).
-- `docs/architecture.md`, `docs/roadmap.md`,
-  `docs/designs/2026-11-19-s1-court-calibration-design.md`,
-  `docs/superpowers/plans/2026-11-19-s1-court-calibration.md`.
-- S1 tasks 1-13 implemented test-first. Suite: 75 passed, `ruff` clean.
-- Court detection pipeline on real frames: surface region by colour family
-  (`court_region`), white lines by local top-hat inside that region
-  (`court_line_mask`), line clustering, candidate search over
-  near baseline + near service line + both doubles sidelines, fit checked
-  against the singles sidelines and the centre service line, then refined
-  against the strong lines.
+- 非公開リポジトリ `ryui1001/tennis-analytics`。ディレクトリ構成は `README.md` のとおり。
+- `datasets/samples/` にサンプル動画2本:
+  `sample1-near-1080p60.mp4`（1920×1080、60fps、23分）、
+  `sample2-wide-2160p60.mp4`（3840×2160、60fps、10分）。
+- `docs/architecture.md`、`docs/roadmap.md`、
+  `docs/designs/2026-11-19-s1-court-calibration-design.md`、
+  `docs/superpowers/plans/2026-11-19-s1-court-calibration.md`。
+- S1 のタスク1〜13をテスト先行で実装。テスト 75 件パス、`ruff` クリーン。
+- 実フレーム向けコート検出のパイプライン: 色相の一族で表面領域を検出（`court_region`）、
+  領域内で局所 top-hat による白線抽出（`court_line_mask`）、線分のクラスタリング、
+  手前ベースライン＋手前サービスライン＋両サイドラインによる候補探索、
+  シングルスラインとセンターサービスラインによる裏取り、信頼できる線の
+  絞り込み。
 
-## Measured
+## 測定
 
-`sample1-near-1080p60.mp4`, 20 frames, one per 60 s (`results/s1/sample1/`):
+`sample1-near-1080p60.mp4`、20フレーム（60秒ごと1枚、`results/s1/sample1/`）:
 
-| Criterion | Required | Measured |
+| 基準 | 要求値 | 実測 |
 |---|---|---|
-| Reported success | >= 0.90 | 0.95 |
-| False success on negative frames | 0 | 0 (no negatives supplied yet) |
-| Median 4-corner error | <= 10 px | not measured, no annotations |
-| Drift of corners over the video | <= 5 px | 1.5-6.9 px near, 16-41 px far |
+| 成功と報告した割合 | >= 0.90 | 0.95 |
+| 負フレームでの偽成功 | 0 | 0（負フレーム未提供） |
+| コート角誤差の中央値 | <= 10 px | 未測定（アノテーションなし） |
+| 動画内でのコート角のぶれ | <= 5 px | 手前 1.5〜6.9 px、奥 16〜41 px |
 
-Distance from every projected marking to the nearest white pixel, t=60:
+`sample2-wide-2160p60.mp4`、10フレーム（`results/s1/sample2/`）: 成功と
+報告した割合 0.90、偽成功 0。
 
-| Marking | Median px | Marking | Median px |
+投影した全線が実際の白い画素からどれだけ離れているか（sample1、t=60）:
+
+| 線 | 中央値 px | 線 | 中央値 px |
 |---|---|---|---|
 | `baseline_near` | 0.0 | `service_near` | 0.0 |
 | `sideline_left` | 0.0 | `service_far` | 9.5 |
@@ -44,60 +46,56 @@ Distance from every projected marking to the nearest white pixel, t=60:
 | `baseline_far` | 7.0 | `singles_right` | 0.0 |
 | | | `centre_service` | 0.0 |
 
-Synthetic check (rendered court, sub-pixel lines): worst corner 3.4 px,
-median over the four corners 2.1 px.
+合成画像での検証（描画したコート、線はサブピクセル補正済み）: 最悪の角
+3.4 px、4つの角の中央値 2.1 px。
 
-## Findings
+## 分かったこと
 
-- The two doubles sidelines are NOT parallel in the image and differ by about
-  40 degrees of image angle, so the planned "two direction families" cannot
-  separate them. Replaced by horizontal/slanted split plus left-right ordering
-  at the near baseline.
-- The strong horizontal line at v=601 in `sample1` is the net's white top band,
-  not the far baseline. Treating it as the far baseline puts the singles lines
-  25-42 px off; the near service line at v=717 is the correct second line.
-- Cloud and shadow move the court surface chroma from 39 to 33 while its hue
-  stays within a few degrees. A fixed chroma floor cut the surface along the
-  shadow line and lost every shaded sideline, which was the single biggest
-  cause of failures (success 0.55).
-- The near half of the court fits to 0-1 px and the far half is 5-12 px off.
-  The residual grows towards the far end in a way a single homography cannot
-  express, so lens distortion is the likely cause.
-- `sample1` starts with a black frame at t=0, which is counted as a failure.
+- 2本のダブルスサイドラインは画像内で並行でなく、角度が約40度違うため、
+  計画した「2つの方向族」での分離は不可能。水平・傾きの分類と、手前
+  ベースラインにおける左右の順序で置き換えた。
+- `sample1` の v=601 の強い水平線は、奥のベースラインではなくネット上部の
+  白帯。奥ベースラインとして扱うとシングルスラインが25〜42 px ずれる。
+  正しい2本目の線は v=717 の手前サービスライン。
+- 雲と影で表面の色強度（chroma）は 39→33 と動くが、色相（hue）は数度以内に
+  留まる。固定の色強度下限では影の境界で表面が分断され、影側のサイドラインが
+  全て検出できなかった。これが最大の失敗要因（成功率 0.55）。
+- コートの手前半分は 0〜1 px で当てはまるが、奥半分は 5〜12 px ずれる。
+  誤差は奥ほど大きくなり、単一のホモグラフィでは表現しきれない形なので、
+  レンズ歪みが原因とみられる。
+- `sample1` の t=0 は真っ黒なフレームで、正しく失敗として計上されている。
 
-## Open decisions
+## 未決事項
 
-- `MIN_COURT_COVERAGE = 0.4` labels anything `low`. The real court covers
-  0.13 of the frame, so no real frame can ever be `high`. Needs a new threshold
-  or the label should be dropped.
-- Corner drift is worst at the far end because the far baseline is rarely
-  detected and the far corners are then an extrapolation. Camera-fixed pooling
-  over sampled frames is the planned remedy and needs your approval as it makes
-  the reported calibration per video rather than per frame.
-- The service line distance of 6.40 m from the net was confirmed on unofficial
-  sources only.
+- `MIN_COURT_COVERAGE = 0.4`（設計値）は実映像で達成不能。実測のコート占有は
+  0.13 で、どの実フレームも `high` になれない（成功判定への影響なし）。
+  閾値の改定または基準の廃止を決める必要がある。
+- コート角のぶれは奥側が悪い。奥のベースラインがほとんど検出されず、奥の角が
+  外挿になるため。予定している対策はカメラ固定でのフレーム間プールだが、
+  校正がフレーム単位でなく動画単位になるため承認が必要。
+- ネットからサービスラインまでの距離 6.40 m は、非公式な資料でしか確認していない。
 
-## Next
+## 次にやること
 
-1. You mark 10 frames per video: `scripts/annotate_corners.py --corners ...`
-   plus timestamps of frames with no court for the negative test.
-2. Re-run `scripts/evaluate_calibration.py --annotations` and record all five
-   criteria.
-3. Decide the coverage threshold.
-4. Implement camera-fixed pooling if drift still fails.
+1. 各動画から10フレームを選び、コート4角を手でマーキングする
+   （`scripts/annotate_corners.py`）。併せて、コートが写っていない時刻の一覧を
+   偽成功テスト用にご指定ください。
+2. `scripts/evaluate_calibration.py --annotations` を再実行し、5基準すべてを
+   記録する。
+3. 占有の閾値を決める。
+4. ぶれがなお基準を超えていれば、フレーム間プールの実装へ進む。
 
-## Verification data
+## 検証データ
 
-| File | Role |
+| ファイル | 役割 |
 |---|---|
-| `datasets/samples/sample1-near-1080p60.mp4` | near composition, 1080p60 |
-| `datasets/samples/sample2-wide-2160p60.mp4` | far and high composition, 2160p60 |
-| `results/s1/sample1/` | summary JSON plus one overlay per frame |
-| `results/s1/debug/` | mask and candidate-diagram screenshots |
+| `datasets/samples/sample1-near-1080p60.mp4` | 近めの構図、1080p60 |
+| `datasets/samples/sample2-wide-2160p60.mp4` | 遠め・高い位置の構図、2160p60 |
+| `results/s1/sample1/` | サマリーJSONとフレームごとのオーバーレイ |
+| `results/s1/debug/` | マスクと候補図のスクリーンショット |
 
-## Known risks
+## 既知のリスク
 
-- Strong shadows on a clay court, and white objects outside the court.
-- The near composition cuts part of the court out of frame, limiting how much
-  of the court a calibration can be based on.
-- A 30 fps version is still to be produced by dropping every other frame.
+- クレーコート上の強い影、およびコート外の白い物体。
+- 近めの構図ではコートの一部が画面外になり、校正の根拠にできる範囲が限られる。
+- 30fps 版は未作成（1枚おきに間引いて作る予定）。

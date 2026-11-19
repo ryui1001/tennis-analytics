@@ -64,10 +64,9 @@ flowchart LR
 
 `H` はコート座標 `(x, y, 1)`（メートル）を画像座標 `(u, v, 1)`（画素）へ写す。
 
-<!-- TODO(translate): the translation server was not running when this was added. -->
-`support` is the fraction of samples on the court markings that the fit was not
-computed from, namely the two singles sidelines and the centre service line,
-that land within a few pixels of a detected white line.
+`support` は、当てはめの計算に使っていないコート線、すなわち2本の
+シングルスサイドラインとセンターサービス線上のサンプル点が、検出した
+白い線から数ピクセル以内に収まる割合である。
 
 ### `players.csv`
 
