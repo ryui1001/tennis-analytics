@@ -1,3 +1,5 @@
+import warnings
+
 import cv2
 import numpy as np
 import pytest
@@ -98,3 +100,16 @@ def test_undistort_points_rejects_bad_shape() -> None:
 def test_distort_points_rejects_bad_shape() -> None:
     with pytest.raises(ValueError, match=r"shape \(n, 2\)"):
         distort_points(np.array([[100.0, 200.0, 1.0]]), -0.08, (1080, 1920))
+
+
+def test_distort_points_stays_finite_and_silent_for_astronomical_trial_steps() -> None:
+    """A least-squares trial step can map a court point astronomically far
+    off-frame. Squaring such an offset overflowed float64 and emitted
+    ``RuntimeWarning: overflow encountered in square``; the Newton iteration
+    must stay finite and silent however far the trial point strays."""
+    shape = (1080, 1920)
+    pts = np.array([[1e200, -1e199], [-1e200, 1e200], [1e308, 0.0]])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        out = distort_points(pts, -0.08, shape)
+    assert np.all(np.isfinite(out))

@@ -2,9 +2,18 @@ import cv2
 import numpy as np
 
 from tennis_analytics.court.annotation import CornerAnnotation
-from tennis_analytics.court.evaluation import evaluate_calibration, threshold_failures
+from tennis_analytics.court.calibration import Calibration, calibrate
+from tennis_analytics.court.evaluation import (
+    corner_drift_median_px,
+    evaluate_calibration,
+    high_confidence_rate,
+    per_marking_median_distance_px,
+    threshold_failures,
+    video_calibration_summary,
+)
 from tennis_analytics.court.geometry import HALF_LENGTH_M, HALF_WIDTH_M, court_markings
-from tennis_analytics.court.homography import court_to_image
+from tennis_analytics.court.homography import court_to_image, quadrilateral_homography
+from tennis_analytics.court.lines import court_line_mask
 
 CORNERS_M = np.array(
     [
@@ -104,3 +113,94 @@ def test_threshold_failures_are_reported() -> None:
         "false_success_on_negative": 0,
     }
     assert threshold_failures(passing) == []
+
+
+def _blank() -> np.ndarray:
+    return np.full((1080, 1920, 3), SURROUND, np.uint8)
+
+
+def test_evaluate_can_reuse_precomputed_calibrations() -> None:
+    """A caller that already calibrated each frame gets the same measurement.
+
+    The acceptance script calibrates every frame anyway to draw its overlays,
+    so evaluate_calibration can take those results instead of paying for a
+    second full pass over 4K footage.
+    """
+    frame = _render_court(synthetic_H())
+    frames = [(0.0, frame), (1.0, _blank())]
+    cals = [calibrate(frame, source_frame=0), calibrate(frames[1][1], source_frame=1)]
+    assert evaluate_calibration(frames, [], calibrations=cals) == evaluate_calibration(frames, [])
+
+
+def test_high_confidence_rate_counts_only_high() -> None:
+    def stub(confidence: str) -> Calibration:
+        return Calibration(np.eye(3), 1.0, 5, 0.9, 0.2, confidence, [0])
+
+    assert high_confidence_rate([stub("high"), stub("high"), stub("low"), stub("failed")]) == 0.5
+    assert high_confidence_rate([]) == 0.0
+
+
+def test_corner_drift_is_zero_for_one_calibration_and_none_without_any() -> None:
+    cal = calibrate(_render_court(synthetic_H()))
+    assert corner_drift_median_px([cal]) is not None
+    assert np.allclose(corner_drift_median_px([cal]), 0.0)
+    assert corner_drift_median_px([calibrate(_blank())]) is None
+
+
+def test_corner_drift_reports_the_typical_wobble_of_each_corner() -> None:
+    """With frames wobbling +-2 px, half the frames sit 2 px from the median."""
+    corners_in = np.array([[200.0, 1000.0], [1720.0, 1000.0], [1300.0, 250.0], [620.0, 250.0]])
+    H = quadrilateral_homography(CORNERS_M, corners_in)
+    cals = []
+    for shift in (0.0, 0.0, 2.0, -2.0):
+        translate = np.array([[1.0, 0.0, shift], [0.0, 1.0, shift], [0.0, 0.0, 1.0]])
+        cals.append(calibrate(_render_court(translate @ H)))
+    drift = np.asarray(corner_drift_median_px(cals))
+    assert drift.shape == (4,)
+    assert np.all(np.abs(drift - 1.0) < 0.7)
+
+
+def test_video_calibration_summary_reports_documented_fields() -> None:
+    cal = calibrate(_render_court(synthetic_H()))
+    summary = video_calibration_summary(cal)
+    assert set(summary) == {
+        "confidence",
+        "reproj_error_px",
+        "inlier_lines",
+        "support",
+        "court_coverage",
+        "k1",
+        "visible_keypoints",
+        "occluded_keypoints",
+        "out_of_frame_keypoints",
+        "corner_drift_px",
+    }
+    assert summary["confidence"] == cal.confidence
+    assert summary["k1"] == cal.k1
+    assert summary["corner_drift_px"] == [0.0, 0.0, 0.0, 0.0]
+    assert (
+        summary["visible_keypoints"]
+        + summary["occluded_keypoints"]
+        + summary["out_of_frame_keypoints"]
+        == 14
+    )
+
+
+def test_video_calibration_summary_can_add_marking_errors() -> None:
+    cal = calibrate(_render_court(synthetic_H()))
+    marking_errors = {"baseline_near": 0.4, "sideline_left": 0.7}
+    summary = video_calibration_summary(
+        cal, per_marking_median_distance_px=marking_errors
+    )
+    assert summary["per_marking_median_distance_px"] == marking_errors
+
+
+def test_per_marking_median_distance_is_small_on_a_rendered_court() -> None:
+    frame = _render_court(synthetic_H())
+    cal = calibrate(frame)
+    errors = per_marking_median_distance_px(cal, court_line_mask(frame))
+    # Markings fully off frame are skipped; everything that projects inside
+    # must sit on its painted pixels (the rendered lines are 3 px wide).
+    assert errors
+    assert max(errors.values()) < 2.0
+    assert set(errors) <= {line.name for line in court_markings()}

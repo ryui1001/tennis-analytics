@@ -13,6 +13,7 @@ from tennis_analytics.court.calibration import (
     court_coverage,
     load_calibration,
     save_calibration,
+    temporal_consensus_mask,
 )
 from tennis_analytics.court.geometry import court_markings
 from tennis_analytics.court.homography import court_to_image, quadrilateral_homography
@@ -268,3 +269,15 @@ def test_calibrate_video_fails_without_any_frames() -> None:
     cal = calibrate_video([])
     assert cal.confidence == "failed"
     assert cal.source_frames == []
+
+
+def test_temporal_consensus_mask_keeps_paint_and_drops_a_moving_player() -> None:
+    paint = np.zeros((60, 80), np.uint8)
+    paint[30, :] = 255
+    masks = []
+    for i in range(6):
+        masks.append(cv2.circle(paint.copy(), (10 + i * 10, 10), 4, 255, -1))
+    pooled = temporal_consensus_mask(masks)
+    assert np.all(pooled[30, :] == 255)
+    assert int(pooled[:20].sum()) == 0
+    assert temporal_consensus_mask([np.zeros((8, 8), np.uint8)]) is None

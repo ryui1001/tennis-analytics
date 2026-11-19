@@ -253,6 +253,24 @@ def calibrate(frame: np.ndarray, *, source_frame: int = 0) -> Calibration:
     return _calibration_from_fit(result, image_shape, [source_frame])
 
 
+def temporal_consensus_mask(masks: Sequence[np.ndarray]) -> np.ndarray | None:
+    """Pool per-frame white-line masks so that only paint survives.
+
+    A pixel is kept only if the frames that saw the court agree it is white
+    often enough (``POOL_WHITE_CONSENSUS``). Players and shadows move and
+    never reach that share, while every real line survives every frame.
+    ``None`` when no frame saw any white line at all.
+    """
+    valid_masks = [mask for mask in masks if mask.any()]
+    if not valid_masks:
+        return None
+    return np.where(
+        np.mean([mask > 0 for mask in valid_masks], axis=0) >= POOL_WHITE_CONSENSUS,
+        255,
+        0,
+    ).astype(np.uint8)
+
+
 def calibrate_video(
     frames: Sequence[np.ndarray],
     *,
@@ -278,15 +296,12 @@ def calibrate_video(
     failed = _failed_calibration(src_ids, image_shape)
 
     masks = [court_line_mask(frame) for frame in frames]
-    valid_masks = [mask for mask in masks if mask.any()]
-    if len(valid_masks) * 2 < len(frames):
+    if sum(1 for mask in masks if mask.any()) * 2 < len(frames):
+        return failed
+    pooled_mask = temporal_consensus_mask(masks)
+    if pooled_mask is None:
         return failed
 
-    pooled_mask = np.where(
-        np.mean([mask > 0 for mask in valid_masks], axis=0) >= POOL_WHITE_CONSENSUS,
-        255,
-        0,
-    ).astype(np.uint8)
     min_length_px = max(40.0, MIN_SEGMENT_LENGTH_FRACTION * frames[0].shape[1])
     result = _fit_mask(pooled_mask, min_length_px)
     if result is None:

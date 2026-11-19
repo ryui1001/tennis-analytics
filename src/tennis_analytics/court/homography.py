@@ -43,14 +43,20 @@ def distort_points(
 
     Inverts ``d_d (1 + k1 |d_d|^2 / f^2) = d_u`` with damped Newton steps,
     because the distorted radius appears on both sides of the equation.
+
+    Offsets are clamped to eight focal scales: least-squares trial steps can
+    land astronomically far off-frame and squaring such an offset overflows
+    float64, while no in-frame point comes anywhere near the clamp.
     """
     pts_undist_px = _check_points(pts_undist_px)
     if k1 == 0.0:
         return pts_undist_px.copy()
     centre, f = _distortion_centre(image_shape)
-    d_u = pts_undist_px - centre
+    limit = 8.0 * f
+    d_u = np.clip(pts_undist_px - centre, -limit, limit)
     d_d = d_u.copy()
     for _ in range(8):
+        np.clip(d_d, -limit, limit, out=d_d)
         r2 = (d_d[:, 0] ** 2 + d_d[:, 1] ** 2) / f**2
         scale = 1.0 + k1 * r2
         derivative = 1.0 + 3.0 * k1 * r2
