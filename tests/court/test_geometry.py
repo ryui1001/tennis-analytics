@@ -1,6 +1,12 @@
 import numpy as np
 
-from tennis_analytics.court.geometry import court_markings, court_template, sample_segment
+from tennis_analytics.court.geometry import (
+    CourtKeypoint,
+    court_keypoints,
+    court_markings,
+    court_template,
+    sample_segment,
+)
 
 
 def test_template_has_four_outer_lines() -> None:
@@ -64,4 +70,21 @@ def test_centre_service_line_runs_between_the_service_lines() -> None:
     assert np.isclose(centre.p0[0], 0.0)
     assert np.isclose(centre.p1[0], 0.0)
     assert np.isclose(abs(centre.p1[1] - centre.p0[1]), 2 * (11.885 - 6.40))
+
+
+def test_court_keypoints_has_fourteen_named_intersections() -> None:
+    kps = court_keypoints()
+    assert len(kps) == 14
+    assert all(isinstance(kp, CourtKeypoint) for kp in kps)
+    names = [kp.name for kp in kps]
+    assert names[:4] == [
+        "baseline_far_left",
+        "baseline_far_right",
+        "baseline_near_left",
+        "baseline_near_right",
+    ]
+    by_name = {kp.name: kp.xy_m for kp in kps}
+    assert np.allclose(by_name["baseline_far_left"], (-5.485, 11.885))
+    assert np.allclose(by_name["service_near_left"], (-4.115, -5.485))
+    assert np.allclose(by_name["centre_near"], (0.0, -5.485))
 

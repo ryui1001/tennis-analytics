@@ -27,6 +27,14 @@ class CourtLine:
     p1: tuple[float, float]
 
 
+@dataclass(frozen=True)
+class CourtKeypoint:
+    """A named intersection of court lines, given in metres."""
+
+    name: str
+    xy_m: tuple[float, float]
+
+
 def court_template() -> tuple[CourtLine, ...]:
     """Return the four outer lines that fix the court homography."""
     return (
@@ -62,6 +70,30 @@ def court_markings() -> tuple[CourtLine, ...]:
         CourtLine("singles_left", (-HALF_SINGLES_WIDTH_M, -HALF_LENGTH_M), (-HALF_SINGLES_WIDTH_M, HALF_LENGTH_M)),
         CourtLine("singles_right", (HALF_SINGLES_WIDTH_M, -HALF_LENGTH_M), (HALF_SINGLES_WIDTH_M, HALF_LENGTH_M)),
         CourtLine("centre_service", (0.0, -SERVICE_LINE_Y_M), (0.0, SERVICE_LINE_Y_M)),
+    )
+
+
+def court_keypoints() -> tuple[CourtKeypoint, ...]:
+    """Return the 14 intersections of the doubles court, in spec order.
+
+    The order is fixed by Section 1 of the S1 court calibration design and is
+    relied upon by downstream template matching and keypoint export.
+    """
+    return (
+        CourtKeypoint("baseline_far_left", (-HALF_WIDTH_M, HALF_LENGTH_M)),
+        CourtKeypoint("baseline_far_right", (HALF_WIDTH_M, HALF_LENGTH_M)),
+        CourtKeypoint("baseline_near_left", (-HALF_WIDTH_M, -HALF_LENGTH_M)),
+        CourtKeypoint("baseline_near_right", (HALF_WIDTH_M, -HALF_LENGTH_M)),
+        CourtKeypoint("singles_left_far", (-HALF_SINGLES_WIDTH_M, HALF_LENGTH_M)),
+        CourtKeypoint("singles_left_near", (-HALF_SINGLES_WIDTH_M, -HALF_LENGTH_M)),
+        CourtKeypoint("singles_right_far", (HALF_SINGLES_WIDTH_M, HALF_LENGTH_M)),
+        CourtKeypoint("singles_right_near", (HALF_SINGLES_WIDTH_M, -HALF_LENGTH_M)),
+        CourtKeypoint("service_far_left", (-HALF_SINGLES_WIDTH_M, SERVICE_LINE_Y_M)),
+        CourtKeypoint("service_far_right", (HALF_SINGLES_WIDTH_M, SERVICE_LINE_Y_M)),
+        CourtKeypoint("service_near_left", (-HALF_SINGLES_WIDTH_M, -SERVICE_LINE_Y_M)),
+        CourtKeypoint("service_near_right", (HALF_SINGLES_WIDTH_M, -SERVICE_LINE_Y_M)),
+        CourtKeypoint("centre_far", (0.0, SERVICE_LINE_Y_M)),
+        CourtKeypoint("centre_near", (0.0, -SERVICE_LINE_Y_M)),
     )
 
 
