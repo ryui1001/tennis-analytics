@@ -9,6 +9,8 @@ import numpy as np
 
 from tennis_analytics.court.geometry import HALF_LENGTH_M, HALF_WIDTH_M
 from tennis_analytics.court.homography import court_to_image
+from tennis_analytics.court.lines import cluster_collinear, detect_segments, white_line_mask
+from tennis_analytics.court.solve import fit_court
 
 CONFIDENCE_LEVELS = ("high", "low", "failed")
 MAX_REPROJ_ERROR_PX = 20.0
@@ -97,4 +99,40 @@ def load_calibration(path: Path) -> Calibration:
         court_coverage=float(payload["court_coverage"]),
         confidence=str(payload["confidence"]),
         source_frames=[int(frame) for frame in payload["source_frames"]],
+    )
+
+
+def calibrate(frame: np.ndarray, *, source_frame: int = 0) -> Calibration:
+    """Estimate the court homography for one frame.
+
+    Every early exit returns ``confidence="failed"`` with an identity matrix and
+    zeroed measurements, so a caller can never mistake a failure for a usable
+    transform.
+    """
+    failed = Calibration(np.eye(3), 0.0, 0, 0.0, "failed", [source_frame])
+
+    mask = white_line_mask(frame)
+    if not mask.any():
+        return failed
+    segments = detect_segments(mask)
+    if not segments:
+        return failed
+    lines = cluster_collinear(segments)
+    result = fit_court(lines)
+    if result is None:
+        return failed
+
+    coverage = court_coverage(result.H, frame.shape[:2])
+    confidence = classify_confidence(
+        reproj_error_px=result.reproj_error_px,
+        inlier_lines=result.inlier_lines,
+        coverage=coverage,
+    )
+    return Calibration(
+        H=result.H,
+        reproj_error_px=result.reproj_error_px,
+        inlier_lines=result.inlier_lines,
+        court_coverage=coverage,
+        confidence=confidence,
+        source_frames=[source_frame],
     )

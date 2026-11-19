@@ -1,16 +1,20 @@
 import json
 from pathlib import Path
 
+import cv2
 import numpy as np
 import pytest
 
 from tennis_analytics.court.calibration import (
     Calibration,
+    calibrate,
     classify_confidence,
     court_coverage,
     load_calibration,
     save_calibration,
 )
+from tennis_analytics.court.geometry import court_template
+from tennis_analytics.court.homography import court_to_image
 
 
 def test_confidence_levels() -> None:
@@ -65,3 +69,38 @@ def test_load_rejects_a_homography_that_is_not_3x3(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError):
         load_calibration(path)
+
+
+def synthetic_H() -> np.ndarray:
+    return np.array([[16.0, 2.0, 320.0], [1.0, -12.0, 230.0], [0.004, 0.005, 1.0]])
+
+
+def _render_court(H: np.ndarray, size: tuple[int, int]) -> np.ndarray:
+    height, width = size
+    frame = np.full((height, width, 3), (40, 90, 40), np.uint8)
+    for line in court_template():
+        ends = court_to_image(H, np.array([line.p0, line.p1], dtype=float))
+        cv2.line(
+            frame,
+            tuple(np.round(ends[0]).astype(int)),
+            tuple(np.round(ends[1]).astype(int)),
+            (255, 255, 255),
+            3,
+        )
+    return frame
+
+
+def test_calibrate_succeeds_on_rendered_court() -> None:
+    frame = _render_court(synthetic_H(), size=(480, 640))
+    cal = calibrate(frame, source_frame=0)
+    assert cal.confidence in {"high", "low"}
+    assert cal.inlier_lines >= 4
+    assert cal.source_frames == [0]
+
+
+def test_calibrate_fails_on_blank_frame() -> None:
+    frame = np.full((480, 640, 3), (40, 90, 40), np.uint8)
+    cal = calibrate(frame)
+    assert cal.confidence == "failed"
+    assert cal.inlier_lines == 0
+    assert cal.source_frames == [0]
