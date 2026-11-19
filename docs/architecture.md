@@ -55,6 +55,7 @@ flowchart LR
   "H": [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
   "reproj_error_px": 0.0,
   "inlier_lines": 0,
+  "court_coverage": 0.0,
   "confidence": "high",
   "source_frames": [0]
 }
