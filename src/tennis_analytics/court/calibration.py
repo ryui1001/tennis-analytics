@@ -25,10 +25,21 @@ MIN_SUPPORT_FOR_HIGH = 0.7
 MIN_SEGMENT_LENGTH_FRACTION = 0.06
 CLUSTER_ANGLE_TOL_DEG = 3.0
 CLUSTER_OFFSET_TOL_PX = 10.0
-# A pooled pixel counts as a painted line only if the frames that saw the court
-# show it white this often. A player or a shadow never stands still long enough
-# to reach the share, while every real line survives every frame.
+# A pooled line is kept only if the frames that saw the court show white near
+# it this often. A player or a shadow never stands still long enough to reach
+# the share, while every real line survives every frame. The vote is cast on
+# dilated masks because a thin 4K line lands on a slightly different pixel row
+# in each frame (compression noise, frame-adaptive thresholding), and exact
+# pixel agreement erases such a line although it is visible everywhere.
 POOL_WHITE_CONSENSUS = 0.35
+POOL_VOTE_TOLERANCE_PX = 3.0
+# Of the pixels the frames agree on, only the ridge of the vote survives: the
+# rows whose share is within this of the strongest row nearby. A line whose
+# per-frame position wobbles across the whole vote tolerance would otherwise
+# pool into a multi-row band, which line clustering shreds into short weak
+# fragments - and a fragmented true line loses to phantom lines drawn through
+# static fence and net bands.
+POOL_RIDGE_TOLERANCE = 0.1
 
 _COURT_CORNERS = np.array(
     [
@@ -256,19 +267,29 @@ def calibrate(frame: np.ndarray, *, source_frame: int = 0) -> Calibration:
 def temporal_consensus_mask(masks: Sequence[np.ndarray]) -> np.ndarray | None:
     """Pool per-frame white-line masks so that only paint survives.
 
-    A pixel is kept only if the frames that saw the court agree it is white
-    often enough (``POOL_WHITE_CONSENSUS``). Players and shadows move and
-    never reach that share, while every real line survives every frame.
-    ``None`` when no frame saw any white line at all.
+    A line counts as seen when at least ``POOL_WHITE_CONSENSUS`` of the
+    frames put white within ``POOL_VOTE_TOLERANCE_PX`` of it: a thin 4K line
+    lands on a slightly different pixel row in each frame, and exact
+    agreement would erase lines every frame sees. The vote is cast on dilated
+    masks, but the result keeps only pixels some frame really saw as white,
+    and only where the vote is at its local strongest (``POOL_RIDGE_TOLERANCE``
+    below the strongest row nearby), so an agreed line collapses onto the
+    frames' median row instead of pooling into a band. Players and shadows
+    move and never reach the share. ``None`` when no frame saw any white line.
     """
     valid_masks = [mask for mask in masks if mask.any()]
     if not valid_masks:
         return None
-    return np.where(
-        np.mean([mask > 0 for mask in valid_masks], axis=0) >= POOL_WHITE_CONSENSUS,
-        255,
-        0,
-    ).astype(np.uint8)
+    scale = max(1.0, valid_masks[0].shape[1] / 1920.0)
+    radius = max(1, round(POOL_VOTE_TOLERANCE_PX * scale))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
+    votes = np.mean([cv2.dilate(mask > 0, kernel) for mask in valid_masks], axis=0)
+    agreed = votes >= POOL_WHITE_CONSENSUS
+    row_max = cv2.dilate(votes, np.ones((2 * radius + 1, 1), np.float32))
+    ridge = votes >= row_max - POOL_RIDGE_TOLERANCE
+    seen = np.any([mask > 0 for mask in valid_masks], axis=0)
+    pooled = seen & agreed & ridge
+    return np.where(pooled, 255, 0).astype(np.uint8)
 
 
 def calibrate_video(
@@ -278,12 +299,10 @@ def calibrate_video(
 ) -> Calibration:
     """Estimate one calibration from several frames of the same fixed camera.
 
-    Each frame's white-line mask is pooled with a temporal consensus: a pixel
-    is kept only if the frames that saw the court agree it is white often
-    enough (``POOL_WHITE_CONSENSUS``). Players and shadows move and never reach
-    that share, so the pooled mask shows the painted lines undisturbed, and the
-    fit is computed once for the whole video instead of drifting frame by
-    frame.
+    Each frame's white-line mask is pooled with a temporal consensus (see
+    ``temporal_consensus_mask``): lines the frames agree on within a pixel
+    tolerance survive, moving players and shadows do not, and the fit is
+    computed once for the whole video instead of drifting frame by frame.
     """
     if source_frames is None:
         src_ids = list(range(len(frames)))

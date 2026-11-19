@@ -281,3 +281,64 @@ def test_temporal_consensus_mask_keeps_paint_and_drops_a_moving_player() -> None
     assert np.all(pooled[30, :] == 255)
     assert int(pooled[:20].sum()) == 0
     assert temporal_consensus_mask([np.zeros((8, 8), np.uint8)]) is None
+
+
+def test_temporal_consensus_mask_keeps_a_jittery_thin_line() -> None:
+    """A thin 4K line lands on a different pixel row in every frame.
+
+    Compression noise and the frame-adaptive threshold move a 1 px line by a
+    row or two between frames, so pixel-exact agreement erased the far lines
+    of the 4K footage although every frame saw them, and the pooled fit died
+    with no lines at all. The vote must agree within a pixel tolerance -
+    while the pooled mask itself keeps only pixels some frame really saw as
+    white, so no painted line is inflated into a band.
+    """
+    masks = []
+    for row in (30, 31, 32, 31, 32, 30):
+        m = np.zeros((60, 80), np.uint8)
+        m[row, 10:70] = 255
+        masks.append(m)
+    pooled = temporal_consensus_mask(masks)
+    assert int(pooled[:, 10:70].sum()) > 0
+    assert set(np.nonzero(pooled)[0]) <= {30, 31, 32}
+
+
+def test_temporal_consensus_mask_centers_a_line_jittering_at_the_tolerance() -> None:
+    """A line drifting by the full vote tolerance must not pool into a band.
+
+    The 50-frame sample1 pool left the near baseline as a 7 px band because
+    frames put the line from 3 px above to 3 px below its true row. Line
+    clustering cut that band into short fragments, the true baseline lost its
+    weight to a phantom line drawn through fence blobs, and the fit locked a
+    squashed half-court onto the net band. The pooled line must collapse onto
+    the frames' median row, keeping the paint detectable as one strong line.
+    """
+    masks = []
+    for row in range(28, 35):
+        m = np.zeros((60, 80), np.uint8)
+        m[row, 10:70] = 255
+        masks.append(m)
+    pooled = temporal_consensus_mask(masks)
+    assert set(np.nonzero(pooled)[0]) == {31}
+    assert np.all(pooled[31, 10:70] == 255)
+
+
+def test_temporal_consensus_mask_keeps_a_sideline_path_with_jitter() -> None:
+    """A jittering diagonal sideline must survive as its own path, not a blob.
+
+    The vote collapse works along image rows, so it must not cut a line that
+    crosses many rows per column: every column of a slanted line keeps its
+    own centre, and the pooled path stays connected.
+    """
+    masks = []
+    for shift in (-2, -1, 0, 1, 2, 0):
+        m = np.zeros((80, 80), np.uint8)
+        for x in range(10, 70):
+            m[10 + x // 3 + shift, x] = 255
+        masks.append(m)
+    pooled = temporal_consensus_mask(masks)
+    for x in range(12, 68):
+        rows = np.nonzero(pooled[:, x])[0]
+        assert len(rows) >= 1
+        assert rows.max() - rows.min() <= 2
+        assert abs(round(float(np.median(rows))) - (10 + x // 3)) <= 1
