@@ -84,18 +84,39 @@ def court_line_mask(
     *,
     tophat_min: int = LINE_TOPHAT_MIN,
     chroma_max: float = LINE_CHROMA_MAX,
-    tophat_px: int = 21,
+    tophat_px: int | None = None,
 ) -> np.ndarray:
-    """Return a 0/255 mask of white lines painted on the court surface."""
+    """Return a 0/255 mask of white lines painted on the court surface.
+
+    One top-hat kernel cannot fit every line: a line shrinks with distance
+    and grows with frame width, so the 21px kernel that matches a near line
+    at 1080p erases a 24px line at 4K, while a kernel small enough for a 1px
+    far line misses the thick one. With ``tophat_px=None`` the response is
+    the maximum of a fine and a coarse top-hat, both scaled to the frame
+    width against a 1920px reference. Passing an explicit size keeps the
+    single-kernel behaviour.
+    """
     region = court_region(frame)
     if not region.any():
         return np.zeros(frame.shape[:2], dtype=np.uint8)
     lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB).astype(np.float32)
     lightness = lab[:, :, 0].astype(np.uint8)
     chroma = np.hypot(lab[:, :, 1] - 128.0, lab[:, :, 2] - 128.0)
-    raised = cv2.morphologyEx(
-        lightness, cv2.MORPH_TOPHAT, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (tophat_px, tophat_px))
-    )
+    if tophat_px is None:
+        scale = max(1.0, frame.shape[1] / 1920.0)
+        fine_px = max(7, round(9 * scale) | 1)
+        coarse_px = max(21, round(31 * scale) | 1)
+        kernel_px = (fine_px, coarse_px)
+    else:
+        kernel_px = (tophat_px,)
+    raised: np.ndarray | None = None
+    for size in kernel_px:
+        tophat = cv2.morphologyEx(
+            lightness,
+            cv2.MORPH_TOPHAT,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size)),
+        )
+        raised = tophat if raised is None else np.maximum(raised, tophat)
     keep = (raised >= tophat_min) & (chroma <= chroma_max)
     mask = np.where(keep, 255, 0).astype(np.uint8)
     return cv2.bitwise_and(mask, region)

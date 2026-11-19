@@ -102,6 +102,16 @@ def test_court_line_mask_is_single_channel_uint8() -> None:
     assert set(np.unique(mask)) <= {0, 255}
 
 
+def test_court_line_mask_keeps_both_thin_far_line_and_thick_near_line_at_4k() -> None:
+    frame = np.full((2160, 3840, 3), (170, 110, 50), np.uint8)
+    # 1px thin line in shaded far court, and 24px thick line in lit near court
+    cv2.line(frame, (800, 600), (3000, 600), (215, 215, 215), 1)
+    cv2.line(frame, (400, 1800), (3400, 1800), (240, 240, 240), 24)
+    mask = court_line_mask(frame)
+    assert mask[600, 1900] == 255
+    assert mask[1800, 1900] == 255
+
+
 def test_angle_from_horizontal_ignores_line_direction() -> None:
     horizontal = InfiniteLine(np.array([0.0, 1.0]), -100.0)
     vertical = InfiniteLine(np.array([1.0, 0.0]), -100.0)
