@@ -33,3 +33,6 @@ runs/
 .DS_Store
 .vscode/
 .idea/
+
+# Worktrees
+.worktrees/
