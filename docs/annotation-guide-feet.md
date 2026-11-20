@@ -39,7 +39,42 @@
 候補時刻で4人が全部画面内に収まっていない場合は、同じショット内の別の時刻に
 差し替えてよい。差し替えたら候補時刻表も更新する。
 
-## 手順
+## おすすめ: クリックして直接保存する
+
+`scripts/annotate_feet_gui.py` を使うと、フレームのPNG書き出し・座標列のコピペ・
+`--points` の貼り付けが不要で、4人分を指定して Enter を押した時点で
+`datasets/annotations/feet/` に JSON とプレビュー PNG が保存される。
+GUI なしのプロジェクト環境を壊さないため、4隅と同じ使い捨て環境で実行する
+（`opencv-python` と、校正の読み込みに必要な `scipy` を追加する）。
+
+```
+PYTHONPATH=src uv run --no-project --with numpy --with opencv-python --with scipy \
+  python scripts/annotate_feet_gui.py \
+  --video datasets/samples/sample2-wide-2160p60.mp4 \
+  --times 80,81,82,83,84,396,397,398,399,400
+```
+
+```
+PYTHONPATH=src uv run --no-project --with numpy --with opencv-python --with scipy \
+  python scripts/annotate_feet_gui.py \
+  --video datasets/samples/sample1-near-1080p60.mp4 \
+  --times 150,151,152,153,154,155,156,157,158,159
+```
+
+- 指定した時刻を順番に処理し、1枚保存すると次のフレームへ自動で進む。
+- 選手1〜4について、全体表示で左足をクリックし、開く拡大表示で靴底の接地点を
+  正確にクリック。続いて右足も同じ手順でクリックする。
+- `o` は片足のみ（1点クリックして Enter）、`f` は画面外（1点だけ近似位置を
+  クリックして Enter）。画面外の選手は `fully_in_frame=false` として保存され、
+  受入の分母から除外される。
+- `u` は直前の選手をやり直す。4人分が揃った画面で Enter を押すと保存。
+  `s` でそのフレームを飛ばし、`q` で中断できる。
+- `high` の静止ショットに無い時刻や、すでに JSON がある時刻は理由を表示して
+  飛ばす（再開に安全）。書き直したいときは `--overwrite` を付ける。
+
+## 予備: 座標列を貼り付ける方式
+
+以下は GUI が使えない場合の予備手順。通常は上記の直接保存方式を使う。
 
 ### 1. フレームを PNG に切り出す
 
@@ -67,7 +102,8 @@ shape=(2160, 3840, 3)` と表示される。
 
 - 左クリック: 足の位置を指定（左足 → 右足の順）
 - `o`: 片足のみ。1点クリックして **Enter** で確定
-- `f`: その選手が画面外（座標なしで次へ）
+- `f`: その選手が画面外。予備方式では1点だけ近似位置をクリックし、
+  `--out-of-frame` にラベルを渡す（直接保存方式では自動で処理される）
 - `u`: 1人戻る（直前の選手の指定を消してやり直す）
 - `q` または `Esc`: 中止
 
