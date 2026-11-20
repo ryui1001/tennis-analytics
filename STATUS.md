@@ -2,26 +2,26 @@
 
 ## 現在の段階
 
-S0 基盤は受入完了（証跡: `results/s0/`）。
-S1 コート校正: 静止区間（Shot）検出と10フレーム合意マスク、およびセンターサービス線直接拘束を含むソルバー刷新（計画 `docs/superpowers/plans/2026-11-20-s1-shot-calibration.md` タスク1〜6）を実装完了。
-`sample1`・`sample2` でショット単位の実測を行い、**両動画で high 成功率 1.00・再投影 0.0 px** を達成。
+S0 基盤・S1 コート校正は受入完了（証跡: `results/s0/`, `results/s1/acceptance.md`）。
+次は **S2 選手と姿勢**（検出、キーポイント、接地位置）。
 
 ## 完了
 
 - S0 基盤（2026-11-20 受入）: 証跡 `results/s0/`
-- 静止区間検出 `tennis_analytics.video.shots.detect_static_shots`:
-  - 360p ダウンサンプリングと Lucas-Kanade / アフィン RANSAC による大域運動推定
-  - 4つの過剰分割防止セーフガード（平滑化・微小ギャップ結合・最短時間・最長安定優先）
-- ソルバーの幾何学的刷新（`tennis_analytics.court.solve`）:
-  - `centre_service` を `FIT_LINE_NAMES`/`REFINE_LINE_NAMES` に編入し線長等価重み付け
-  - サービスT字路 `(0, ±6.40 m)` 距離残差を追加し、奥側T字路誤差を 5.91 px から 1.64 px に改善
-  - 候補生成門番に `CENTRE_SERVICE_MIN_SUPPORT = 0.25` を強制し偽コート（フェンス誤認等）を排除
-- 静止区間単位の合意校正 `calibrate_shot`:
-  - 区間内等間隔10フレームの時間中央値合意マスクにより選手人影を消去（角ぶれ < 0.32 px）
-- 受入・評価スクリプト刷新（`scripts/evaluate_calibration.py`）:
-  - `--mode shot` 追加、`high` 判定のみを成功に計上（`low` 混入を排除）
-  - `low` 判定時は破線オレンジ＋透かし警告表示に改訂
-- 全テスト 183 件パス、`ruff` クリーン。実動画 `sample1`・`sample2` のショット検証完了。
+- S1 コート校正（2026-11-20 受入）: 証跡 `results/s1/acceptance.md`
+  - 静止区間検出 `tennis_analytics.video.shots.detect_static_shots`:
+    - 360p ダウンサンプリングと Lucas-Kanade / アフィン RANSAC による大域運動推定
+    - 4つの過剰分割防止セーフガード（平滑化・微小ギャップ結合・最短時間・最長安定優先）
+  - ソルバーの幾何学的刷新（`tennis_analytics.court.solve`）:
+    - `centre_service` を `FIT_LINE_NAMES`/`REFINE_LINE_NAMES` に編入し線長等価重み付け
+    - サービスT字路 `(0, ±6.40 m)` 距離残差を追加し、奥側T字路誤差を 5.91 px から 1.64 px に改善
+    - 候補生成門番に `CENTRE_SERVICE_MIN_SUPPORT = 0.25` を強制し偽コート（フェンス誤認等）を排除
+  - 静止区間単位の合意校正 `calibrate_shot`:
+    - 区間内等間隔10フレームの時間中央値合意マスクにより選手人影を消去（角ぶれ < 0.32 px）
+  - 受入・評価スクリプト刷新（`scripts/evaluate_calibration.py`）:
+    - `--mode shot` 追加、`high` 判定のみを成功に計上（`low` 混入を排除）
+    - `low` 判定時は破線オレンジ＋透かし警告表示に改訂
+  - 全テスト 183 件パス、`ruff` クリーン。実動画 `sample1`・`sample2` のショット検証で high 成功率 1.00・再投影 0.0 px 達成。
 
 ## 測定
 
@@ -36,19 +36,15 @@ S1 コート校正: 静止区間（Shot）検出と10フレーム合意マスク
 - 検出ショット数: 2（shot00: 72.5〜91.0 s, 18.5s, 安定度 0.35 / shot01: 393.5〜400.5 s, 7.0s, 安定度 0.11）
 - high 成功率: **1.00**（2/2 shot `high`）
 - 再投影誤差: shot00 **0.0 px**（9本、可視14）、shot01 **0.0 px**（9本、可視14）
-- 従来の「動画単位で1つの固定カメラと仮定したことによる破綻（support 0.0）」を完全に克服。
 
-## 分かったこと
+## 次にやること（S2 選手と姿勢）
 
-- カメラ追従・ズームがある中継映像（`sample2`）でも、静止区間を自動切り出し各区間で合意マスクを取ることで、100% の高精度校正が可能となった。
-- センターラインをソルバーに直接編入したことで、手前・奥のサービスT字路の横スレや傾きが劇的に解消された。
-- 現状の `detect_static_shots` は `iter_frames` で都度ファイルを開閉しているため 4K 10分動画の走査に約30分を要した。動画キャプチャを開いたままストリーミングで 360p リサイズする高速化を行うことで数十秒に短縮可能。
-
-## 次にやること
-
-1. 14交点手動アノテーション（正解データ）の整備と、物理メートル空間での面誤差分布（p95 ≦ 10 cm 等）の測定
-2. 静止区間検出のストリーミング高速化パッチ適用
-3. 30fps 間引き版での再測定および S1 完了判定
+1. S2 設計書の作成（`docs/designs/YYYY-MM-DD-s2-player-pose-design.md`）:
+   - YOLOv8-pose 等の軽量モデル選定とバウンディングボックス・足首キーポイント検出
+   - コート座標系への接地位置（feet position）射影
+   - 遮蔽・選手重なりに対する頑健性の確保
+2. S2 実装計画書の作成（`docs/superpowers/plans/YYYY-MM-DD-s2-player-pose.md`）
+3. テスト先行（TDD）による検出・姿勢推定モジュールの実装
 
 ## 検証データ
 
@@ -56,11 +52,5 @@ S1 コート校正: 静止区間（Shot）検出と10フレーム合意マスク
 |---|---|
 | `datasets/samples/sample1-near-1080p60.mp4` | 1080p60、固定カメラ |
 | `datasets/samples/sample2-wide-2160p60.mp4` | 2160p60、ズーム・首振りあり |
-| `results/s1/sample1-shot/` | sample1 ショット校正結果 JSON・オーバーレイ |
-| `results/s1/sample2-shot/` | sample2 ショット校正結果 JSON・オーバーレイ |
-
-## 既知のリスク
-
-- 激しいパン・チルトが連続する区間は静止区間として抽出されず未校正（skip）となる
-- クレーコート上の濃い影やフェンスの反射（センターライン支持率門番で防御中）
-- 白線幅 centroid バイアス（白帯重なり時の微小シフト）
+| `results/s0/` | S0 受入証跡 |
+| `results/s1/` | S1 受入記録およびショット校正結果 JSON・オーバーレイ |
