@@ -61,6 +61,38 @@ def test_wait_action_takes_the_button_before_a_pending_sole(monkeypatch: pytest.
     assert picker.click is None
 
 
+def test_refine_consumes_the_click_so_it_cannot_open_a_second_zoom(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    picker = gui._Picker(np.zeros((400, 800, 3), np.uint8), "test")
+    monkeypatch.setattr(picker, "_window", lambda *args: None)
+    monkeypatch.setattr(gui.cv2, "destroyWindow", lambda *args: None)
+    injected = False
+
+    def wait_with_click(delay: int) -> int:
+        nonlocal injected
+        if not injected:
+            picker.click = (50.0, 60.0)  # the click inside the zoom window
+            injected = True
+        return 255
+
+    monkeypatch.setattr(gui.cv2, "waitKey", wait_with_click)
+    point = picker._refine((500.0, 600.0))
+    assert point is not None
+    assert picker.click is None  # the stale crop click must not leak out
+
+    keys: list[int] = []
+
+    def finite_wait(delay: int) -> int:
+        keys.append(delay)
+        if len(keys) > 3:
+            raise AssertionError("stale click was returned instead of waiting")
+        return ord("u")
+
+    monkeypatch.setattr(gui.cv2, "waitKey", finite_wait)
+    assert picker._wait_action({ord("u"): "u"}) == ("u", None)
+
+
 def test_run_keeps_the_overview_window_open(monkeypatch: pytest.MonkeyPatch) -> None:
     picker = gui._Picker(np.zeros((400, 800, 3), np.uint8), "test")
     destroyed: list[str] = []

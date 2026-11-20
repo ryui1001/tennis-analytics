@@ -203,6 +203,7 @@ class _Picker:
                 return None
             if self.click is not None:
                 u, v = self.click
+                self.click = None  # consumed here; must not become the next sole's click
                 cv2.destroyWindow(zoom_title)
                 return x0 + u, y0 + v
 
