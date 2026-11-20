@@ -36,3 +36,6 @@ runs/
 
 # Worktrees
 .worktrees/
+
+# Throwaway spikes (design S2 §5): code and results stay out of git
+spikes/
