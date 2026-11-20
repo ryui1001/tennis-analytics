@@ -1,6 +1,5 @@
 """Tests for player matching and the S2 acceptance metrics."""
 
-import math
 
 import numpy as np
 import pytest
@@ -8,7 +7,10 @@ import pytest
 from tennis_analytics.court.calibration import Calibration
 from tennis_analytics.detect.base import PersonObservation
 from tennis_analytics.pose.evaluate import (
+    ANKLE_CONF_MIN,
     ANKLE_RATE_MIN,
+    BBOX_EXPAND_RATIO,
+    COURT_MARGIN_M,
     DETECTION_RATE_MIN,
     ERROR_MEDIAN_MAX_M,
     ERROR_P90_MAX_M,
@@ -103,7 +105,9 @@ def test_error_is_the_metric_distance_between_truth_and_output() -> None:
 
 def test_missed_player_counts_against_detection_rate_only() -> None:
     near = _truth("1", (100.0, 100.0))
-    far = _truth("2", (1500.0, 900.0))
+    # (700, 900) px -> (7, 9) m: inside the court, so the margin rule keeps
+    # this player in the denominator.
+    far = _truth("2", (700.0, 900.0))
     annotation = _annotation(near, far)
     obs = _obs((100.0, 100.0), (1.0, 1.0))
     reports = match_frames([annotation], {1.0: [obs]}, {1.0: _cal()})
@@ -225,7 +229,10 @@ def _measured(i: int, error_m: float) -> PlayerMeasurement:
     )
 
 
-def test_p90_uses_the_agreed_percentile_of_the_error_list() -> None:
+def test_p90_is_the_ceil_ten_percent_th_from_the_top() -> None:
+    """Design §2: at 40 errors it is the 4th from the top — the
+    ceil(10 %)-th largest. The nearest-rank ceil(90 %) reading would be one
+    place more lenient at n=40, which can flip the acceptance verdict."""
     players_a = tuple(_measured(i, 0.1 * (i + 1)) for i in range(5))
     players_b = tuple(_measured(i + 5, 0.1 * (i + 6)) for i in range(5))
     reports = [
@@ -233,10 +240,19 @@ def test_p90_uses_the_agreed_percentile_of_the_error_list() -> None:
         FrameReport(VIDEO, 2.0, players_b, 0, 0),
     ]
     (summary,) = summarise(reports)
-    errors = sorted(p.error_m for p in players_a + players_b)
-    assert errors == [pytest.approx(value) for value in [0.1 * i for i in range(1, 11)]]
-    assert summary.error_p90_m == pytest.approx(errors[math.ceil(0.9 * len(errors)) - 1])
-    assert summary.error_p90_m == pytest.approx(0.9)
+    # errors 0.1 .. 1.0, n=10 -> ceil(0.1*10)=1 -> the largest value.
+    assert summary.error_p90_m == pytest.approx(1.0)
+    assert summary.error_p90_m != pytest.approx(0.9)  # the nearest-rank reading
+
+
+def test_p90_at_the_acceptance_size_is_the_fourth_from_the_top() -> None:
+    players = tuple(_measured(i, 0.1 * (i + 1)) for i in range(40))
+    reports = [FrameReport(VIDEO, 1.0, players, 0, 0)]
+    (summary,) = summarise(reports)
+    errors = sorted(0.1 * (i + 1) for i in range(40))
+    assert summary.error_p90_m == pytest.approx(errors[36])  # ascending 37th
+    assert summary.error_p90_m == pytest.approx(3.7)
+    assert summary.error_p90_m != pytest.approx(3.6)  # the lenient reading
 
 
 def _summary(**overrides) -> VideoSummary:
@@ -263,3 +279,165 @@ def test_passes_requires_all_three_thresholds_for_one_video() -> None:
     assert not passes(_summary(error_p90_m=ERROR_P90_MAX_M + 0.01))
     assert not passes(_summary(ankle_rate=ANKLE_RATE_MIN - 0.01))
     assert not passes(_summary(error_median_m=None, error_p90_m=None))
+
+
+def test_thresholds_are_the_agreed_numbers() -> None:
+    """The human-set acceptance numbers; changing one must break this test."""
+    assert DETECTION_RATE_MIN == 0.95
+    assert ERROR_MEDIAN_MAX_M == 0.5
+    assert ERROR_P90_MAX_M == 1.0
+    assert ANKLE_RATE_MIN == 0.9
+    assert ANKLE_CONF_MIN == 0.3
+    assert BBOX_EXPAND_RATIO == 0.05
+    assert COURT_MARGIN_M == 2.0
+
+
+def test_bbox_padding_is_five_percent_of_height_not_width() -> None:
+    # 40 px wide, 200 px tall bbox -> pad = 10 px. Five percent of the width
+    # would be 2 px and must NOT be what expands the box.
+    annotation = _annotation(
+        _truth("1", (100.0, 308.0)),  # 8 px below the bottom edge: inside pad
+        _truth("2", (129.0, 200.0)),  # 9 px right of the edge: inside pad
+        _truth("3", (100.0, 315.0)),  # 15 px below: outside pad
+    )
+    tall = PersonObservation(
+        bbox_px=(80.0, 100.0, 120.0, 300.0),
+        key_px={},
+        key_conf={},
+        contact_px=(100.0, 300.0),
+        contact_m=(1.0, 3.0),
+        contact_conf=0.8,
+        confidence=0.8,
+        backend="stub",
+    )
+    reports = match_frames([annotation], {1.0: [tall]}, {1.0: _cal()})
+    players = {player.label: player for player in reports[0].players}
+    assert players["1"].detected and players["2"].detected
+    assert not players["3"].detected
+
+
+def test_confidence_tie_breaks_on_contact_confidence() -> None:
+    """Equal detection confidence must not fall through to list order."""
+    annotation = _annotation(_truth("1", (100.0, 100.0)))
+    far = _obs((100.0, 100.0), (5.0, 5.0), contact_conf=0.3)
+    near = _obs((100.0, 100.0), (1.0, 1.0), contact_conf=0.9)
+    reports = match_frames([annotation], {1.0: [far, near]}, {1.0: _cal()})
+    (player,) = reports[0].players
+    assert player.error_m == pytest.approx(0.0)
+
+
+def test_unprojectable_detection_maps_to_off_court_instead_of_crashing() -> None:
+    # A homography whose third row is zero sends every pixel to the horizon;
+    # the projection raises and the evaluation must survive it.
+    horizon_cal = Calibration(
+        H=np.array([[100.0, 0.0, 0.0], [0.0, 100.0, 0.0], [0.0, 0.0, 0.0]]),
+        reproj_error_px=1.0,
+        inlier_lines=6,
+        support=0.99,
+        court_coverage=0.5,
+        confidence="high",
+        source_frames=[1],
+        k1=0.0,
+        image_shape=(1080, 1920),
+    )
+    annotation = _annotation(_truth("1", (100.0, 100.0)))
+    ghost = PersonObservation(
+        bbox_px=(90.0, 190.0, 110.0, 210.0),
+        key_px={},
+        key_conf={},
+        contact_px=None,
+        contact_m=None,
+        contact_conf=0.0,
+        confidence=0.9,
+        backend="stub",
+    )
+    reports = match_frames([annotation], {1.0: [ghost]}, {1.0: horizon_cal})
+    assert reports[0].unmatched_off_court == 1
+    assert reports[0].unmatched_on_court == 0
+    (player,) = reports[0].players
+    assert not player.detected
+    (summary,) = summarise(reports)
+    assert summary.detection_rate == pytest.approx(0.0)
+
+
+def test_missing_observations_for_an_annotated_frame_is_an_error() -> None:
+    """Silently scoring a frame as all-missed would fake an acceptance run."""
+    annotation = _annotation(_truth("1", (100.0, 100.0)))
+    with pytest.raises(KeyError):
+        match_frames([annotation], {}, {1.0: _cal()})
+
+
+def test_annotation_and_calibration_image_shape_must_match() -> None:
+    annotation = _annotation(_truth("1", (100.0, 100.0)))
+    wrong_size = Calibration(
+        H=np.array([[100.0, 0.0, 0.0], [0.0, 100.0, 0.0], [0.0, 0.0, 1.0]]),
+        reproj_error_px=1.0,
+        inlier_lines=6,
+        support=0.99,
+        court_coverage=0.5,
+        confidence="high",
+        source_frames=[1],
+        k1=0.0,
+        image_shape=(2160, 3840),
+    )
+    with pytest.raises(ValueError, match="image_shape"):
+        match_frames([annotation], {1.0: []}, {1.0: wrong_size})
+
+
+def test_truth_outside_the_court_margin_leaves_the_denominator() -> None:
+    # (1500, 900) px -> (15, 9) m: 7.5 m outside the sideline, a spectator.
+    annotation = _annotation(_truth("1", (100.0, 100.0)), _truth("2", (1500.0, 900.0)))
+    obs = _obs((100.0, 100.0), (1.0, 1.0))
+    reports = match_frames([annotation], {1.0: [obs]}, {1.0: _cal()})
+    players = {player.label: player for player in reports[0].players}
+    assert players["2"].in_denominator is False
+    (summary,) = summarise(reports)
+    assert summary.n_annotated == 2
+    assert summary.n_scored == 1
+    assert summary.detection_rate == pytest.approx(1.0)
+
+
+def test_two_annotation_files_for_one_frame_time_are_rejected() -> None:
+    first = _annotation(_truth("1", (100.0, 100.0)))
+    second = _annotation(_truth("2", (700.0, 900.0)))
+    with pytest.raises(ValueError, match="duplicate"):
+        match_frames([first, second], {1.0: []}, {1.0: _cal()})
+
+
+def test_median_of_two_errors_is_the_average_of_the_middle_pair() -> None:
+    reports = [
+        FrameReport(VIDEO, 1.0, (_measured(0, 0.2), _measured(1, 0.8)), 0, 0),
+    ]
+    (summary,) = summarise(reports)
+    assert summary.error_median_m == pytest.approx(0.5)
+    assert summary.error_p90_m == pytest.approx(0.8)
+
+
+def test_runs_of_one_video_are_summarised_apart() -> None:
+    """The 60 fps and 30 fps runs must never merge into one verdict."""
+    reports = [
+        FrameReport(VIDEO, 1.0, (_measured(0, 0.1),), 0, 0, run="60fps"),
+        FrameReport(VIDEO, 1.0, (_measured(0, 0.9),), 0, 0, run="30fps"),
+    ]
+    summaries = summarise(reports)
+    assert [summary.run for summary in summaries] == ["30fps", "60fps"]
+    assert summaries[0].error_median_m == pytest.approx(0.9)
+    assert summaries[1].error_median_m == pytest.approx(0.1)
+
+
+def test_summary_reports_the_error_sample_size() -> None:
+    missed = PlayerMeasurement(
+        video=VIDEO,
+        frame_time_s=0.0,
+        label="missed",
+        detected=False,
+        error_m=None,
+        ankle_visible=None,
+        shared=False,
+        in_denominator=True,
+    )
+    reports = [FrameReport(VIDEO, 1.0, (_measured(0, 0.1), missed), 0, 0)]
+    (summary,) = summarise(reports)
+    assert summary.n_scored == 2
+    assert summary.n_errors == 1
+    assert passes(_summary(n_errors=1))

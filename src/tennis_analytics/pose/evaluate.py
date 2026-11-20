@@ -3,10 +3,12 @@
 The rules are fixed by ``docs/designs/s2-player-pose-design.md`` §6.6: a
 player counts as detected when a candidate observation's bbox — expanded by
 5 % of its height — contains the truth contact point; the error is the
-metre distance on the court plane; only players fully inside the frame are
-in the denominator; people outside the court plus its 2 m margin are never
+metre distance on the court plane; the numerator and denominator count only
+players whose truth contact maps inside the court plus its 2 m margin (and
+fully in frame for the detection rate); people outside that margin are never
 mistakes, only reported as spurious. One observation covering two players
-counts both as detected and shows up in ``shared_count``.
+counts both as detected and shows up in ``shared_count``. Summaries group by
+(run, video) so a 60 fps and a 30 fps run of one video stay separate verdicts.
 """
 
 from __future__ import annotations
@@ -21,7 +23,7 @@ from tennis_analytics.court.calibration import Calibration
 from tennis_analytics.court.geometry import HALF_LENGTH_M, HALF_WIDTH_M
 from tennis_analytics.court.project import to_court_meters
 from tennis_analytics.detect.base import ANKLE_KEYS, PersonObservation
-from tennis_analytics.pose.feet_annotation import FeetAnnotation
+from tennis_analytics.pose.feet_annotation import AnnotatedPlayer, FeetAnnotation
 
 DETECTION_RATE_MIN = 0.95
 ERROR_MEDIAN_MAX_M = 0.5
@@ -57,11 +59,12 @@ class FrameReport:
     unmatched_on_court: int
     unmatched_off_court: int
     shared_bboxes: int = 0
+    run: str = ""
 
 
 @dataclass(frozen=True)
 class VideoSummary:
-    """The acceptance numbers for one video at one frame rate."""
+    """The acceptance numbers for one video at one run (video x frame rate)."""
 
     video: str
     n_annotated: int
@@ -73,33 +76,48 @@ class VideoSummary:
     spurious_on_court: int
     spurious_off_court: int
     shared_count: int
+    n_errors: int = 0
+    run: str = ""
 
 
 def match_frames(
     annotations: Sequence[FeetAnnotation],
     observations: Mapping[float, Sequence[PersonObservation]],
     cals: Mapping[float, Calibration],
+    *,
+    run: str = "",
 ) -> list[FrameReport]:
     """Score each annotated frame against the observations at its timestamp.
 
     ``cals`` must carry a calibration for every annotated frame time — truth
     pixels become metres through it, so a frame measured with a different
-    camera fit is a programming error, not a fallback.
+    camera fit is a programming error, not a fallback. ``observations`` is
+    indexed the same way: a frame the run never processed raises instead of
+    being scored as all-missed. Two annotation files for one frame time are
+    rejected rather than counted twice.
     """
     reports = []
+    seen: set[tuple[str, float]] = set()
     for ann in sorted(annotations, key=lambda a: a.frame_time_s):
-        reports.append(_match_one(ann, observations.get(ann.frame_time_s, ()), cals[ann.frame_time_s]))
+        key = (ann.video, ann.frame_time_s)
+        if key in seen:
+            raise ValueError(
+                f"duplicate annotations for {ann.video} at t={ann.frame_time_s}; "
+                "one annotation file per frame time is the contract"
+            )
+        seen.add(key)
+        reports.append(_match_one(ann, observations[ann.frame_time_s], cals[ann.frame_time_s], run))
     return reports
 
 
 def summarise(reports: Sequence[FrameReport]) -> list[VideoSummary]:
-    """Aggregate frame reports into one summary per video."""
-    by_video: dict[str, list[FrameReport]] = {}
+    """Aggregate frame reports into one summary per (run, video)."""
+    by_run_video: dict[tuple[str, str], list[FrameReport]] = {}
     for report in reports:
-        by_video.setdefault(report.video, []).append(report)
+        by_run_video.setdefault((report.run, report.video), []).append(report)
     summaries = []
-    for video in sorted(by_video):
-        frame_reports = by_video[video]
+    for run, video in sorted(by_run_video):
+        frame_reports = by_run_video[(run, video)]
         players = [player for report in frame_reports for player in report.players]
         scored = [player for player in players if player.in_denominator]
         detected = [player for player in scored if player.detected]
@@ -111,7 +129,7 @@ def summarise(reports: Sequence[FrameReport]) -> list[VideoSummary]:
                 n_scored=len(scored),
                 detection_rate=len(detected) / len(scored) if scored else 0.0,
                 error_median_m=float(np.median(errors)) if errors else None,
-                error_p90_m=_nearest_rank_p90(errors) if errors else None,
+                error_p90_m=_p90(errors) if errors else None,
                 ankle_rate=(
                     sum(1 for p in detected if p.ankle_visible) / len(detected)
                     if detected
@@ -120,6 +138,8 @@ def summarise(reports: Sequence[FrameReport]) -> list[VideoSummary]:
                 spurious_on_court=sum(r.unmatched_on_court for r in frame_reports),
                 spurious_off_court=sum(r.unmatched_off_court for r in frame_reports),
                 shared_count=sum(r.shared_bboxes for r in frame_reports),
+                n_errors=len(errors),
+                run=run,
             )
         )
     return summaries
@@ -139,8 +159,17 @@ def passes(summary: VideoSummary) -> bool:
 
 
 def _match_one(
-    ann: FeetAnnotation, observations: Sequence[PersonObservation], cal: Calibration
+    ann: FeetAnnotation,
+    observations: Sequence[PersonObservation],
+    cal: Calibration,
+    run: str,
 ) -> FrameReport:
+    if tuple(cal.image_shape) != tuple(ann.image_shape):
+        raise ValueError(
+            f"{ann.video} t={ann.frame_time_s}: calibration image_shape "
+            f"{tuple(cal.image_shape)} does not match the annotation's "
+            f"{tuple(ann.image_shape)}"
+        )
     candidates: list[PersonObservation] = []
     off_court = 0
     for obs in observations:
@@ -155,7 +184,9 @@ def _match_one(
     truths = {player.label: _truth_point(player, cal) for player in ann.players}
     for player in ann.players:
         matches = [obs for obs in candidates if _bbox_covers(obs, player.contact_px)]
-        best = max(matches, key=lambda obs: obs.confidence) if matches else None
+        # Ties in detection confidence fall through to the contact estimate,
+        # never to the order the backend happened to return.
+        best = max(matches, key=lambda obs: (obs.confidence, obs.contact_conf)) if matches else None
         chosen_for[player.label] = best
         if best is not None:
             chosen_count[id(best)] = chosen_count.get(id(best), 0) + 1
@@ -163,14 +194,23 @@ def _match_one(
     measurements = []
     for player in ann.players:
         best = chosen_for[player.label]
+        truth_m = truths[player.label]
         error_m = None
         ankle_visible: bool | None = None
         if best is not None:
-            if best.contact_m is not None:
-                error_m = math.dist(truths[player.label], best.contact_m)
+            if best.contact_m is not None and truth_m is not None:
+                error_m = math.dist(truth_m, best.contact_m)
             ankle_visible = any(
                 best.key_conf.get(key, 0.0) >= ANKLE_CONF_MIN for key in ANKLE_KEYS
             )
+        # §6.6: only people whose contact point sits within 2 m of the court
+        # lines are players at all; the detection rate additionally requires
+        # fully_in_frame. A truth pixel the calibration cannot project maps
+        # to the horizon — a broken fit — so that player is unmeasurable and
+        # leaves the denominator rather than lending a fake vote.
+        in_denominator = (
+            player.fully_in_frame and truth_m is not None and _within_court(truth_m)
+        )
         measurements.append(
             PlayerMeasurement(
                 video=ann.video,
@@ -180,7 +220,7 @@ def _match_one(
                 error_m=error_m,
                 ankle_visible=ankle_visible,
                 shared=best is not None and chosen_count[id(best)] >= 2,
-                in_denominator=player.fully_in_frame,
+                in_denominator=in_denominator,
             )
         )
     shared_bboxes = sum(1 for count in chosen_count.values() if count >= 2)
@@ -192,6 +232,7 @@ def _match_one(
         unmatched_on_court=unmatched_on_court,
         unmatched_off_court=off_court,
         shared_bboxes=shared_bboxes,
+        run=run,
     )
 
 
@@ -200,12 +241,18 @@ def _candidate_court_point(obs: PersonObservation, cal: Calibration) -> tuple[fl
         return obs.contact_m
     x0, _, x1, y1 = obs.bbox_px
     foot_px = np.array([(x0 + x1) / 2.0, y1])
-    metres = to_court_meters(cal, foot_px)
+    try:
+        metres = to_court_meters(cal, foot_px)
+    except ValueError:  # the bbox bottom sits on or beyond the horizon
+        return None
     return float(metres[0]), float(metres[1])
 
 
-def _truth_point(player, cal: Calibration) -> tuple[float, float]:
-    metres = to_court_meters(cal, np.asarray(player.contact_px, dtype=float))
+def _truth_point(player: AnnotatedPlayer, cal: Calibration) -> tuple[float, float] | None:
+    try:
+        metres = to_court_meters(cal, np.asarray(player.contact_px, dtype=float))
+    except ValueError:  # the clicked pixel maps to the horizon: unmeasurable
+        return None
     return float(metres[0]), float(metres[1])
 
 
@@ -222,6 +269,13 @@ def _bbox_covers(obs: PersonObservation, contact_px: tuple[float, float]) -> boo
     return x0 - pad <= contact_px[0] <= x1 + pad and y0 - pad <= contact_px[1] <= y1 + pad
 
 
-def _nearest_rank_p90(errors: Sequence[float]) -> float:
-    """The agreed percentile: the value at rank ``ceil(0.9 * n)`` of the sort."""
-    return errors[math.ceil(0.9 * len(errors)) - 1]
+def _p90(errors: Sequence[float]) -> float:
+    """Design §2, ruling of 2026-11-20: the ``ceil(0.1 * n)``-th largest value.
+
+    At the acceptance size n=40 this is the 4th from the top, exactly as the
+    design text says. The common nearest-rank reading (``ceil(0.9 * n)``-th
+    smallest) returns the 5th from the top there — one place more lenient,
+    enough to flip a verdict, so it is deliberately not used.
+    """
+    rank_from_top = math.ceil(0.1 * len(errors))
+    return errors[len(errors) - rank_from_top]
