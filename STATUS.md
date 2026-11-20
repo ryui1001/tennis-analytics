@@ -2,7 +2,8 @@
 
 ## 現在の段階
 
-S1 コート校正。ブランチ `S1_gemini` で改善計画
+S0 基盤は 2026-11-20 に受入3基準すべてを満たして閉じた（記録: `results/s0/acceptance.md`）。
+次は S1 コート校正。ブランチ `S1_gemini` で改善計画
 `docs/superpowers/plans/2026-11-20-s1-court-calibration-refinement.md`
 （タスク1〜6）を実装し、`sample1`・`sample2` で50フレームずつ実測した。
 受入判定: **S1 は未通過**。`sample2` の動画単位校正が失敗した
@@ -11,6 +12,11 @@ S1 コート校正。ブランチ `S1_gemini` で改善計画
 
 ## 完了
 
+- S0 基盤（2026-11-20 受入・軽量方針）: README の `uv sync` 導入をクリーン展開で検証
+  （pytest 140件パス）、`sample1` 全域から20枚書き出し＋最終フレーム 1394.833 s 復号、
+  手順書 `docs/annotation-guide.md` と人が付けた4隅正解1件
+  （`datasets/annotations/corners/sample2-wide-2160p60_t120.0.json`）を
+  後続段階と同じ `load_annotation` 経路で読めることを確認。証跡 `results/s0/`
 - 非公開リポジトリ `ryui1001/tennis-analytics`。ディレクトリ構成は `README.md` のとおり。
 - `datasets/samples/` にサンプル動画2本:
   `sample1-near-1080p60.mp4`（1920×1080、60fps、23分）、
@@ -124,8 +130,9 @@ support 1.00・インライア9本・四隅誤差≦0.66 px（タスク5レポ�
 ## 次にやること
 
 1. `sample2` の方針決定と、決まった方針での再測定
-2. `scripts/annotate_corners.py` で4隅を10フレーム手動マーキングし、
-   負フレーム10時刻をご指定。`--annotations` 付きで再実行して5基準すべてを記録
+2. 4隅の手動マーキング残り9フレームを手順書 `docs/annotation-guide.md` で実施
+   （`sample2` t=120 の1件は済み。負フレーム10時刻をご指定）。
+   `--annotations` 付きで再実行して5基準すべてを記録
 3. 30fps 版（1枚おきに間引いた版）を作り再測定
 
 ## 検証データ
