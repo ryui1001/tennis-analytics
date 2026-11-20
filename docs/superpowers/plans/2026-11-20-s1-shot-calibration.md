@@ -106,7 +106,47 @@ git commit -m "feat(video): add static shot detector with safeguards"
 
 ---
 
-### Task 3: 区間内マルチフレーム統合コート校正 `calibrate_shot`
+### Task 3: ソルバーの幾何構造刷新（センターライン直接拘束・偽コート足切りゲート）
+
+**Files:**
+- Modify: `src/tennis_analytics/court/solve.py`
+- Modify: `src/tennis_analytics/court/batched.py`
+- Create: `tests/court/test_solve_centerline.py`
+
+**Interfaces:**
+- `solve.py`:
+  - `centre_service` を `FIT_LINE_NAMES` および `_refine` の最適化対象（`_distance_residuals`）に正式追加。ライン長で残差を正規化してサイドラインとの等荷重化を実現。
+  - 候補選択ゲート `_select_best_candidate` において、`centre_service` の単体支持率（`support >= 0.25`）を必須化し、中央十字が存在しない偽コート（A1）を候補段階で100%足切り。
+  - サービスT字交点（センターラインとサービスラインの接点）の直接距離残差を `_refine` に組み込み、奥中央帯のグリッド誤差（A2, A5: 8.5pxスレ）を解消。
+
+- [ ] **Step 1: センターライン拘束と偽コート足切りのテストを書く**
+
+`tests/court/test_solve_centerline.py` に:
+- センターラインが欠落した偽コート候補が足切りされるテスト。
+- センターラインの傾き誤差（8.5pxスレ）が `_refine` で補正されるテスト。
+
+- [ ] **Step 2: テストが失敗することを確認**
+
+Run: `uv run pytest tests/court/test_solve_centerline.py -q`
+Expected: FAIL
+
+- [ ] **Step 3: `solve.py` と `batched.py` を改修**
+
+- [ ] **Step 4: テストを実行してパスを確認**
+
+Run: `uv run pytest tests/court/test_solve_centerline.py -q && uv run pytest -q`
+Expected: PASS
+
+- [ ] **Step 5: コミット**
+
+```bash
+git add src/tennis_analytics/court/solve.py src/tennis_analytics/court/batched.py tests/court/test_solve_centerline.py
+git commit -m "feat(court): include centre service line in refinement and enforce interior support gate"
+```
+
+---
+
+### Task 4: 区間内マルチフレーム統合コート校正 `calibrate_shot`
 
 **Files:**
 - Modify: `src/tennis_analytics/court/calibration.py`
@@ -143,7 +183,7 @@ git commit -m "feat(court): add shot-level multi-frame calibration"
 
 ---
 
-### Task 4: 評価スクリプトの Shot 単位拡張と判定厳格化
+### Task 5: 評価スクリプトの Shot 単位拡張と判定厳格化
 
 **Files:**
 - Modify: `scripts/evaluate_calibration.py`
@@ -178,7 +218,7 @@ git commit -m "feat(eval): add shot-based calibration evaluation and strict high
 
 ---
 
-### Task 5: 実動画（sample1, sample2）での受入測定と検証記録
+### Task 6: 実動画（sample1, sample2）での受入測定と検証記録
 
 **Files:**
 - Modify: `STATUS.md`
