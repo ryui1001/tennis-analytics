@@ -108,8 +108,9 @@ def main() -> None:
 
     idx = 0
     while idx < 4:
+        # ウィンドウ名は ASCII 限定（Qt が高GUIウィンドウIDに日本語を渡せない）
         label = ORDER[idx]
-        title = f"{label} ({idx + 1}/4) rough click  [u=1つ前に戻る q=中止]"
+        title = f"{label} ({idx + 1}/4) rough click  [u=back q=abort]"
         cv2.namedWindow(title, cv2.WINDOW_NORMAL)
         cv2.setMouseCallback(title, remember)
         canvas = view.copy()
@@ -130,7 +131,7 @@ def main() -> None:
         x0 = int(min(max(rough_x - CROP_HALF, 0), width - 2 * CROP_HALF))
         y0 = int(min(max(rough_y - CROP_HALF, 0), height - 2 * CROP_HALF))
         crop = frame[y0:y0 + 2 * CROP_HALF, x0:x0 + 2 * CROP_HALF].copy()
-        crop_title = f"{label}: click outer corner (zoomed)  [b=この角をやり直し q=中止]"
+        crop_title = f"{label}: click outer corner (zoomed)  [b=redo this q=abort]"
         cv2.namedWindow(crop_title, cv2.WINDOW_NORMAL)
         cv2.setMouseCallback(crop_title, remember)
         cv2.circle(crop, (int(rough_x - x0), int(rough_y - y0)), 6, (0, 255, 255), 1)
