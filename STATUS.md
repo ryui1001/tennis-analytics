@@ -98,7 +98,7 @@ support 1.00・インライア9本・四隅誤差≦0.66 px（タスク5レポ�
     → 投票の稜線だけ残して中央行へ畳む改良（c8d154e）、回帰テスト2件追加
   - 受入スクリプトのサマリー出力が未設定値（None）へ数値書式を適用し `TypeError`
     → `_fmt()` で `n/a` 表示にガード（7c609bf）。sample2 を `--negative 0.0` で
-    50枚再測定し、負フレーム1・偽成功0 を証跡へ反映（`results/s1/sample2-50f-verify/`）
+    50枚再測定し、負フレーム1・偽成功0 を証跡へ反映（`results/s1/sample2-50f/`）
 - `failed` の動画校正でも JSON にライン別誤差（単位行列で測った約310 px の無意味値）が
   入っていた → 失敗時は不記載に修正済み
 
@@ -136,8 +136,7 @@ support 1.00・インライア9本・四隅誤差≦0.66 px（タスク5レポ�
 | `datasets/samples/sample2-wide-2160p60.mp4` | 遠めの構図、2160p60（**カメラがズームする**） |
 | `results/s1/sample1-50f/` | サマリーJSON・calibration.json・フレーム/動画オーバーレイ |
 | `results/s1/sample2-50f/` | サマリーJSON・フレームごとのオーバーレイ |
-| `results/s1/sample2-50f-verify/` | sample2 メイン側再測定（`--negative 0.0` 付き。負フレーム1・偽成功0、参照と JSON/PNG 一致） |
-| `results/s1/verify-diff/` | 両側再実行の差分検証レポート（None クラッシュ修正の補記あり） |
+| `results/s1/perf-baseline/` | ゴールデン値および高速化ベンチマーク記録 |
 | `results/s1/stagea/` | Stage A プローブ結果 |
 
 ## 既知のリスク
