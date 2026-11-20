@@ -17,6 +17,8 @@ from tennis_analytics.court.lines import (
     line_angle_from_horizontal,
 )
 from tennis_analytics.court.solve import HORIZONTAL_TOL_DEG, FitResult, Keypoint, fit_court
+from tennis_analytics.io.video import frame_at
+from tennis_analytics.video.shots import Shot
 
 CONFIDENCE_LEVELS = ("high", "low", "failed")
 MAX_REPROJ_ERROR_PX = 20.0
@@ -368,3 +370,38 @@ def calibrate_video(
         return failed
 
     return _calibration_from_fit(result, image_shape, src_ids)
+
+
+def calibrate_shot(
+    video_path: Path, shot: Shot, *, num_samples: int = 10
+) -> Calibration:
+    """Estimate one calibration for a whole static shot of the video.
+
+    ``num_samples`` frames are read at equidistant timestamps across
+    ``[shot.start_s, shot.end_s]`` and their white-line masks pooled through
+    ``temporal_consensus_mask`` inside ``calibrate_video``: a player running
+    across the court covers any given line pixel in only one or two of the
+    samples and never reaches the consensus share, while every painted line
+    survives all of them, so the interval is calibrated as though it had been
+    played to an empty court. Fitting once for the shot also gives the
+    interval a single representative ``H`` instead of a dozen drifting ones.
+
+    An unreadable video, an interval that holds no time and a sample past
+    the end of the file all return ``confidence="failed"`` instead of
+    raising: the caller walks a list of shots and must be able to skip one
+    it cannot read instead of guarding every iteration.
+    """
+    if num_samples < 1 or shot.end_s <= shot.start_s:
+        return _failed_calibration([], (1080, 1920))
+
+    try:
+        # Only the masks outlive the loop: a 4K frame is tens of megabytes,
+        # and ``calibrate_video`` reads the image shape off a supplied mask.
+        masks = [
+            court_line_mask(frame_at(video_path, float(timestamp)))
+            for timestamp in np.linspace(shot.start_s, shot.end_s, num_samples)
+        ]
+    except (OSError, ValueError, cv2.error):
+        return _failed_calibration([], (1080, 1920))
+
+    return calibrate_video([None] * len(masks), masks=masks)
