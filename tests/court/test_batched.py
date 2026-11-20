@@ -61,9 +61,7 @@ def _perturbed_Hs() -> list[np.ndarray]:
 
 
 def test_seed_constraint_rows_match_line_equations() -> None:
-    H = _sample_H()
-    _, pairs = _constraints_and_pairs(H)
-    for index, (court_line, _) in enumerate(pairs):
+    for index, court_line in enumerate(court_markings()):
         a, b, c = line_from_points(court_line.p0, court_line.p1)
         expected = np.array(
             [
@@ -135,6 +133,12 @@ def test_corner_and_plausibility_filters_match_scalar_checks() -> None:
     for index, H in enumerate(_perturbed_Hs()):
         assert orders[index] == _corner_order_is_valid(H)
         assert plausible[index] == _is_plausible(H, IMAGE_SHAPE)
+
+
+def test_plausibility_matches_scalar_check_at_1080p() -> None:
+    H = _sample_H()
+    shape = (1080, 1920)
+    assert batched.plausible_courts(H[None, ...], shape)[0] == _is_plausible(H, shape)
 
 
 def test_sample_count_matches_scalar_evidence_sampling() -> None:

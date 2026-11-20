@@ -1,0 +1,550 @@
+{
+  "normal": {
+    "H": [
+      [
+        79.21521454831587,
+        46.100880867561116,
+        954.023386295198
+      ],
+      [
+        0.00011632721471682705,
+        26.048818479227148,
+        661.9689401421864
+      ],
+      [
+        1.7717025002639275e-07,
+        0.048331209210104475,
+        1.0
+      ]
+    ],
+    "reproj_error_px": 0.0,
+    "inlier_lines": 9,
+    "support": 1.0,
+    "k1": 0.0,
+    "keypoints": [
+      {
+        "name": "baseline_far_left",
+        "xy": [
+          677.9893476168496,
+          617.0915751039407
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "baseline_far_right",
+        "xy": [
+          1229.9329361558746,
+          617.0916238562593
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "baseline_near_left",
+        "xy": [
+          -66.68748713535753,
+          827.9898869581216
+        ],
+        "status": "out_of_frame"
+      },
+      {
+        "name": "baseline_near_right",
+        "xy": [
+          1975.1888745870724,
+          827.9891041841056
+        ],
+        "status": "out_of_frame"
+      },
+      {
+        "name": "singles_left_far",
+        "xy": [
+          746.9194782620407,
+          617.0915811924319
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "singles_left_near",
+        "xy": [
+          188.31541124225188,
+          827.9897892001737
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "singles_right_far",
+        "xy": [
+          1161.0029544402921,
+          617.0916177677811
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "singles_right_near",
+        "xy": [
+          1720.1880144270554,
+          827.9892019412721
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "service_far_left",
+        "xy": [
+          705.0217777403715,
+          632.9098512003944
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "service_far_right",
+        "xy": [
+          1202.9443289155174,
+          632.9098775652624
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "service_near_left",
+        "xy": [
+          482.14421515043006,
+          717.0561747424442
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "service_near_right",
+        "xy": [
+          1426.0539535784283,
+          717.0560470791188
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "centre_far",
+        "xy": [
+          953.9831919545927,
+          632.9098643828357
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "centre_near",
+        "xy": [
+          954.0995825418779,
+          717.0561109107141
+        ],
+        "status": "visible"
+      }
+    ]
+  },
+  "net": {
+    "H": [
+      [
+        79.22819257075169,
+        46.09705042707786,
+        954.045089586494
+      ],
+      [
+        0.00011607295048399191,
+        26.04456359595135,
+        661.9711926148491
+      ],
+      [
+        1.7686591036181198e-07,
+        0.04832576177268777,
+        1.0
+      ]
+    ],
+    "reproj_error_px": 0.0,
+    "inlier_lines": 9,
+    "support": 1.0,
+    "k1": 0.0,
+    "keypoints": [
+      {
+        "name": "baseline_far_left",
+        "xy": [
+          677.9568820715693,
+          617.0862622991389
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "baseline_far_right",
+        "xy": [
+          1230.0136006161465,
+          617.0863105969287
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "baseline_near_left",
+        "xy": [
+          -66.68663838363518,
+          827.9880436350891
+        ],
+        "status": "out_of_frame"
+      },
+      {
+        "name": "baseline_near_right",
+        "xy": [
+          1975.2136287240567,
+          827.987260929927
+        ],
+        "status": "out_of_frame"
+      },
+      {
+        "name": "singles_left_far",
+        "xy": [
+          746.9011409669951,
+          617.0862683308657
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "singles_left_near",
+        "xy": [
+          188.31924354973464,
+          827.9879458857407
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "singles_right_far",
+        "xy": [
+          1161.0694904310894,
+          617.086304565215
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "singles_right_near",
+        "xy": [
+          1720.2097812213979,
+          827.9873586784954
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "service_far_left",
+        "xy": [
+          704.9976138671249,
+          632.9076263120161
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "service_far_right",
+        "xy": [
+          1203.0150037248065,
+          632.9076522925693
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "service_near_left",
+        "xy": [
+          482.1094738178862,
+          717.062667606446
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "service_near_right",
+        "xy": [
+          1426.1262077254967,
+          717.0625395065106
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "centre_far",
+        "xy": [
+          954.0064472145282,
+          632.9076393022999
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "centre_near",
+        "xy": [
+          954.1183381246486,
+          717.0626035564109
+        ],
+        "status": "visible"
+      }
+    ]
+  },
+  "missing_service": {
+    "H": [
+      [
+        79.2831274582382,
+        46.06523376157949,
+        954.0338273125758
+      ],
+      [
+        0.0012120653204700793,
+        26.02346215359635,
+        662.0294768072175
+      ],
+      [
+        1.4614921397537728e-06,
+        0.04829496710011938,
+        1.0
+      ]
+    ],
+    "reproj_error_px": 0.0,
+    "inlier_lines": 8,
+    "support": 1.0,
+    "k1": 0.0,
+    "keypoints": [
+      {
+        "name": "baseline_far_left",
+        "xy": [
+          677.6787233702063,
+          617.1063899168554
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "baseline_far_right",
+        "xy": [
+          1230.2381415796485,
+          617.1085516510024
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "baseline_near_left",
+        "xy": [
+          -66.47655227196279,
+          828.0017951763328
+        ],
+        "status": "out_of_frame"
+      },
+      {
+        "name": "baseline_near_right",
+        "xy": [
+          1975.0525133813303,
+          828.0018453165217
+        ],
+        "status": "out_of_frame"
+      },
+      {
+        "name": "singles_left_far",
+        "xy": [
+          746.6863032097118,
+          617.1066598897069
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "singles_left_near",
+        "xy": [
+          188.4903514633373,
+          828.0018014383494
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "singles_right_far",
+        "xy": [
+          1161.2317919801897,
+          617.1082816829638
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "singles_right_near",
+        "xy": [
+          1720.1024032159253,
+          828.0018390549176
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "service_far_left",
+        "xy": [
+          704.7697639925491,
+          632.9433825384037
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "service_far_right",
+        "xy": [
+          1203.1997926268489,
+          632.9451869956124
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "service_near_left",
+        "xy": [
+          481.926871441254,
+          717.1369049397773
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "service_near_right",
+        "xy": [
+          1426.3140928154146,
+          717.1388581626819
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "centre_far",
+        "xy": [
+          953.9859232207702,
+          632.9442847711531
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "centre_near",
+        "xy": [
+          954.1245923340771,
+          717.1378815597303
+        ],
+        "status": "visible"
+      }
+    ]
+  },
+  "distorted": {
+    "H": [
+      [
+        71.59142358979838,
+        30.145821322195623,
+        955.0954220220348
+      ],
+      [
+        0.009910448776805303,
+        17.050951023378115,
+        649.7665828715832
+      ],
+      [
+        1.3453502475613277e-05,
+        0.03169602498963009,
+        1.0
+      ]
+    ],
+    "reproj_error_px": 0.0,
+    "inlier_lines": 8,
+    "support": 1.0,
+    "k1": 0.0,
+    "keypoints": [
+      {
+        "name": "baseline_far_left",
+        "xy": [
+          668.8051494908884,
+          619.1646497982592
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "baseline_far_right",
+        "xy": [
+          1239.1639669154458,
+          619.1772431270571
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "baseline_near_left",
+        "xy": [
+          327.546806851345,
+          717.3428708511834
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "baseline_near_right",
+        "xy": [
+          1587.3346381494175,
+          717.3474406045543
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "singles_left_far",
+        "xy": [
+          740.0416935055069,
+          619.1662226769346
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "singles_left_near",
+        "xy": [
+          484.9093400746271,
+          717.3434416679105
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "singles_right_far",
+        "xy": [
+          1167.9407875354536,
+          619.1756705434683
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "singles_right_near",
+        "xy": [
+          1430.0373061688483,
+          717.3468700243383
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "service_far_left",
+        "xy": [
+          709.5365305232374,
+          630.9048831258809
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "service_far_right",
+        "xy": [
+          1199.2813104752777,
+          630.9146159724376
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "service_near_left",
+        "xy": [
+          586.5879777741687,
+          678.2165894835737
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "service_near_right",
+        "xy": [
+          1325.5893270588558,
+          678.2247044723294
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "centre_far",
+        "xy": [
+          954.4201907065383,
+          630.9097497731354
+        ],
+        "status": "visible"
+      },
+      {
+        "name": "centre_near",
+        "xy": [
+          956.1143139657524,
+          678.2206472597416
+        ],
+        "status": "visible"
+      }
+    ]
+  }
+}

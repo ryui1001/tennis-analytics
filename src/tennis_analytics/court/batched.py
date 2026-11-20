@@ -51,7 +51,7 @@ SEED_CONSTRAINT_Q: np.ndarray = np.stack(
             ]
         )
         for a, b, c in (
-            line_from_points(line.p0, line.p1) for line in court_markings()[:4]
+            line_from_points(line.p0, line.p1) for line in court_markings()
         )
     ]
 )
@@ -209,8 +209,8 @@ def plausible_courts(H_batch: np.ndarray, image_shape: tuple[int, int]) -> np.nd
     corners = corners[:, :, 0, :]
     height, width = image_shape
     valid = horizon_ok.all(axis=1) & np.all(np.isfinite(corners), axis=(1, 2))
-    limit = 0.5 * max(height, width)
-    valid &= np.all(corners >= -limit, axis=(1, 2))
+    limit = max(height, width)
+    valid &= np.all(corners >= -0.5 * limit, axis=(1, 2))
     valid &= np.all(corners <= 1.5 * limit, axis=(1, 2))
     near_width = np.linalg.norm(corners[:, 1] - corners[:, 0], axis=1)
     far_width = np.linalg.norm(corners[:, 2] - corners[:, 3], axis=1)

@@ -36,6 +36,7 @@ import cv2
 import numpy as np
 from scipy.optimize import least_squares
 
+from tennis_analytics.court import batched
 from tennis_analytics.court.geometry import (
     HALF_LENGTH_M,
     HALF_WIDTH_M,
@@ -708,6 +709,114 @@ def _summarise(
     return FitResult(H, reproj, max(inlier_lines, inlier_floor), support, k1=k1, keypoints=keypoints)
 
 
+CANDIDATE_CHUNK = 2048
+
+
+def _build_candidates(
+    horizontal: Sequence[InfiniteLine],
+    slanted: Sequence[InfiniteLine],
+    marking_index: dict[str, int],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Enumerate seed candidates as index arrays instead of per-candidate work.
+
+    The enumeration order is the same as the original nested loops, so an
+    equal score still lets the earlier candidate win.
+    """
+    descriptors: list[tuple[int, int, int, int]] = []
+    names: list[tuple[int, int, int, int]] = []
+    coefficients: list[list[np.ndarray]] = []
+    for near_i, upper_i in permutations(range(len(horizontal)), 2):
+        near, upper = horizontal[near_i], horizontal[upper_i]
+        if line_y_intercept(near) <= line_y_intercept(upper):
+            continue
+        for first_i, other_i in combinations(range(len(slanted)), 2):
+            sides = _sides(near, slanted[first_i], slanted[other_i])
+            if sides is None:
+                continue
+            left_i, right_i = (
+                (first_i, other_i) if sides[0] is slanted[first_i] else (other_i, first_i)
+            )
+            for near_name, upper_name in HORIZONTAL_ASSIGNMENTS:
+                for left_name, right_name in VERTICAL_ASSIGNMENTS:
+                    descriptors.append((near_i, upper_i, left_i, right_i))
+                    names.append(
+                        (
+                            marking_index[near_name],
+                            marking_index[upper_name],
+                            marking_index[left_name],
+                            marking_index[right_name],
+                        )
+                    )
+                    coefficients.append(
+                        [
+                            np.array([line.normal[0], line.normal[1], line.offset])
+                            for line in (near, upper, sides[0], sides[1])
+                        ]
+                    )
+    return (
+        np.asarray(descriptors, dtype=int).reshape(-1, 4),
+        np.asarray(names, dtype=int).reshape(-1, 4),
+        np.asarray(coefficients, dtype=float).reshape(-1, 4, 3),
+    )
+
+
+def _candidate_constraints(name_indices: np.ndarray, coefficients: np.ndarray) -> np.ndarray:
+    """Build the stacked line-correspondence constraints for every candidate."""
+    q = batched.SEED_CONSTRAINT_Q[name_indices]
+    l0 = coefficients[..., 0:1]
+    l1 = coefficients[..., 1:2]
+    l2 = coefficients[..., 2:3]
+    rows = np.concatenate(
+        [
+            l1 * q[:, :, 2, :] - l2 * q[:, :, 1, :],
+            l2 * q[:, :, 0, :] - l0 * q[:, :, 2, :],
+            l0 * q[:, :, 1, :] - l1 * q[:, :, 0, :],
+        ],
+        axis=2,
+    )
+    return rows.reshape(len(rows), 12, 9)
+
+
+def _select_best_candidate(
+    H_batch: np.ndarray,
+    valid: np.ndarray,
+    distance: np.ndarray,
+    tolerance_px: float,
+    marking_index: dict[str, int],
+) -> tuple[int | None, int]:
+    """Score surviving candidates in chunks, keeping the first best one."""
+    interior = np.array([marking_index[name] for name in EVIDENCE_NAMES])
+    horizontals = np.array([marking_index[name] for name in HORIZONTAL_MARKING_NAMES])
+    best_index: int | None = None
+    best_score = -np.inf
+    best_supported = 0
+    for start in range(0, len(H_batch), CANDIDATE_CHUNK):
+        stop = min(start + CANDIDATE_CHUNK, len(H_batch))
+        supports, measured = batched.line_supports(
+            H_batch[start:stop], batched.MARKING_SAMPLES_H, distance, tolerance_px
+        )
+        interior_ok = measured[:, interior]
+        interior_count = np.count_nonzero(interior_ok, axis=1)
+        interior_sum = np.where(interior_ok, supports[:, interior], 0.0).sum(axis=1)
+        interior_mean = np.divide(
+            interior_sum,
+            interior_count,
+            out=np.zeros_like(interior_sum),
+            where=interior_count > 0,
+        )
+        gate = (interior_count > 0) & (interior_mean >= EVIDENCE_MIN_SUPPORT)
+        horizontal_supports = supports[:, horizontals]
+        supported = np.count_nonzero(horizontal_supports >= SUPPORTED_LINE_SUPPORT, axis=1)
+        scores = supports.sum(axis=1) + 0.5 * horizontal_supports.sum(axis=1)
+        scores = np.where(valid[start:stop] & gate, scores, -np.inf)
+        local = int(np.argmax(scores))
+        if scores[local] > best_score:
+            best_score = float(scores[local])
+            best_index = start + local
+            best_supported = int(supported[local])
+    return best_index, best_supported
+
+
 def fit_court(
     lines: Sequence[InfiniteLine],
     mask: np.ndarray,
@@ -739,40 +848,33 @@ def fit_court(
     slanted = sorted(slanted, key=lambda line: line.weight, reverse=True)[:MAX_CANDIDATE_LINES_PER_FAMILY]
 
     distance = _distance_map(mask)
-    markings = _markings_by_name()
-
-    best: tuple[float, np.ndarray, list[tuple[CourtLine, InfiniteLine]], int] | None = None
-    for near, upper in permutations(horizontal, 2):
-        if line_y_intercept(near) <= line_y_intercept(upper):
-            continue
-        for first, other in combinations(slanted, 2):
-            sides = _sides(near, first, other)
-            if sides is None:
-                continue
-            for near_name, upper_name in HORIZONTAL_ASSIGNMENTS:
-                for left_name, right_name in VERTICAL_ASSIGNMENTS:
-                    seed = [
-                        (markings[near_name], near),
-                        (markings[upper_name], upper),
-                        (markings[left_name], sides[0]),
-                        (markings[right_name], sides[1]),
-                    ]
-                    try:
-                        H = homography_from_line_pairs(seed)
-                    except (ValueError, np.linalg.LinAlgError):
-                        continue
-                    if not _corner_order_is_valid(H) or not _is_plausible(H, mask.shape):
-                        continue
-                    scored = _score_candidate(H, distance, tol_px)
-                    if scored is None:
-                        continue
-                    score, supported_horizontals = scored
-                    if best is None or score > best[0]:
-                        best = (score, H, seed, supported_horizontals)
-    if best is None:
+    template = court_markings()
+    marking_index = {line.name: index for index, line in enumerate(template)}
+    descriptors, name_indices, coefficients = _build_candidates(
+        horizontal, slanted, marking_index
+    )
+    if not len(descriptors):
         return None
 
-    _, H, seed, supported_horizontals = best
+    H_batch, valid = batched.homographies_from_constraints(
+        _candidate_constraints(name_indices, coefficients)
+    )
+    valid &= batched.corners_in_valid_order(H_batch)
+    valid &= batched.plausible_courts(H_batch, mask.shape)
+    best_index, supported_horizontals = _select_best_candidate(
+        H_batch, valid, distance, tol_px, marking_index
+    )
+    if best_index is None:
+        return None
+
+    H = H_batch[best_index]
+    near_i, upper_i, left_i, right_i = descriptors[best_index]
+    seed = [
+        (template[name_indices[best_index, 0]], horizontal[near_i]),
+        (template[name_indices[best_index, 1]], horizontal[upper_i]),
+        (template[name_indices[best_index, 2]], slanted[left_i]),
+        (template[name_indices[best_index, 3]], slanted[right_i]),
+    ]
     associated = _associate(H, lines, assoc_tol_px)
     strong = [pair for pair in associated if pair[0].name in STRONG_LINE_NAMES]
     k1 = 0.0
