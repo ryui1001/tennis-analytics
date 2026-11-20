@@ -61,6 +61,16 @@ def test_wait_action_takes_the_button_before_a_pending_sole(monkeypatch: pytest.
     assert picker.click is None
 
 
+def test_overview_offers_one_foot_and_off_screen_buttons(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    picker = gui._Picker(np.zeros((400, 800, 3), np.uint8), "test")
+    monkeypatch.setattr(picker, "_window", lambda *args: None)
+    picker._overview("test", [], "help")
+    actions = {action for _, action in picker.button_rects}
+    assert {"o", "f", "undo", "skip"} <= actions
+
+
 def test_refine_consumes_the_click_so_it_cannot_open_a_second_zoom(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

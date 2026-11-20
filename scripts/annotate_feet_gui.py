@@ -7,7 +7,8 @@ high-confidence static shot, then the four players are clicked in order.
 The overview window is created once and updated in place; only the small zoom
 window opens and closes around each click.
 
-Buttons are drawn on the overview: UNDO goes back one player, SKIP drops the
+Buttons are drawn on the overview: ONE FOOT records a single sole, OFF SCREEN
+marks a player outside the frame, UNDO goes back one player, SKIP drops the
 frame, SAVE writes the JSON. Keys remain available: left click = sole,
 ``o`` = one foot, ``f`` = off-screen, ``b`` = retry the current point,
 ``u`` = redo previous player, ``s`` = skip, ``q``/Esc = abort, Enter = save.
@@ -36,7 +37,12 @@ CROP_HALF = 110
 WINDOW_TITLE = "feet annotation"
 HELP = "player: click left sole then right sole | o one foot | f off screen | b retry point | u back | s skip | q abort"
 SAVE_HELP = "4 players ready | SAVE writes JSON | u redo player 4 | s skip | q abort"
-EDIT_BUTTONS = (("UNDO (u)", "undo"), ("SKIP (s)", "skip"))
+EDIT_BUTTONS = (
+    ("UNDO (u)", "undo"),
+    ("SKIP (s)", "skip"),
+    ("ONE FOOT (o)", "o"),
+    ("OFF SCREEN (f)", "f"),
+)
 SAVE_BUTTONS = (("SAVE (Enter)", "enter"), ("UNDO (u)", "undo"), ("SKIP (s)", "skip"))
 RETRY_BUTTON = (("RETRY (b)", "retry"),)
 _BUTTON_COLOUR = (40, 90, 40)
