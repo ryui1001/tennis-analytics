@@ -29,7 +29,7 @@
 
 ## Interfaces
 
-- Task 1 が作る `batched.py` のカーネルを Task 2 が `solve.py` から呼ぶ。引数は `(N, 12, 9)` の制約、`(9, 41, 3)` のテンプレートサンプル、距離マップ、許容値。
+- Task 1 が作る `batched.py` のカーネルを Task 2 が `solve.py` から呼ぶ。引数は `(N, 12, 9)` の制約、`(9, 40, 3)` のテンプレートサンプル、距離マップ、許容値。
 - Task 3 が `calibrate` / `calibrate_video` に追加する省略可能引数 `mask` / `masks` を Task 4 の評価スクリプトが使う。
 - Task 4 のワーカーが返す `(index, Calibration, mask)` を Task 5 の受入実行が使う。
 
@@ -43,7 +43,7 @@
 
 **Interfaces:**
 - Produces:
-  - `MARKING_SAMPLES_H: np.ndarray` shape `(9, 41, 3)`
+  - `MARKING_SAMPLES_H: np.ndarray` shape `(9, 40, 3)`
   - `SEED_CONSTRAINT_Q: np.ndarray` shape `(4, 3, 9)`
   - `homographies_from_constraints(constraints: np.ndarray) -> tuple[np.ndarray, np.ndarray]`
   - `project_samples(H_batch: np.ndarray, samples_h: np.ndarray) -> tuple[np.ndarray, np.ndarray]`
