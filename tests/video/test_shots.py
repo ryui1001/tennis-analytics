@@ -1,0 +1,183 @@
+"""Tests for static shot detection and its four safeguards.
+
+Frame sampling and motion estimation are monkeypatched so each test drives
+``detect_static_shots`` with an explicit motion-magnitude series instead of a
+real video file. Each series entry is the magnitude for one sampled interval;
+``None`` makes the fake estimator raise ``ValueError`` (a cut or a frame too
+degenerate to trust).
+"""
+
+from dataclasses import FrozenInstanceError
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from tennis_analytics.video import shots
+from tennis_analytics.video.shots import Shot, detect_static_shots
+
+VIDEO = Path("/nonexistent/sample.mp4")
+
+
+def _patch_video(
+    monkeypatch: pytest.MonkeyPatch,
+    magnitudes: list[float | None],
+    sample_interval_s: float = 0.5,
+) -> list[float]:
+    """Feed ``magnitudes`` through the sampling and estimation seams.
+
+    Returns the sample timestamps so tests can align expected boundaries.
+    """
+    timestamps = [i * sample_interval_s for i in range(len(magnitudes) + 1)]
+    remaining = iter(magnitudes)
+
+    def fake_iter_frames(path: Path, *, step_s: float):
+        assert path == VIDEO
+        assert step_s == pytest.approx(sample_interval_s)
+        for timestamp in timestamps:
+            yield timestamp, np.zeros((8, 8, 3), np.uint8)
+
+    def fake_estimate_motion(prev_frame: np.ndarray, curr_frame: np.ndarray):
+        value = next(remaining)
+        if value is None:
+            raise ValueError("not enough trackable features to estimate motion")
+        return value, 0.0, 0.0
+
+    monkeypatch.setattr(shots, "iter_frames", fake_iter_frames)
+    monkeypatch.setattr(shots, "estimate_motion", fake_estimate_motion)
+    return timestamps
+
+
+def test_shot_dataclass_exposes_expected_fields() -> None:
+    shot = Shot(start_s=12.5, end_s=20.0, duration_s=7.5, stability_score=0.9)
+    assert shot.start_s == 12.5
+    assert shot.end_s == 20.0
+    assert shot.duration_s == 7.5
+    assert shot.stability_score == 0.9
+
+
+def test_shot_is_frozen() -> None:
+    shot = Shot(start_s=0.0, end_s=6.0, duration_s=6.0, stability_score=0.8)
+    with pytest.raises(FrozenInstanceError):
+        shot.start_s = 1.0  # type: ignore[misc]
+
+
+def test_static_video_yields_single_full_length_shot(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_video(monkeypatch, [1.0] * 40)
+    result = detect_static_shots(VIDEO)
+    assert len(result) == 1
+    shot = result[0]
+    assert isinstance(shot, Shot)
+    assert shot.start_s == pytest.approx(0.0)
+    assert shot.end_s == pytest.approx(20.0)
+    assert shot.duration_s == pytest.approx(20.0)
+    assert 0.0 < shot.stability_score <= 1.0
+
+
+def test_segments_shorter_than_min_duration_are_excluded(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 3 s of static, 6 s of motion, 3 s of static: both candidates are < 5 s.
+    _patch_video(monkeypatch, [1.0] * 6 + [30.0] * 12 + [1.0] * 6)
+    assert detect_static_shots(VIDEO) == []
+
+
+def test_only_segments_meeting_min_duration_survive(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 3 s short segment, 6 s gap, then a 12 s static shot.
+    _patch_video(monkeypatch, [1.0] * 6 + [30.0] * 12 + [1.0] * 24)
+    result = detect_static_shots(VIDEO)
+    assert len(result) == 1
+    assert result[0].start_s == pytest.approx(9.0)
+    assert result[0].duration_s == pytest.approx(12.0)
+
+
+def test_hand_jitter_below_threshold_does_not_fragment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Realistic handheld jitter: values swing widely but stay under 4.0.
+    jitter = [0.3, 3.7, 1.2, 3.9] * 10
+    _patch_video(monkeypatch, jitter)
+    result = detect_static_shots(VIDEO)
+    assert len(result) == 1
+    assert result[0].duration_s == pytest.approx(20.0)
+
+
+def test_single_spike_above_threshold_is_smoothed_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    magnitudes = [1.0] * 40
+    magnitudes[20] = 5.5  # one sample of jitter past the threshold
+    _patch_video(monkeypatch, magnitudes)
+    result = detect_static_shots(VIDEO)
+    assert len(result) == 1
+    assert result[0].duration_s == pytest.approx(20.0)
+
+
+def test_nearby_segments_are_merged_into_one_shot(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 8 s static, a 1 s wobble of clearly-moving samples, 8 s static again.
+    _patch_video(monkeypatch, [1.0] * 16 + [30.0] * 2 + [1.0] * 16)
+    result = detect_static_shots(VIDEO)
+    assert len(result) == 1
+    assert result[0].start_s == pytest.approx(0.0)
+    assert result[0].end_s == pytest.approx(17.0)
+    assert result[0].duration_s == pytest.approx(17.0)
+
+
+def test_distant_segments_stay_separate(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Same as the merge case but with a 3 s gap: too long to be negligible.
+    _patch_video(monkeypatch, [1.0] * 16 + [30.0] * 6 + [1.0] * 16)
+    result = detect_static_shots(VIDEO)
+    assert len(result) == 2
+    assert result[0].start_s == pytest.approx(0.0)
+    assert result[0].end_s == pytest.approx(8.0)
+    assert result[1].start_s == pytest.approx(11.0)
+    assert result[1].end_s == pytest.approx(19.0)
+
+
+def test_max_shots_keeps_the_most_stable_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Five static shots of 6, 10, 12, 8 and 7 s separated by 3 s motion gaps.
+    durations_s = [6.0, 10.0, 12.0, 8.0, 7.0]
+    magnitudes: list[float | None] = []
+    for index, duration_s in enumerate(durations_s):
+        magnitudes += [1.0] * int(duration_s / 0.5)
+        if index < len(durations_s) - 1:
+            magnitudes += [30.0] * 6
+    _patch_video(monkeypatch, magnitudes)
+    all_shots = detect_static_shots(VIDEO, max_shots=15)
+    assert [s.duration_s for s in all_shots] == pytest.approx(durations_s)
+
+    _patch_video(monkeypatch, magnitudes)  # fresh series for the second run
+    capped = detect_static_shots(VIDEO, max_shots=3)
+    assert len(capped) == 3
+    # The three longest (10, 12, 8 s) survive, returned in time order.
+    assert [s.duration_s for s in capped] == pytest.approx([10.0, 12.0, 8.0])
+
+
+def test_unreadable_interval_breaks_shot_without_crashing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A hard cut in the middle: estimate_motion raises ValueError there.
+    _patch_video(monkeypatch, [1.0] * 14 + [None] + [1.0] * 14)
+    result = detect_static_shots(VIDEO)
+    assert len(result) == 2
+    assert result[0].end_s == pytest.approx(7.0)
+    assert result[1].start_s == pytest.approx(7.5)
+
+
+def test_video_with_too_few_frames_returns_no_shots(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_video(monkeypatch, [])
+    assert detect_static_shots(VIDEO) == []
+
+
+def test_stability_finds_calmer_segment_more_stable(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Two equal 6 s shots; the second carries jitter near the threshold.
+    _patch_video(monkeypatch, [0.5] * 12 + [30.0] * 6 + [3.5] * 12)
+    result = detect_static_shots(VIDEO)
+    assert len(result) == 2
+    assert result[0].stability_score > result[1].stability_score
+
+
+def test_non_positive_sample_interval_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_video(monkeypatch, [1.0] * 12)
+    with pytest.raises(ValueError):
+        detect_static_shots(VIDEO, sample_interval_s=0.0)
