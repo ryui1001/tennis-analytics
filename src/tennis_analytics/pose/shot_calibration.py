@@ -23,10 +23,15 @@ def shot_at(
     video: Path,
     t_s: float,
     *,
-    step_s: float = 1.0,
+    step_s: float = 0.5,
     cache_dir: Path | None = None,
 ) -> Shot | None:
     """Return the static shot containing ``t_s``, or ``None`` when no shot does.
+
+    The default step matches ``detect_static_shots``: at 1 s the moving
+    players of ``sample2`` push single intervals above the motion threshold
+    and whole shots vanish, so 0.5 s is the only step that reproduces the
+    shots S1 recorded.
 
     With ``cache_dir`` the scan result is stored as JSON and re-read on later
     calls for the same video and scan step.
