@@ -28,42 +28,7 @@
 
 ---
 
-### Task 1: S0 基盤の受入証跡記録と整合完了
-
-**Files:**
-- Create: `docs/annotation-guide.md`
-- Create: `scripts/extract_frames.py`
-- Test: `tests/io/test_video.py`
-
-**Interfaces:**
-- Produces: S0 基準を満たす導入手順、フレーム抽出スクリプト、正解付け手順書。
-
-- [ ] **Step 1: フレーム抽出スクリプトのテストを書く**
-
-`tests/io/test_extract_frames.py` に、指定動画から等間隔に指定枚数のフレームを書き出し JSON サマリーを保存するテストを追加。
-
-- [ ] **Step 2: テストが失敗することを確認する**
-
-Run: `uv run pytest tests/io/test_extract_frames.py -q`
-Expected: FAIL (ModuleNotFoundError)
-
-- [ ] **Step 3: `scripts/extract_frames.py` と `docs/annotation-guide.md` を作成**
-
-- [ ] **Step 4: テストを実行してパスを確認**
-
-Run: `uv run pytest tests/io/test_extract_frames.py -q`
-Expected: PASS
-
-- [ ] **Step 5: コミット**
-
-```bash
-git add docs/annotation-guide.md scripts/extract_frames.py tests/io/test_extract_frames.py
-git commit -m "feat(s0): add frame extraction script and annotation guide"
-```
-
----
-
-### Task 2: 軽量グローバル動意推定モジュール `motion.py`
+### Task 1: 軽量グローバル動意推定モジュール `motion.py`
 
 **Files:**
 - Create: `src/tennis_analytics/video/motion.py`
@@ -102,7 +67,7 @@ git commit -m "feat(video): add lightweight global motion estimation"
 
 ---
 
-### Task 3: ガードレール付き静止区間（Shot）検出
+### Task 2: ガードレール付き静止区間（Shot）検出
 
 **Files:**
 - Modify: `src/tennis_analytics/video/motion.py`
@@ -141,7 +106,7 @@ git commit -m "feat(video): add static shot detector with safeguards"
 
 ---
 
-### Task 4: 区間内マルチフレーム統合コート校正 `calibrate_shot`
+### Task 3: 区間内マルチフレーム統合コート校正 `calibrate_shot`
 
 **Files:**
 - Modify: `src/tennis_analytics/court/calibration.py`
@@ -178,7 +143,7 @@ git commit -m "feat(court): add shot-level multi-frame calibration"
 
 ---
 
-### Task 5: 評価スクリプトの Shot 単位拡張と判定厳格化
+### Task 4: 評価スクリプトの Shot 単位拡張と判定厳格化
 
 **Files:**
 - Modify: `scripts/evaluate_calibration.py`
@@ -213,7 +178,7 @@ git commit -m "feat(eval): add shot-based calibration evaluation and strict high
 
 ---
 
-### Task 6: 実動画（sample1, sample2）での受入測定と検証記録
+### Task 5: 実動画（sample1, sample2）での受入測定と検証記録
 
 **Files:**
 - Modify: `STATUS.md`
