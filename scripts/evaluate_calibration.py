@@ -80,6 +80,8 @@ def collect_calibrations(
     work items. Each worker opens its own capture and returns only the small
     results; the frames themselves stay in the worker that produced them.
     """
+    if step_s <= 0.0:
+        raise ValueError("step_s must be positive")
     info = probe(video)
     timestamps: list[float] = []
     timestamp = 0.0
@@ -90,9 +92,10 @@ def collect_calibrations(
         timestamp += step_s
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    cpus = os.cpu_count() or 1
     if workers is None:
-        workers = min(8, os.cpu_count() or 1)
-    workers = max(1, min(workers, len(timestamps) or 1))
+        workers = min(8, cpus)
+    workers = max(1, min(workers, cpus, len(timestamps) or 1))
     context = mp.get_context("fork")
     with ProcessPoolExecutor(
         max_workers=workers,

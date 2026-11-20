@@ -71,6 +71,33 @@ def _load_script_module():
     return module
 
 
+def test_frame_collection_rejects_nonpositive_step(tmp_path: Path) -> None:
+    module = _load_script_module()
+    video = tmp_path / "tiny.mp4"
+    _tiny_blank_video(video)
+    with pytest.raises(ValueError, match="step_s must be positive"):
+        module.collect_calibrations(video, 0.0, 3, tmp_path / "out", workers=1)
+
+
+@pytest.mark.filterwarnings("ignore:.*fork.*:DeprecationWarning")
+def test_worker_count_is_clamped_to_cpus(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _load_script_module()
+    video = tmp_path / "tiny.mp4"
+    _tiny_blank_video(video)
+    real_pool = module.ProcessPoolExecutor
+    seen: dict[str, int] = {}
+
+    class SpyPool(real_pool):  # type: ignore[valid-type, misc]
+        def __init__(self, **kwargs: object) -> None:
+            seen["max_workers"] = int(kwargs["max_workers"])
+            super().__init__(**kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(module, "ProcessPoolExecutor", SpyPool)
+    monkeypatch.setattr(module.os, "cpu_count", lambda: 2)
+    module.collect_calibrations(video, 0.02, 5, tmp_path / "out", workers=50)
+    assert seen["max_workers"] == 2
+
+
 @pytest.mark.filterwarnings("ignore:.*fork.*:DeprecationWarning")
 def test_parallel_frame_collection_matches_serial(tmp_path: Path) -> None:
     module = _load_script_module()
