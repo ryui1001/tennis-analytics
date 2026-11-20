@@ -28,6 +28,17 @@ from tennis_analytics.io.video import iter_frames, probe
 from tennis_analytics.viz.overlay import draw_court_overlay
 
 
+def _fmt(value: float | None, spec: str, suffix: str = "") -> str:
+    """Render a measurement with a float spec, or ``n/a`` when it is unset.
+
+    A failed calibration leaves its measurements unset, and every frame is
+    decoded and measured before the report prints a single line: applying a
+    float spec to ``None`` there kills the run with a ``TypeError`` and loses
+    minutes of measurement. An unset field must print as ``n/a``, not crash.
+    """
+    return "n/a" if value is None else f"{value:{spec}}{suffix}"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--video", type=Path, required=True)
@@ -120,26 +131,29 @@ def main() -> None:
 
     print(f"video: {args.video}")
     print(f"frames: {result['frames']}")
-    print(f"success rate: {result['success_rate']:.2f}")
+    print(f"success rate: {_fmt(result['success_rate'], '.2f')}")
     median_error = result["median_corner_error_px"]
-    print(f"median corner error: {'n/a' if median_error is None else f'{median_error:.1f} px'}")
+    print(f"median corner error: {_fmt(median_error, '.1f', ' px')}")
     print(f"false successes on negative frames: {result['false_success_on_negative']}")
-    print(f"high confidence rate: {result['high_confidence_rate']:.2f}")
+    print(f"high confidence rate: {_fmt(result['high_confidence_rate'], '.2f')}")
     drift = result["per_frame_corner_drift_median_px"]
-    drift_text = "n/a" if drift is None else " ".join(f"{d:.1f}" for d in drift)
+    drift_text = "n/a" if drift is None else " ".join(_fmt(d, ".1f") for d in drift)
     print(f"per-frame corner drift [nearL nearR farR farL] px: {drift_text}")
     summary = result["video_calibration"]
     print(
-        f"video calibration: {summary['confidence']} support={summary['support']:.2f} "
-        f"k1={summary['k1']:+.4f} reproj={summary['reproj_error_px']:.1f}px "
-        f"inlier_lines={summary['inlier_lines']} coverage={summary['court_coverage']:.2f} "
+        f"video calibration: {summary['confidence']} "
+        f"support={_fmt(summary['support'], '.2f')} "
+        f"k1={_fmt(summary['k1'], '+.4f')} "
+        f"reproj={_fmt(summary['reproj_error_px'], '.1f', 'px')} "
+        f"inlier_lines={summary['inlier_lines']} "
+        f"coverage={_fmt(summary['court_coverage'], '.2f')} "
         f"keypoints visible={summary['visible_keypoints']} "
         f"occluded={summary['occluded_keypoints']} "
         f"out_of_frame={summary['out_of_frame_keypoints']}"
     )
     if marking_errors:
         for name, error in sorted(marking_errors.items()):
-            print(f"  marking {name}: {error:.1f} px")
+            print(f"  marking {name}: {_fmt(error, '.1f', ' px')}")
     print(f"calibration: {calibration_path}")
     print(f"evidence: {summary_path}")
 
