@@ -22,8 +22,9 @@ against all nine painted markings, not only the four lines it was built
 from: a homography that lands four lines on white pixels but puts the
 singles lines or the far markings in the wrong place is rejected, and a
 court that matches three or four horizontal markings always outscores a
-shortened one. The winning fit is refined against every long line it can
-associate with, jointly with one radial distortion coefficient ``k1``, and
+shortened one. The winning fit is refined against every marking it can
+associate with - outer lines, singles lines and the centre service line
+together - jointly with one radial distortion coefficient ``k1``, and
 the 14 court intersections are projected and labelled visible, occluded or
 out of frame.
 """
@@ -40,6 +41,7 @@ from tennis_analytics.court import batched
 from tennis_analytics.court.geometry import (
     HALF_LENGTH_M,
     HALF_WIDTH_M,
+    SERVICE_LINE_Y_M,
     CourtLine,
     court_keypoints,
     court_markings,
@@ -87,12 +89,27 @@ STRONG_LINE_NAMES = (
     "sideline_left",
     "sideline_right",
 )
-# Strong lines plus the two full-length singles lines: the long markings an
-# association pass may match. centre_service is short and interior, so it only
-# ever checks a fit, never moves it.
-FIT_LINE_NAMES = STRONG_LINE_NAMES + ("singles_left", "singles_right")
-# Markings deliberately left out of the fit and used only to test it.
+# Strong lines plus the singles lines and the centre service line: the
+# markings an association pass may match. centre_service is short and interior,
+# but it is the only marking inside the court, and a court whose template
+# carries no central cross is paint the court does not own - so it moves the
+# fit as well as checking it.
+FIT_LINE_NAMES = STRONG_LINE_NAMES + ("singles_left", "singles_right", "centre_service")
+# The lines the refinement fits against: the strong consensus set plus the
+# centre service line, the one marking inside the court. Every line takes
+# part at a fixed per-line sample count, so the 12.8 m centre line counts as
+# much as a 23.77 m sideline - its residuals are normalized by line length
+# and never drowned out by the long lines.
+REFINE_LINE_NAMES = STRONG_LINE_NAMES + ("centre_service",)
+# Markings held out of the candidate gate's consensus and used to test it.
 EVIDENCE_NAMES = ("singles_left", "singles_right", "centre_service")
+# A painted rectangle - an outer fence, a sponsor banner - can map the court
+# template onto its rails and one interior stroke and score through its
+# singles-line evidence, yet have nothing at all where the centre service
+# line should run. A candidate must find that central cross on white pixels
+# before it competes; a real court's centre line can lose most of its paint
+# to occlusion and still clear this floor.
+CENTRE_SERVICE_MIN_SUPPORT = 0.25
 HORIZONTAL_MARKING_NAMES = ("baseline_near", "service_near", "service_far", "baseline_far")
 
 # Template pairs the two selected image horizontals may be, in image order
@@ -152,6 +169,13 @@ _COURT_CORNERS = np.array(
         [HALF_WIDTH_M, HALF_LENGTH_M],
         [-HALF_WIDTH_M, HALF_LENGTH_M],
     ],
+    dtype=float,
+)
+# The two service-T junctions: where the centre line meets the service
+# lines. They are the endpoints of the centre marking and the deepest
+# interior points the template holds out against the paint.
+_SERVICE_T_JUNCTIONS = np.array(
+    [[0.0, -SERVICE_LINE_Y_M], [0.0, SERVICE_LINE_Y_M]],
     dtype=float,
 )
 
@@ -343,13 +367,15 @@ def _score_candidate(
 
     The three held-out interior lines gate the candidate: they were not part of
     the seed, so they catch a fit that lands its own four lines on white
-    pixels yet misplaces everything else. The score then sums the support of
-    all nine markings, counting the four horizontal markings once more, and a
-    marking that leaves the frame supports nothing - a candidate cannot win by
-    hiding its contradictions off-frame. A full-length court whose horizontals
-    sit on paint therefore outscores a shortened one, and white lines the
-    court does not own - a stadium fence, the net band hanging above the
-    ground - take no part in the score at all.
+    pixels yet misplaces everything else. The centre service line gates on its
+    own: a painted rectangle whose template position has no central cross is
+    not a court, however well its rails land on white. The score then sums the
+    support of all nine markings, counting the four horizontal markings once
+    more, and a marking that leaves the frame supports nothing - a candidate
+    cannot win by hiding its contradictions off-frame. A full-length court
+    whose horizontals sit on paint therefore outscores a shortened one, and
+    white lines the court does not own - a stadium fence, the net band
+    hanging above the ground - take no part in the score at all.
 
     Returns ``(score, horizontal_markings_on_white_pixels)``, the latter being
     a lower bound on the final ``inlier_lines``.
@@ -362,6 +388,8 @@ def _score_candidate(
             interior.append(evidence[0])
         supports[marking.name] = 0.0 if evidence is None else evidence[0]
     if not interior or float(np.mean(interior)) < EVIDENCE_MIN_SUPPORT:
+        return None
+    if supports["centre_service"] < CENTRE_SERVICE_MIN_SUPPORT:
         return None
     horizontal_supports = [supports[name] for name in HORIZONTAL_MARKING_NAMES]
     supported_horizontals = sum(
@@ -385,7 +413,7 @@ def _associate(
     lines: Sequence[InfiniteLine],
     assoc_tol_px: float,
 ) -> list[tuple[CourtLine, InfiniteLine]]:
-    """Match every long marking to the closest observed line, one observed line each."""
+    """Match every fittable marking to the closest observed line, one observed line each."""
     candidates: list[tuple[float, str, int]] = []
     markings = _markings_by_name()
     for name in FIT_LINE_NAMES:
@@ -454,11 +482,12 @@ def _distance_residuals(
     height, width = distance.shape
     cap = MASK_FIT_CAP_PX * max(1.0, width / 1920.0)
     n_points = n_samples + 1
+    junction_count = 2 if any(line.name == "centre_service" for line, _ in pairs) else 0
     residuals = []
     for court_line, _ in pairs:
         points = _visible_samples(H, court_line, n_points, k1=k1, image_shape=(height, width))
         if points is None:
-            return np.full(n_points * len(pairs), cap)
+            return np.full(n_points * len(pairs) + junction_count, cap)
         inside = (
             np.all(np.isfinite(points), axis=1)
             & (points[:, 0] >= 0.0)
@@ -473,6 +502,22 @@ def _distance_residuals(
             v = np.clip(np.round(kept[:, 1]), 0, height - 1).astype(int)
             values_on_line[inside] = np.minimum(distance[v, u], cap)
         residuals.append(values_on_line)
+    if junction_count:
+        # The service-T junctions get their own distance residuals on top of
+        # the centre line's samples: the deep central band of the grid is
+        # exactly where a fit built on the outer lines drifts, and these two
+        # points hold it against the paint even if one end of the centre
+        # line is occluded.
+        try:
+            junction_points = court_to_image(H, _SERVICE_T_JUNCTIONS, k1=k1, image_shape=(height, width))
+        except ValueError:
+            junction_points = np.full((2, 2), np.nan)
+        on_paint = np.full(junction_count, cap)
+        for index, (u, v) in enumerate(junction_points):
+            if np.isfinite(u) and 0.0 <= u < width and 0.0 <= v < height:
+                sample = distance[np.round(v).astype(int), np.round(u).astype(int)]
+                on_paint[index] = min(float(sample), cap)
+        residuals.append(on_paint)
     return np.concatenate(residuals)
 
 
@@ -516,16 +561,19 @@ def _refine(
 ) -> tuple[np.ndarray, float]:
     """Refine the eight corners, then jointly with the distortion ``k1``.
 
-    Only the lines in ``STRONG_LINE_NAMES`` take part. Each detected line is
-    first re-estimated from the white pixels along it (see ``_refit_line``),
-    because the corner fit sits exactly on the line it is given and inherits
-    every degree of its error. After that every line counts once rather than
-    in proportion to its length - one angle and one offset error, correlated
-    along the whole line - and the residuals are sampled finely enough to pin
-    both down. The loss is robust because a strong line can still be matched
-    to the wrong marking: on the tournament footage the net's white band sits
-    about 15 pixels from the far baseline, and a single such mistake must not
-    pull a fitted court over.
+    The lines in ``REFINE_LINE_NAMES`` - the strong set plus the centre
+    service line - take part, each contributing a fixed number of samples
+    whatever its painted length, so the centre line's pull is normalized
+    against the sidelines rather than drowned out by them. Each detected
+    line is first re-estimated from the white pixels along it (see
+    ``_refit_line``), because the corner fit sits exactly on the line it is
+    given and inherits every degree of its error. After that every line
+    counts once rather than in proportion to its length - one angle and one
+    offset error, correlated along the whole line - and the residuals are
+    sampled finely enough to pin both down. The loss is robust because a
+    strong line can still be matched to the wrong marking: on the tournament
+    footage the net's white band sits about 15 pixels from the far baseline,
+    and a single such mistake must not pull a fitted court over.
 
     First the corners move against the associated lines with ``k1 = 0.0``. With
     five or more strong lines a second pass optimises the nine parameters
@@ -538,7 +586,7 @@ def _refine(
     cost by 5% over the honest ``k1 = 0.0`` fit, so against a truly
     distortion-free image the extra freedom fits noise nowhere.
     """
-    strong = [(line, observed) for line, observed in pairs if line.name in STRONG_LINE_NAMES]
+    strong = [(line, observed) for line, observed in pairs if line.name in REFINE_LINE_NAMES]
     if len(strong) < 4:
         return H, 0.0
     white = np.argwhere(distance == 0)[:, ::-1].astype(float)
@@ -787,6 +835,7 @@ def _select_best_candidate(
     """Score surviving candidates in chunks, keeping the first best one."""
     interior = np.array([marking_index[name] for name in EVIDENCE_NAMES])
     horizontals = np.array([marking_index[name] for name in HORIZONTAL_MARKING_NAMES])
+    centre = marking_index["centre_service"]
     best_index: int | None = None
     best_score = -np.inf
     best_supported = 0
@@ -804,7 +853,11 @@ def _select_best_candidate(
             out=np.zeros_like(interior_sum),
             where=interior_count > 0,
         )
-        gate = (interior_count > 0) & (interior_mean >= EVIDENCE_MIN_SUPPORT)
+        gate = (
+            (interior_count > 0)
+            & (interior_mean >= EVIDENCE_MIN_SUPPORT)
+            & (supports[:, centre] >= CENTRE_SERVICE_MIN_SUPPORT)
+        )
         horizontal_supports = supports[:, horizontals]
         supported = np.count_nonzero(horizontal_supports >= SUPPORTED_LINE_SUPPORT, axis=1)
         scores = supports.sum(axis=1) + 0.5 * horizontal_supports.sum(axis=1)
