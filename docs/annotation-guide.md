@@ -45,7 +45,11 @@ print('wrote results/s0/pick/sample2-wide-2160p60_t120.0.png', frame.shape)
 ウィンドウが開く。**1隅ずつ**、まず全体画面でおおよその角をクリックし、続いて
 拡大画面が勝手に開くので、白線外縁の交点に合わせて正確にクリックする。
 4隅分（左手前 → 右手前 → 右奥 → 左奥の順で）進むと、最後にコマンド用文字列が
-ターミナルに出力される。やり直しは `r`、中止は `Esc`。
+ターミナルに出力される。取り消しは次のキーで、いずれも押し間違いをその場で
+やり直せる。
+
+- 全体画面: `u` で1つ前の角まで戻る（最初の角では無視）。`q` または `Esc` で中止
+- 拡大画面: `b` でこの角だけをざっくり選択からやり直し。`q` または `Esc` で中止
 
 プロジェクトの仮想環境は GUI なしの `opencv-python-headless` なので、この手順だけは
 使い捨ての GUI 環境で実行する（プロジェクトの環境には影響しない）。
@@ -61,7 +65,6 @@ import argparse
 from pathlib import Path
 
 import cv2
-import numpy as np
 
 ORDER = ("near-left", "near-right", "far-right", "far-left")
 VIEW_WIDTH = 1600.0  # 全体表示は横幅この値に縮小してよい
@@ -81,55 +84,63 @@ def main() -> None:
     view = cv2.resize(frame, None, fx=scale, fy=scale) if scale < 1.0 else frame
 
     corners: list[list[float]] = []
-    state = {"x": 0.0, "y": 0.0, "done": False}
+    state = {"x": 0.0, "y": 0.0, "clicked": False, "back": False}
 
     def remember(event: int, x: int, y: int, _flags: int, _param: object) -> None:
         if event == cv2.EVENT_LBUTTONDOWN:
-            state["x"], state["y"], state["done"] = float(x), float(y), True
+            state["x"], state["y"] = float(x), float(y)
+            state["clicked"] = True
 
-    for label in ORDER:
-        title = f"{label} ({len(corners) + 1}/4) rough click"
+    def wait_click(window: str, back_key: int) -> bool:
+        """True = clicked, False = back pressed. q/Esc aborts."""
+        state["clicked"] = state["back"] = False
+        while True:
+            if state["clicked"]:
+                return True
+            if state["back"]:
+                return False
+            key = cv2.waitKey(30) & 0xFF
+            if key in (27, ord("q")):
+                cv2.destroyAllWindows()
+                raise SystemExit("cancelled")
+            if key == back_key:
+                state["back"] = True
+
+    idx = 0
+    while idx < 4:
+        label = ORDER[idx]
+        title = f"{label} ({idx + 1}/4) rough click  [u=1つ前に戻る q=中止]"
         cv2.namedWindow(title, cv2.WINDOW_NORMAL)
         cv2.setMouseCallback(title, remember)
         canvas = view.copy()
         for i, (cx, cy) in enumerate(corners):
             cv2.circle(canvas, (int(cx * scale), int(cy * scale)), 8, (0, 0, 255), 2)
-            cv2.putText(canvas, ORDER[i][:4], (int(cx * scale) + 10, int(cy * scale)),
+            cv2.putText(canvas, str(i + 1), (int(cx * scale) + 10, int(cy * scale)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
         cv2.imshow(title, canvas)
-        state["done"] = False
-        while not state["done"]:
-            key = cv2.waitKey(30) & 0xFF
-            if key == 27:
-                cv2.destroyAllWindows()
-                raise SystemExit("cancelled")
-            if key == ord("r"):
-                corners.clear()
-                cv2.waitKey(100)
+        if not wait_click(title, ord("u")):
+            cv2.destroyWindow(title)
+            if idx > 0 and corners:
+                corners.pop()
+                idx -= 1
+            continue
         cv2.destroyWindow(title)
         rough_x, rough_y = state["x"] / scale, state["y"] / scale
 
         x0 = int(min(max(rough_x - CROP_HALF, 0), width - 2 * CROP_HALF))
         y0 = int(min(max(rough_y - CROP_HALF, 0), height - 2 * CROP_HALF))
         crop = frame[y0:y0 + 2 * CROP_HALF, x0:x0 + 2 * CROP_HALF].copy()
-        crop_title = f"{label}: click outer corner (zoomed)"
+        crop_title = f"{label}: click outer corner (zoomed)  [b=この角をやり直し q=中止]"
         cv2.namedWindow(crop_title, cv2.WINDOW_NORMAL)
         cv2.setMouseCallback(crop_title, remember)
         cv2.circle(crop, (int(rough_x - x0), int(rough_y - y0)), 6, (0, 255, 255), 1)
         cv2.imshow(crop_title, crop)
-        state["done"] = False
-        while not state["done"]:
-            key = cv2.waitKey(30) & 0xFF
-            if key == 27:
-                cv2.destroyAllWindows()
-                raise SystemExit("cancelled")
-            if key == ord("r"):
-                corners.clear()
-                cv2.destroyAllWindows()
-                main()
-                return
+        clicked = wait_click(crop_title, ord("b"))
         cv2.destroyWindow(crop_title)
+        if not clicked:
+            continue  # b: この角のざっくり選択からやり直し
         corners.append([round(x0 + state["x"], 2), round(y0 + state["y"], 2)])
+        idx += 1
 
     cv2.destroyAllWindows()
     print("--corners \"" + ";".join(f"{x},{y}" for x, y in corners) + "\"")
