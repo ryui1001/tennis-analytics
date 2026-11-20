@@ -39,6 +39,7 @@ S1のコート校正は実装済みですが、受入基準は未通過です。
 |---|---|
 | `docs/architecture.md` | 構成図、データの受け渡し、モジュール構成 |
 | `docs/roadmap.md` | 段階 S0〜S9 とその受入基準 |
+| `docs/annotation-guide.md` | コート4隅の正解（グランドトゥルース）を手で付ける手順 |
 | `docs/designs/` | 段階ごとに1つの設計書 |
 | `docs/superpowers/plans/` | 実装計画 |
 | `STATUS.md` | 現在の状態 |
