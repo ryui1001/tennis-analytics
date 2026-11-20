@@ -73,10 +73,14 @@ def main() -> None:
     if args.annotations is not None:
         annotations = [load_annotation(path) for path in sorted(args.annotations.glob("*.json"))]
 
-    # One calibrate pass feeds the per-frame measurement, the drift and the
-    # overlays: at 4K a frame costs seconds, and the frames come out of the
-    # decoder only once.
-    cals = [calibrate(frame, source_frame=index) for index, (_, frame) in enumerate(frames)]
+    # One mask pass feeds the per-frame calibration, the pooled calibration and
+    # the temporal vote: at 4K a frame costs seconds, and each mask is identical
+    # in all three uses.
+    masks = [court_line_mask(frame) for _, frame in frames]
+    cals = [
+        calibrate(frame, source_frame=index, mask=masks[index])
+        for index, (_, frame) in enumerate(frames)
+    ]
     result = evaluate_calibration(
         frames,
         annotations,
@@ -91,9 +95,9 @@ def main() -> None:
     # is that answer: it drops moving players through temporal consensus and
     # cannot drift frame by frame, so its own corner drift is zero.
     video_cal = calibrate_video(
-        [frame for _, frame in frames], source_frames=list(range(len(frames)))
+        [frame for _, frame in frames], source_frames=list(range(len(frames))), masks=masks
     )
-    pooled = temporal_consensus_mask([court_line_mask(frame) for _, frame in frames])
+    pooled = temporal_consensus_mask(masks)
     # A failed pooled calibration has no court to measure: reprojecting its
     # identity matrix would print hundreds of pixels of nonsense.
     marking_errors = (

@@ -106,7 +106,7 @@ def test_report_survives_failed_video_calibration_with_negative_frames(
     monkeypatch.setattr(
         module,
         "calibrate_video",
-        lambda frames, *, source_frames=None: failed_video_cal,
+        lambda frames, *, source_frames=None, masks=None: failed_video_cal,
     )
     out = tmp_path / "out"
     monkeypatch.setattr(

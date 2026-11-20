@@ -250,17 +250,21 @@ def _fit_mask(mask: np.ndarray, min_length_px: float) -> FitResult | None:
     return fit_court(lines, mask)
 
 
-def calibrate(frame: np.ndarray, *, source_frame: int = 0) -> Calibration:
+def calibrate(
+    frame: np.ndarray, *, source_frame: int = 0, mask: np.ndarray | None = None
+) -> Calibration:
     """Estimate the court homography for one frame.
 
     Every early exit returns ``confidence="failed"`` with an identity matrix and
     zeroed measurements, so a caller can never mistake a failure for a usable
-    transform.
+    transform. A caller that already computed ``court_line_mask`` may pass it
+    in as ``mask`` to avoid doing that work twice.
     """
     image_shape = (int(frame.shape[0]), int(frame.shape[1]))
     failed = _failed_calibration([source_frame], image_shape)
 
-    mask = court_line_mask(frame)
+    if mask is None:
+        mask = court_line_mask(frame)
     if not mask.any():
         return failed
     min_length_px = max(40.0, MIN_SEGMENT_LENGTH_FRACTION * frame.shape[1])
@@ -324,6 +328,7 @@ def calibrate_video(
     frames: Sequence[np.ndarray],
     *,
     source_frames: Sequence[int] | None = None,
+    masks: Sequence[np.ndarray] | None = None,
 ) -> Calibration:
     """Estimate one calibration from several frames of the same fixed camera.
 
@@ -336,17 +341,19 @@ def calibrate_video(
         src_ids = list(range(len(frames)))
     else:
         src_ids = [int(frame) for frame in source_frames]
+    if masks is not None and len(masks) != len(frames):
+        raise ValueError("masks must hold one mask per frame")
     if not frames:
         return _failed_calibration(src_ids, (1080, 1920))
 
     image_shape = (int(frames[0].shape[0]), int(frames[0].shape[1]))
     failed = _failed_calibration(src_ids, image_shape)
 
-    masks = [court_line_mask(frame) for frame in frames]
+    frame_masks = list(masks) if masks is not None else [court_line_mask(frame) for frame in frames]
     min_length_px = max(40.0, MIN_SEGMENT_LENGTH_FRACTION * frames[0].shape[1])
-    if sum(1 for mask in masks if _may_hold_court(mask, min_length_px)) * 2 < len(frames):
+    if sum(1 for mask in frame_masks if _may_hold_court(mask, min_length_px)) * 2 < len(frames):
         return failed
-    pooled_mask = temporal_consensus_mask(masks)
+    pooled_mask = temporal_consensus_mask(frame_masks)
     if pooled_mask is None:
         return failed
 
