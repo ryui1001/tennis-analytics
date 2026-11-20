@@ -16,6 +16,7 @@ import numpy as np
 import pytest
 
 from tennis_analytics.court.calibration import Calibration
+from tennis_analytics.video.shots import Shot
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / "scripts" / "evaluate_calibration.py"
@@ -41,6 +42,8 @@ def test_script_unpacks_timed_frames_and_writes_its_evidence(tmp_path: Path) -> 
             str(SCRIPT),
             "--video",
             str(video),
+            "--mode",
+            "frame",
             "--step",
             "0.05",
             "--max",
@@ -169,6 +172,8 @@ def test_report_survives_failed_video_calibration_with_negative_frames(
             str(SCRIPT),
             "--video",
             "constructed.mp4",
+            "--mode",
+            "frame",
             "--step",
             "12",
             "--max",
@@ -192,3 +197,103 @@ def test_report_survives_failed_video_calibration_with_negative_frames(
     payload = json.loads((out / "constructed.json").read_text())
     assert payload["negative_frames"] == 1
     assert payload["median_corner_error_px"] is None
+
+
+def _fake_shot_mode(module, monkeypatch: pytest.MonkeyPatch, cals: list[Calibration]) -> list[int]:
+    """Wire the script's shot pipeline to canned shots, calibrations and frames.
+
+    Detecting and calibrating real shots needs minutes of footage; the script
+    imports both steps by name, so the seams are patched. The recorded
+    ``num_samples`` values prove the script drives ``calibrate_shot`` with the
+    ten-sample pooling the design fixes.
+    """
+    monkeypatch.setattr(module, "probe", lambda path: SimpleNamespace(fps=30.0))
+    shots = [Shot(2.0, 12.0, 10.0, 0.9), Shot(20.0, 26.0, 6.0, 0.8)]
+    monkeypatch.setattr(module, "detect_static_shots", lambda video: shots)
+    remaining = list(cals)
+    samples: list[int] = []
+
+    def fake_calibrate_shot(video: Path, shot: Shot, *, num_samples: int = 10) -> Calibration:
+        samples.append(num_samples)
+        return remaining.pop(0)
+
+    monkeypatch.setattr(module, "calibrate_shot", fake_calibrate_shot)
+    monkeypatch.setattr(
+        module, "frame_at", lambda video, timestamp: np.zeros((48, 64, 3), np.uint8)
+    )
+    return samples
+
+
+def _run_shot_mode(module, monkeypatch: pytest.MonkeyPatch, out: Path) -> None:
+    monkeypatch.setattr(
+        sys, "argv", [str(SCRIPT), "--video", "clip.mp4", "--mode", "shot", "--out", str(out)]
+    )
+    module.main()
+
+
+def test_shot_mode_defaults_to_high_rate_verdict_and_writes_per_shot_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """--mode shot: one high and one low fit score 0.5, below the 0.9 bar,
+    so the run writes its evidence and exits 1."""
+    module = _load_script_module()
+    high = Calibration(np.eye(3), 1.0, 5, 0.9, 0.8, "high", [0])
+    low = Calibration(np.eye(3), 1.0, 5, 0.9, 0.8, "low", [0])
+    samples = _fake_shot_mode(module, monkeypatch, [high, low])
+    out = tmp_path / "out"
+
+    with pytest.raises(SystemExit) as exit_info:
+        _run_shot_mode(module, monkeypatch, out)
+
+    assert exit_info.value.code == 1
+    assert samples == [10, 10]
+    payload = json.loads((out / "clip_shots.json").read_text())
+    assert payload["success_rate"] == pytest.approx(0.5)
+    assert [shot["start_s"] for shot in payload["shots"]] == [2.0, 20.0]
+    assert [shot["duration_s"] for shot in payload["shots"]] == [10.0, 6.0]
+    assert [cal["confidence"] for cal in payload["shot_calibrations"]] == ["high", "low"]
+    # One overlay per shot, at the interval's middle timestamp.
+    assert sorted(p.name for p in out.glob("clip_shot*.png")) == [
+        "clip_shot00_t00007.0.png",
+        "clip_shot01_t00023.0.png",
+    ]
+    printed = capsys.readouterr().out
+    assert "shots: 2" in printed
+
+
+def test_shot_mode_exits_zero_when_every_shot_is_high(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    module = _load_script_module()
+    high = Calibration(np.eye(3), 1.0, 5, 0.9, 0.8, "high", [0])
+    _fake_shot_mode(module, monkeypatch, [high, high])
+    out = tmp_path / "out"
+
+    _run_shot_mode(module, monkeypatch, out)  # must not raise SystemExit
+
+    payload = json.loads((out / "clip_shots.json").read_text())
+    assert payload["success_rate"] == pytest.approx(1.0)
+    assert "S1 acceptance: passed" in capsys.readouterr().out
+
+
+def test_shot_mode_is_the_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without --mode the script runs the shot pipeline, not the frame sweep."""
+    module = _load_script_module()
+    high = Calibration(np.eye(3), 1.0, 5, 0.9, 0.8, "high", [0])
+    _fake_shot_mode(module, monkeypatch, [high, high])
+    monkeypatch.setattr(module, "detect_static_shots", lambda video: [])
+    out = tmp_path / "out"
+    monkeypatch.setattr(
+        sys, "argv", [str(SCRIPT), "--video", "clip.mp4", "--out", str(out)]
+    )
+
+    with pytest.raises(SystemExit) as exit_info:
+        module.main()
+
+    # No shots detected: the run fails rather than reporting an empty pass,
+    # and the shot summary - not the frame summary - is what it writes.
+    assert exit_info.value.code == 1
+    assert (out / "clip_shots.json").exists()
+    assert not (out / "clip.json").exists()

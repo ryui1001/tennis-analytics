@@ -76,7 +76,10 @@ def evaluate_calibration(
     ``negatives`` are timestamps at which the court is known to be absent; a
     non-``failed`` result there is a false success and is counted separately.
     Negative frames are kept out of the success-rate denominator because a
-    correct ``failed`` there is the expected answer, not a miss. The corner
+    correct ``failed`` there is the expected answer, not a miss. A frame
+    counts as a success only when its calibration is ``high``: a ``low`` fit
+    is what the phantom-court frames produce, and crediting it let seven
+    fake courts report a success rate of 1.00 (B1). The corner
     error is the largest of the four corners per frame, then the median
     across annotated frames that produced a usable calibration: a failed
     calibration holds an identity matrix, and scoring it would measure the
@@ -110,7 +113,7 @@ def evaluate_calibration(
                 false_successes += 1
             continue
         positives += 1
-        if cal.confidence != "failed":
+        if cal.confidence == "high":
             successes += 1
             annotation = _nearest_annotation(annotations, t_s, video)
             if annotation is not None:

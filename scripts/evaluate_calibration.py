@@ -16,11 +16,13 @@ from tennis_analytics.court.annotation import load_annotation
 from tennis_analytics.court.calibration import (
     Calibration,
     calibrate,
+    calibrate_shot,
     calibrate_video,
     save_calibration,
     temporal_consensus_mask,
 )
 from tennis_analytics.court.evaluation import (
+    MIN_SUCCESS_RATE,
     acceptance_verdict,
     corner_drift_median_px,
     evaluate_calibration,
@@ -30,7 +32,11 @@ from tennis_analytics.court.evaluation import (
 )
 from tennis_analytics.court.lines import court_line_mask
 from tennis_analytics.io.video import frame_at, probe
+from tennis_analytics.video.shots import detect_static_shots
 from tennis_analytics.viz.overlay import draw_court_overlay
+
+SHOT_SAMPLES = 10
+"""Frames pooled per shot by ``calibrate_shot``; the design fixes ten."""
 
 
 def _fmt(value: float | None, spec: str, suffix: str = "") -> str:
@@ -112,6 +118,82 @@ def collect_calibrations(
     return timestamps, [item[1] for item in results], [item[2] for item in results]
 
 
+def run_shot_mode(args: argparse.Namespace) -> None:
+    """Calibrate each static shot once and judge the run by its high rate.
+
+    A fixed rig pans, tilts and zooms, so the frame sweep measures one camera
+    that is not the same camera twice. A static shot is the unit the pooled
+    calibration is valid for, so the shot replaces the frame as denominator:
+    each shot gets one ``calibrate_shot`` fit over ``SHOT_SAMPLES`` pooled
+    frames, its overlay at the interval's middle timestamp, and only a
+    ``high`` verdict counts as a success (B1). A run with no shots found, or
+    with the high rate under the acceptance bar, exits 1.
+    """
+    shots = detect_static_shots(args.video)
+    info = probe(args.video)
+    args.out.mkdir(parents=True, exist_ok=True)
+
+    shot_rows: list[dict] = []
+    calibration_rows: list[dict] = []
+    highs = 0
+    for index, shot in enumerate(shots):
+        cal = calibrate_shot(args.video, shot, num_samples=SHOT_SAMPLES)
+        timestamp = (shot.start_s + shot.end_s) / 2.0
+        frame = frame_at(args.video, timestamp)
+        overlay = draw_court_overlay(frame, cal)
+        cv2.imwrite(
+            str(args.out / f"{args.video.stem}_shot{index:02d}_t{timestamp:07.1f}.png"),
+            overlay,
+        )
+        if cal.confidence == "high":
+            highs += 1
+        shot_rows.append(
+            {
+                "index": index,
+                "start_s": shot.start_s,
+                "end_s": shot.end_s,
+                "duration_s": shot.duration_s,
+                "stability_score": shot.stability_score,
+            }
+        )
+        calibration_rows.append(
+            {"index": index, "timestamp_s": timestamp, **video_calibration_summary(cal)}
+        )
+
+    success_rate = highs / len(shots) if shots else 0.0
+    payload = {
+        "video": str(args.video),
+        "fps": info.fps,
+        "mode": "shot",
+        "shots": shot_rows,
+        "shot_calibrations": calibration_rows,
+        "success_rate": success_rate,
+    }
+    summary_path = args.out / f"{args.video.stem}_shots.json"
+    summary_path.write_text(json.dumps(payload, indent=2) + "\n")
+
+    print(f"video: {args.video}")
+    print("mode: shot")
+    print(f"shots: {len(shots)}")
+    print(f"success rate (high only): {_fmt(success_rate, '.2f')}")
+    for shot_row, cal_row in zip(shot_rows, calibration_rows, strict=True):
+        print(
+            f"shot {shot_row['index']:02d}: t={cal_row['timestamp_s']:07.1f} s "
+            f"duration={_fmt(shot_row['duration_s'], '.1f')} s "
+            f"stability={_fmt(shot_row['stability_score'], '.2f')} "
+            f"confidence={cal_row['confidence']}"
+        )
+    print(f"evidence: {summary_path}")
+
+    if not shots:
+        print("S1 acceptance: NOT passed (no static shots found)")
+        sys.exit(1)
+    if success_rate < MIN_SUCCESS_RATE:
+        print("S1 acceptance: NOT passed (high-confidence shot rate below threshold)")
+        sys.exit(1)
+    print("S1 acceptance: passed")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--video", type=Path, required=True)
@@ -134,7 +216,17 @@ def main() -> None:
     )
     parser.add_argument("--out", type=Path, default=Path("results/s1"))
     parser.add_argument("--workers", type=int, default=None, help="worker processes (default: min(8, CPUs))")
+    parser.add_argument(
+        "--mode",
+        choices=["frame", "shot"],
+        default="shot",
+        help="evaluate per static shot (default) or per sampled frame (legacy sweep)",
+    )
     args = parser.parse_args()
+
+    if args.mode == "shot":
+        run_shot_mode(args)
+        return
 
     timestamps, cals, masks = collect_calibrations(
         args.video, args.step, args.max_frames, args.out, workers=args.workers
