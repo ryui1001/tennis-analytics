@@ -10,6 +10,8 @@
 
 **Spec:** `docs/designs/s2-player-pose-design.md`
 
+**実行方式:** Native（この会話で自らが全タスクを実装する）。合意により Task 7（判定規則）と Task 14（受入記録）の書き上がりに、fresh な view での査読を1回ずつ挟む。
+
 ## Global Constraints
 
 - 本線の依存は標準ライブラリ＋`numpy` + `opencv-python-headless` + `scipy` のまま。それ以外を `pyproject.toml` に足すのは Task 13 で勝者が決まってから（Task 10・11 は `spikes/*/.venv` の隔離環境だけで動かす）。
