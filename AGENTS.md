@@ -31,8 +31,8 @@ push.
 
 ## How work proceeds
 
-1. Design under `docs/designs/YYYY-MM-DD-s<n>-<topic>-design.md`.
-2. Plan under `docs/superpowers/plans/YYYY-MM-DD-<topic>.md`, split into tasks
+1. Design under `docs/designs/s<n>-<topic>-design.md`.
+2. Plan under `docs/superpowers/plans/<topic>.md`, split into tasks
    that each fit a test-first cycle.
 3. Implement task by task: write the failing test, run it, implement, run it,
    commit.
