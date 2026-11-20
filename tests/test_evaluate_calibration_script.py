@@ -64,8 +64,30 @@ def _load_script_module():
     spec = importlib.util.spec_from_file_location("evaluate_calibration_script", SCRIPT)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
+    # Worker processes must be able to import the module by name to unpickle
+    # the worker function.
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.mark.filterwarnings("ignore:.*fork.*:DeprecationWarning")
+def test_parallel_frame_collection_matches_serial(tmp_path: Path) -> None:
+    module = _load_script_module()
+    video = tmp_path / "tiny.mp4"
+    _tiny_blank_video(video)
+    serial_out = tmp_path / "serial"
+    parallel_out = tmp_path / "parallel"
+
+    serial = module.collect_calibrations(video, 0.05, 2, serial_out, workers=1)
+    parallel = module.collect_calibrations(video, 0.05, 2, parallel_out, workers=2)
+
+    assert serial[0] == parallel[0]
+    assert all(a == b for a, b in zip(serial[1], parallel[1]))
+    assert all(np.array_equal(a, b) for a, b in zip(serial[2], parallel[2]))
+    assert sorted(p.name for p in serial_out.glob("*.png")) == sorted(
+        p.name for p in parallel_out.glob("*.png")
+    )
 
 
 def test_report_survives_failed_video_calibration_with_negative_frames(
@@ -85,13 +107,7 @@ def test_report_survives_failed_video_calibration_with_negative_frames(
     print ``n/a`` instead, and still exit non-zero on its failing verdicts.
     """
     module = _load_script_module()
-    blank = np.full((48, 64, 3), 90, np.uint8)
     monkeypatch.setattr(module, "probe", lambda path: SimpleNamespace(fps=60.0))
-    monkeypatch.setattr(
-        module,
-        "iter_frames",
-        lambda path, *, step_s: iter([(0.0, blank), (12.0, blank)]),
-    )
     monkeypatch.setattr(module, "temporal_consensus_mask", lambda masks: None)
     failed_video_cal = Calibration(
         np.eye(3),
@@ -102,6 +118,16 @@ def test_report_survives_failed_video_calibration_with_negative_frames(
         "failed",
         [0, 1],
         image_shape=(48, 64),
+    )
+    masks = [np.zeros((48, 64), np.uint8), np.zeros((48, 64), np.uint8)]
+    monkeypatch.setattr(
+        module,
+        "collect_calibrations",
+        lambda video, step_s, max_frames, out_dir, workers=None: (
+            [0.0, 12.0],
+            [failed_video_cal, failed_video_cal],
+            masks,
+        ),
     )
     monkeypatch.setattr(
         module,

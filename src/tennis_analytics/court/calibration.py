@@ -346,11 +346,17 @@ def calibrate_video(
     if not frames:
         return _failed_calibration(src_ids, (1080, 1920))
 
-    image_shape = (int(frames[0].shape[0]), int(frames[0].shape[1]))
+    frame_masks = list(masks) if masks is not None else [court_line_mask(frame) for frame in frames]
+    first_frame = frames[0]
+    if first_frame is None:
+        # The evaluation script keeps only masks and calibrations; a supplied
+        # mask carries the same image shape as the frame it came from.
+        image_shape = tuple(frame_masks[0].shape[:2]) if frame_masks else (1080, 1920)
+    else:
+        image_shape = (int(first_frame.shape[0]), int(first_frame.shape[1]))
     failed = _failed_calibration(src_ids, image_shape)
 
-    frame_masks = list(masks) if masks is not None else [court_line_mask(frame) for frame in frames]
-    min_length_px = max(40.0, MIN_SEGMENT_LENGTH_FRACTION * frames[0].shape[1])
+    min_length_px = max(40.0, MIN_SEGMENT_LENGTH_FRACTION * image_shape[1])
     if sum(1 for mask in frame_masks if _may_hold_court(mask, min_length_px)) * 2 < len(frames):
         return failed
     pooled_mask = temporal_consensus_mask(frame_masks)

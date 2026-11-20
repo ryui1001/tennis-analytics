@@ -3,13 +3,18 @@
 
 import argparse
 import json
+import multiprocessing as mp
+import os
 import sys
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import cv2
+import numpy as np
 
 from tennis_analytics.court.annotation import load_annotation
 from tennis_analytics.court.calibration import (
+    Calibration,
     calibrate,
     calibrate_video,
     save_calibration,
@@ -24,7 +29,7 @@ from tennis_analytics.court.evaluation import (
     video_calibration_summary,
 )
 from tennis_analytics.court.lines import court_line_mask
-from tennis_analytics.io.video import iter_frames, probe
+from tennis_analytics.io.video import frame_at, probe
 from tennis_analytics.viz.overlay import draw_court_overlay
 
 
@@ -37,6 +42,71 @@ def _fmt(value: float | None, spec: str, suffix: str = "") -> str:
     minutes of measurement. An unset field must print as ``n/a``, not crash.
     """
     return "n/a" if value is None else f"{value:{spec}}{suffix}"
+
+
+_WORKER_INPUT: tuple[Path, Path] | None = None
+
+
+def _init_worker(video: Path, out_dir: Path) -> None:
+    """Set the worker state once; frames are inherited, never pickled."""
+    global _WORKER_INPUT
+    _WORKER_INPUT = (video, out_dir)
+
+
+def _process_frame(item: tuple[int, float]) -> tuple[int, Calibration, np.ndarray]:
+    """Seek, decode, mask, calibrate and write one frame's overlay."""
+    if _WORKER_INPUT is None:
+        raise RuntimeError("worker was not initialised")
+    index, timestamp = item
+    video, out_dir = _WORKER_INPUT
+    frame = frame_at(video, timestamp)
+    mask = court_line_mask(frame)
+    cal = calibrate(frame, source_frame=index, mask=mask)
+    overlay = draw_court_overlay(frame, cal)
+    cv2.imwrite(str(out_dir / f"{video.stem}_t{timestamp:07.1f}.png"), overlay)
+    return index, cal, mask
+
+
+def collect_calibrations(
+    video: Path,
+    step_s: float,
+    max_frames: int | None,
+    out_dir: Path,
+    workers: int | None = None,
+) -> tuple[list[float], list[Calibration], list[np.ndarray]]:
+    """Sample a video and calibrate each frame in independent worker processes.
+
+    Seeking a 4K video costs seconds, so the sample timestamps are independent
+    work items. Each worker opens its own capture and returns only the small
+    results; the frames themselves stay in the worker that produced them.
+    """
+    info = probe(video)
+    timestamps: list[float] = []
+    timestamp = 0.0
+    while timestamp < info.duration_s - 1e-9:
+        if max_frames is not None and len(timestamps) >= max_frames:
+            break
+        timestamps.append(timestamp)
+        timestamp += step_s
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if workers is None:
+        workers = min(8, os.cpu_count() or 1)
+    workers = max(1, min(workers, len(timestamps) or 1))
+    context = mp.get_context("fork")
+    with ProcessPoolExecutor(
+        max_workers=workers,
+        mp_context=context,
+        initializer=_init_worker,
+        initargs=(video, out_dir),
+    ) as pool:
+        results = []
+        for done, result in enumerate(pool.map(_process_frame, enumerate(timestamps)), start=1):
+            results.append(result)
+            if done == len(timestamps) or done % 10 == 0:
+                print(f"[s1] calibrated {done}/{len(timestamps)} frames", flush=True)
+    results.sort(key=lambda item: item[0])
+    return timestamps, [item[1] for item in results], [item[2] for item in results]
 
 
 def main() -> None:
@@ -60,27 +130,22 @@ def main() -> None:
         help="timestamps drawn with the video-level calibration (nearest sampled frame each)",
     )
     parser.add_argument("--out", type=Path, default=Path("results/s1"))
+    parser.add_argument("--workers", type=int, default=None, help="worker processes (default: min(8, CPUs))")
     args = parser.parse_args()
 
-    info = probe(args.video)
-    frames = []
-    for index, (timestamp, frame) in enumerate(iter_frames(args.video, step_s=args.step)):
-        if args.max_frames is not None and index >= args.max_frames:
-            break
-        frames.append((timestamp, frame))
+    timestamps, cals, masks = collect_calibrations(
+        args.video, args.step, args.max_frames, args.out, workers=args.workers
+    )
+    # evaluate_calibration only reads the timestamps when calibrations are
+    # supplied; the decoded frames stayed in the workers that produced them.
+    frames: list[tuple[float, np.ndarray | None]] = [
+        (timestamp, None) for timestamp in timestamps
+    ]
 
     annotations = []
     if args.annotations is not None:
         annotations = [load_annotation(path) for path in sorted(args.annotations.glob("*.json"))]
 
-    # One mask pass feeds the per-frame calibration, the pooled calibration and
-    # the temporal vote: at 4K a frame costs seconds, and each mask is identical
-    # in all three uses.
-    masks = [court_line_mask(frame) for _, frame in frames]
-    cals = [
-        calibrate(frame, source_frame=index, mask=masks[index])
-        for index, (_, frame) in enumerate(frames)
-    ]
     result = evaluate_calibration(
         frames,
         annotations,
@@ -110,25 +175,25 @@ def main() -> None:
     )
 
     args.out.mkdir(parents=True, exist_ok=True)
+    info = probe(args.video)
     payload = {"video": str(args.video), "fps": info.fps, **result}
     summary_path = args.out / f"{args.video.stem}.json"
     summary_path.write_text(json.dumps(payload, indent=2) + "\n")
     calibration_path = args.out / "calibration.json"
     save_calibration(video_cal, calibration_path, video=str(args.video))
 
-    for index, (timestamp, frame) in enumerate(frames):
-        overlay = draw_court_overlay(frame, cals[index])
-        cv2.imwrite(str(args.out / f"{args.video.stem}_t{timestamp:07.1f}.png"), overlay)
-
     drawn_times: set[float] = set()
-    if frames and video_cal.confidence != "failed":
+    if timestamps and video_cal.confidence != "failed":
         for wanted in args.video_overlay_times:
-            index = min(range(len(frames)), key=lambda i: abs(frames[i][0] - wanted))
-            timestamp = frames[index][0]
+            index = min(range(len(timestamps)), key=lambda i: abs(timestamps[i] - wanted))
+            timestamp = timestamps[index]
             if timestamp in drawn_times:
                 continue
             drawn_times.add(timestamp)
-            overlay = draw_court_overlay(frames[index][1], video_cal)
+            # Only a few frames are needed here; re-reading them in the parent
+            # avoids shipping every 4K frame back from the workers.
+            frame = frame_at(args.video, timestamp)
+            overlay = draw_court_overlay(frame, video_cal)
             cv2.imwrite(
                 str(args.out / f"{args.video.stem}_t{timestamp:07.1f}_video.png"), overlay
             )
