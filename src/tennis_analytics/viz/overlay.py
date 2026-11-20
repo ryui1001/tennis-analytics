@@ -11,7 +11,7 @@ from tennis_analytics.court.geometry import (
     court_template,
     sample_segment,
 )
-from tennis_analytics.court.homography import court_to_image
+from tennis_analytics.court.project import to_image_pixels
 from tennis_analytics.court.solve import Keypoint
 
 _CORNERS_M = np.array(
@@ -50,10 +50,9 @@ def _draw_marking(
     *,
     confidence: str,
 ) -> None:
-    points = court_to_image(
-        cal.H,
+    points = to_image_pixels(
+        cal,
         sample_segment(line.p0, line.p1, _SAMPLES_PER_MARKING),
-        k1=cal.k1,
         image_shape=image_shape,
     )
     if not np.isfinite(points).all():
@@ -114,9 +113,7 @@ def draw_court_overlay(frame: np.ndarray, cal: Calibration) -> np.ndarray:
             _draw_keypoint(out, keypoint)
     else:
         # Calibrations saved before the keypoints field still show their corners.
-        corners = court_to_image(
-            cal.H, _CORNERS_M, k1=cal.k1, image_shape=image_shape
-        )
+        corners = to_image_pixels(cal, _CORNERS_M, image_shape=image_shape)
         for corner in corners:
             if not np.isfinite(corner).all():
                 continue
