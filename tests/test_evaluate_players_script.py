@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -11,6 +12,7 @@ import pytest
 from fixtures.synthetic_video import write_static_video
 
 from tennis_analytics.court.calibration import Calibration, save_calibration
+from tennis_analytics.io.thinning import write_thinned_video
 from tennis_analytics.pose.feet_annotation import (
     AnnotatedPlayer,
     FeetAnnotation,
@@ -224,3 +226,93 @@ def test_directory_with_only_foreign_annotations_exits(tmp_path: Path) -> None:
     proc = _run(video, annotations, out, cache, _perfect_plan())
     assert proc.returncode != 0
     assert "belong" in proc.stdout + proc.stderr
+
+
+def test_annotation_video_flag_selects_annotations_by_source_name(tmp_path: Path) -> None:
+    # a window-derived 30fps file carries its own name, but the ground truth
+    # was written against the source video; --annotation-video picks them up.
+    video, annotations, cache = _prepare(tmp_path)
+    derived = tmp_path / "clip-30p.mp4"
+    shutil.copy(video, derived)
+    shot = shot_at(derived, TIMES[0])
+    assert shot is not None
+    save_calibration(
+        _cal(), cache / f"{derived.stem}_shot_{shot.start_s:.1f}_{shot.end_s:.1f}.json",
+        video=derived.name,
+    )
+    out = tmp_path / "out"
+    proc = _run(
+        derived, annotations, out, cache, _perfect_plan(), "--annotation-video", video.name
+    )
+    assert proc.returncode == 0, proc.stderr
+    metrics = json.loads((out / derived.stem / "metrics.json").read_text())
+    assert metrics["video"] == video.name
+    assert metrics["n_annotated"] == 6
+    assert metrics["skipped"] == []
+
+
+def test_time_offset_maps_annotations_into_a_window_derived_video(tmp_path: Path) -> None:
+    # the window-derived file restarts timestamps at the window start, so an
+    # annotation at source t needs t - offset to locate its frame there.
+    source = tmp_path / "clip-60p.mp4"
+    write_static_video(source, fps=FPS, frames=1200)  # 20 s of static scene
+    derived = tmp_path / "clip-30p.mp4"
+    count, fps = write_thinned_video(source, derived, start_s=10.0, end_s=18.0, keep_every=2)
+    assert count == 240
+    assert fps == pytest.approx(30.0)
+    source_shot = shot_at(source, 11.5)
+    assert source_shot is not None
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    derived_shot = shot_at(derived, 0.5)
+    assert derived_shot is not None
+    save_calibration(
+        _cal(),
+        cache / f"{derived.stem}_shot_{derived_shot.start_s:.1f}_{derived_shot.end_s:.1f}.json",
+        video=derived.name,
+    )
+    annotations = tmp_path / "annotations"
+    offset_times = [11.5, 12.5]
+    for t_s in offset_times:
+        ann = FeetAnnotation(
+            video=source.name,
+            frame_time_s=t_s,
+            frame_index=round(t_s * FPS),
+            image_shape=(480, 640),
+            shot_start_s=source_shot.start_s,
+            shot_end_s=source_shot.end_s,
+            players=(_player("1", 100.0, 100.0), _player("2", 200.0, 200.0)),
+        )
+        save_feet_annotation(ann, annotations / f"{source.stem}_t{t_s:.1f}.json")
+    plan = [[_obs_item(100.0, 100.0), _obs_item(200.0, 200.0)] for _ in offset_times]
+    out = tmp_path / "out"
+    proc = _run(
+        derived,
+        annotations,
+        out,
+        cache,
+        plan,
+        "--annotation-video",
+        source.name,
+        "--time-offset",
+        "10.0",
+    )
+    assert proc.returncode == 0, proc.stderr
+    metrics = json.loads((out / derived.stem / "metrics.json").read_text())
+    assert metrics["video"] == source.name
+    assert metrics["run"] == "30fps"
+    assert metrics["n_annotated"] == 4
+    assert metrics["skipped"] == []
+    assert metrics["derived"] == {"annotation_video": source.name, "time_offset_s": 10.0}
+    # the reporting keys stay the source times of the annotations
+    csv_lines = (out / derived.stem / "detections.csv").read_text().splitlines()
+    times = [line.split(",")[0] for line in csv_lines[1:]]
+    assert times == ["11.500", "11.500", "12.500", "12.500"]
+
+
+def test_time_offset_before_the_window_fails_loudly(tmp_path: Path) -> None:
+    video, annotations, cache = _prepare(tmp_path)
+    out = tmp_path / "out"
+    proc = _run(video, annotations, out, cache, _perfect_plan(), "--time-offset", "5.0")
+    assert proc.returncode != 0
+    assert "--time-offset" in proc.stdout + proc.stderr

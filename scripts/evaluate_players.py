@@ -99,6 +99,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--backend-module", default="", help="module to import for its register_backend side effect"
     )
+    parser.add_argument(
+        "--annotation-video",
+        default="",
+        help="video file name the annotations were written against "
+        "(pass the 60fps source when evaluating a window-derived 30fps file)",
+    )
+    parser.add_argument(
+        "--time-offset",
+        type=float,
+        default=0.0,
+        help="subtract from annotation frame_time_s to locate frames inside a "
+        "window-derived file whose timestamps restart at the window start",
+    )
     parser.add_argument("--out", type=Path, default=Path("results/s2/final"))
     parser.add_argument("--cache-dir", type=Path, default=Path("results/s2/shot_calibration"))
     parser.add_argument(
@@ -124,12 +137,26 @@ def main(argv: list[str] | None = None) -> int:
     all_annotations = [load_feet_annotation(path) for path in annotation_paths]
     # One directory holds every video's ground truth; each run evaluates one
     # video and ignores the rest (the acceptance loop passes the same dir).
-    annotations = [a for a in all_annotations if a.video == video.name]
+    # A window-derived 30fps file is evaluated against the source video's
+    # annotations via --annotation-video plus --time-offset.
+    annotation_video = args.annotation_video or video.name
+    annotations = [a for a in all_annotations if a.video == annotation_video]
     if not annotations:
-        raise SystemExit(f"no annotations under {args.annotations} belong to {video.name}")
+        raise SystemExit(f"no annotations under {args.annotations} belong to {annotation_video}")
     ignored = len(all_annotations) - len(annotations)
     if ignored:
         print(f"ignoring {ignored} annotation(s) that belong to other videos")
+    if args.time_offset:
+        too_early = [
+            a.frame_time_s
+            for a in annotations
+            if a.frame_time_s - args.time_offset < -1e-9
+        ]
+        if too_early:
+            raise SystemExit(
+                f"--time-offset {args.time_offset} s puts annotation times {too_early} "
+                f"before the start of {video.name}"
+            )
 
     result_dir = args.out / video.stem
     result_dir.mkdir(parents=True, exist_ok=True)
@@ -141,7 +168,8 @@ def main(argv: list[str] | None = None) -> int:
     csv_rows: list[str] = []
     for ann in sorted(annotations, key=lambda a: a.frame_time_s):
         t_s = ann.frame_time_s
-        shot = shot_at(video, t_s, cache_dir=args.cache_dir)
+        file_t_s = t_s - args.time_offset
+        shot = shot_at(video, file_t_s, cache_dir=args.cache_dir)
         if shot is None:
             skipped.append({"t": t_s, "reason": "no static shot"})
             continue
@@ -149,7 +177,7 @@ def main(argv: list[str] | None = None) -> int:
         if cal.confidence != "high":
             skipped.append({"t": t_s, "reason": f"confidence={cal.confidence}"})
             continue
-        frame = frame_at(video, t_s)
+        frame = frame_at(video, file_t_s)
         observations = [with_court_position(obs, cal) for obs in backend.detect(frame)]
         observations_by_t[t_s] = observations
         cals_by_t[t_s] = cal
@@ -189,6 +217,11 @@ def main(argv: list[str] | None = None) -> int:
         )
     metrics = dataclasses.asdict(summaries[0]) if summaries else _empty_metrics(video.name, run)
     metrics["skipped"] = skipped
+    if args.annotation_video or args.time_offset:
+        metrics["derived"] = {
+            "annotation_video": annotation_video,
+            "time_offset_s": args.time_offset,
+        }
 
     (result_dir / "detections.csv").write_text(
         "\n".join([CSV_HEADER, *csv_rows]) + "\n", encoding="utf-8"
