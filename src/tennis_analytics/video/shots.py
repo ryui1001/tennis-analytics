@@ -1,6 +1,7 @@
 """Detect static-camera shots in a fixed-rig video with four safeguards.
 
-Frames are sampled every ``sample_interval_s`` and consecutive pairs are
+Frames are decoded sequentially within a window, sampled every
+``sample_interval_s``, and consecutive pairs are
 scored with :func:`~tennis_analytics.video.motion.estimate_motion`. The
 resulting magnitude series is median-smoothed so handheld jitter stays below
 the threshold (safeguard 1), runs of calm intervals are grouped and runs
@@ -11,14 +12,17 @@ Intervals whose motion cannot be trusted (``ValueError`` from the estimator,
 e.g. a hard cut) act as non-stationary breaks; the detector never guesses.
 """
 
-import itertools
 import math
+import multiprocessing as mp
+import os
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
+import cv2
 import numpy as np
 
-from tennis_analytics.io.video import iter_frames
+from tennis_analytics.io.video import iter_frames_window, probe
 from tennis_analytics.video.motion import estimate_motion, motion_magnitude
 
 SMOOTH_WINDOW = 3
@@ -26,6 +30,9 @@ SMOOTH_WINDOW = 3
 
 MERGE_GAP_SAMPLES = 4
 """Gaps up to this many samples between calm runs are negligible."""
+
+MIN_PAIRS_PER_WINDOW = 30
+"""Smallest window, in sampled pairs, that is worth its own worker process."""
 
 
 @dataclass(frozen=True)
@@ -94,6 +101,49 @@ def _stability(magnitudes: list[float], threshold: float) -> float:
     return max(0.0, min(1.0, 1.0 - mean / threshold))
 
 
+def measure_magnitudes(
+    video_path: Path,
+    *,
+    start_s: float,
+    stop_s: float,
+    sample_interval_s: float,
+) -> tuple[list[float], list[float]]:
+    """Collect grid timestamps and adjacent motion magnitudes in one window.
+
+    Only estimator failures become infinite magnitudes; decoding failures
+    propagate to the caller. Frames are consumed sequentially, retaining only
+    the preceding sample for motion estimation.
+    """
+    timestamps: list[float] = []
+    magnitudes: list[float] = []
+    prev_frame = None
+    for timestamp, frame in iter_frames_window(
+        video_path, start_s=start_s, stop_s=stop_s, step_s=sample_interval_s
+    ):
+        timestamps.append(timestamp)
+        if prev_frame is not None:
+            try:
+                dx, dy, ds = estimate_motion(prev_frame, frame)
+            except ValueError:
+                magnitudes.append(math.inf)
+            else:
+                magnitudes.append(motion_magnitude(dx, dy, ds))
+        prev_frame = frame
+    return timestamps, magnitudes
+
+
+def _measure_window_task(task: tuple[Path, float, float, float]) -> tuple[list[float], list[float]]:
+    """Unpack a picklable window task for a worker process."""
+    # Child-side hardening after fork: OpenCV's internal thread pools belong
+    # to the parent and are dead here; 0 keeps the child single-threaded,
+    # which is what the tiny 360p motion math wants anyway.
+    cv2.setNumThreads(0)
+    path, start_s, stop_s, interval_s = task
+    return measure_magnitudes(
+        path, start_s=start_s, stop_s=stop_s, sample_interval_s=interval_s
+    )
+
+
 def detect_static_shots(
     video_path: Path,
     *,
@@ -101,12 +151,18 @@ def detect_static_shots(
     sample_interval_s: float = 0.5,
     max_shots: int = 15,
     motion_threshold: float = 4.0,
+    workers: int | None = None,
 ) -> list[Shot]:
     """Return the static shots of ``video_path``, ordered by start time.
 
-    Samples frames every ``sample_interval_s`` seconds and treats an interval
-    as stationary while the smoothed motion magnitude stays under
+    Probes the duration and samples frames sequentially every
+    ``sample_interval_s`` seconds, treating an interval as stationary while
+    the smoothed motion magnitude stays under
     ``motion_threshold``. Fewer than two samples yield no shots.
+
+    ``workers`` defaults to ``min(16, cpus)`` and splits the series into
+    windows of at least ``MIN_PAIRS_PER_WINDOW`` pairs, each measured in a
+    forked worker process; ``workers == 1`` runs in-process.
     """
     if sample_interval_s <= 0.0:
         raise ValueError("sample_interval_s must be positive")
@@ -116,19 +172,50 @@ def detect_static_shots(
         raise ValueError("max_shots must be at least 1")
     if motion_threshold <= 0.0:
         raise ValueError("motion_threshold must be positive")
+    if workers is not None and workers < 1:
+        raise ValueError("workers must be at least 1")
 
-    samples = list(iter_frames(Path(video_path), step_s=sample_interval_s))
-    if len(samples) < 2:
+    info = probe(Path(video_path))
+    sample_count = int(math.floor((info.duration_s - 1e-9) / sample_interval_s)) + 1  # noqa: RUF046
+    if sample_count < 2:
         return []
-    timestamps = [timestamp for timestamp, _ in samples]
-
-    magnitudes: list[float] = []
-    for (_, prev), (_, curr) in itertools.pairwise(samples):
+    pairs = sample_count - 1
+    effective_workers = workers if workers is not None else min(16, os.cpu_count() or 1)
+    window_count = max(1, min(effective_workers, math.ceil(pairs / MIN_PAIRS_PER_WINDOW)))
+    if window_count == 1:
+        timestamps, magnitudes = measure_magnitudes(
+            Path(video_path),
+            start_s=0.0,
+            stop_s=pairs * sample_interval_s,
+            sample_interval_s=sample_interval_s,
+        )
+    else:
+        bounds = [round(i * pairs / window_count) for i in range(window_count + 1)]
+        tasks = [
+            (Path(video_path), bounds[i] * sample_interval_s,
+             bounds[i + 1] * sample_interval_s, sample_interval_s)
+            for i in range(window_count)
+        ]
+        # fork + OpenCV: children inherit the parent's internal thread pools,
+        # which are dead in a fork, and per-child pools inflate use past the
+        # core count (~27 cores observed). Cap the parent at 0 around the pool
+        # so children inherit that; single-threaded is what the tiny 360p
+        # motion math wants anyway. Restore the parent's value afterwards.
+        parent_threads = cv2.getNumThreads()
+        cv2.setNumThreads(0)
         try:
-            dx, dy, ds = estimate_motion(prev, curr)
-            magnitudes.append(motion_magnitude(dx, dy, ds))
-        except ValueError:
-            magnitudes.append(math.inf)
+            with ProcessPoolExecutor(
+                max_workers=window_count, mp_context=mp.get_context("fork")
+            ) as pool:
+                windows = list(pool.map(_measure_window_task, tasks))
+        finally:
+            cv2.setNumThreads(parent_threads)
+        timestamps, magnitudes = windows[0]
+        for window_timestamps, window_magnitudes in windows[1:]:
+            timestamps.extend(window_timestamps[1:])
+            magnitudes.extend(window_magnitudes)
+    if len(magnitudes) != pairs:
+        raise RuntimeError("incomplete magnitude series")
 
     # A cut stays a break even when smoothing would hide it: only measured
     # intervals can be stationary, and merging never bridges an unmeasured one.

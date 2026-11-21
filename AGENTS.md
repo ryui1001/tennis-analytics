@@ -40,6 +40,9 @@ push.
 5. Record the result in `STATUS.md`. Close the stage only when every required
    criterion passes.
 
+Design and plan filenames carry no dates; put dates in the document body
+instead.
+
 Acceptance criteria and their thresholds are set by the human partner. Do not
 relax a threshold or drop a required check without explicit approval. How the
 criteria are met is the implementer's decision.

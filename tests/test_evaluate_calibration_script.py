@@ -209,7 +209,7 @@ def _fake_shot_mode(module, monkeypatch: pytest.MonkeyPatch, cals: list[Calibrat
     """
     monkeypatch.setattr(module, "probe", lambda path: SimpleNamespace(fps=30.0))
     shots = [Shot(2.0, 12.0, 10.0, 0.9), Shot(20.0, 26.0, 6.0, 0.8)]
-    monkeypatch.setattr(module, "detect_static_shots", lambda video: shots)
+    monkeypatch.setattr(module, "detect_static_shots", lambda video, workers=None: shots)
     remaining = list(cals)
     samples: list[int] = []
 
@@ -283,7 +283,7 @@ def test_shot_mode_is_the_default(
     module = _load_script_module()
     high = Calibration(np.eye(3), 1.0, 5, 0.9, 0.8, "high", [0])
     _fake_shot_mode(module, monkeypatch, [high, high])
-    monkeypatch.setattr(module, "detect_static_shots", lambda video: [])
+    monkeypatch.setattr(module, "detect_static_shots", lambda video, workers=None: [])
     out = tmp_path / "out"
     monkeypatch.setattr(
         sys, "argv", [str(SCRIPT), "--video", "clip.mp4", "--out", str(out)]
@@ -297,3 +297,42 @@ def test_shot_mode_is_the_default(
     assert exit_info.value.code == 1
     assert (out / "clip_shots.json").exists()
     assert not (out / "clip.json").exists()
+
+
+def test_shot_mode_forwards_workers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """--mode shot must hand --workers to detect_static_shots.
+
+    The flag existed only for the frame sweep, so a shot run silently ignored
+    it and detected on a single process. The recorded value is the whole
+    contract: whatever the user asked for reaches the detector.
+    """
+    module = _load_script_module()
+    monkeypatch.setattr(module, "probe", lambda path: SimpleNamespace(fps=30.0))
+    seen: dict[str, object] = {}
+
+    def fake_detect(video: Path, *, workers: int | None = None) -> list[Shot]:
+        seen["workers"] = workers
+        return []
+
+    monkeypatch.setattr(module, "detect_static_shots", fake_detect)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            str(SCRIPT),
+            "--video",
+            "clip.mp4",
+            "--mode",
+            "shot",
+            "--workers",
+            "5",
+            "--out",
+            str(tmp_path / "out"),
+        ],
+    )
+
+    with pytest.raises(SystemExit) as exit_info:  # no shots found exits 1
+        module.main()
+
+    assert exit_info.value.code == 1
+    assert seen["workers"] == 5

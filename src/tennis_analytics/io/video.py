@@ -1,6 +1,7 @@
 """Video reading, seeking and frame export."""
 
 import json
+import math
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -70,6 +71,45 @@ def iter_frames(path: Path, *, step_s: float) -> Iterator[tuple[float, np.ndarra
     while timestamp < info.duration_s - 1e-9:
         yield timestamp, frame_at(path, timestamp)
         timestamp += step_s
+
+
+def iter_frames_window(
+    path: Path, *, start_s: float, stop_s: float, step_s: float
+) -> Iterator[tuple[float, np.ndarray]]:
+    """Yield frames sequentially at grid timestamps within the window.
+
+    Each grid timestamp is served by the first decoded frame at or after it
+    (with a float-safe margin). When no frame falls between two consecutive
+    targets, that one decoded frame is yielded for several timestamps.
+    """
+    if start_s < 0.0 or stop_s < start_s:
+        raise ValueError("invalid time window")
+    if step_s <= 0.0:
+        raise ValueError("step_s must be positive")
+    info = probe(path)
+    k_min = math.ceil((start_s - 1e-9) / step_s)
+    k_max = math.floor((stop_s + 1e-9) / step_s)
+    capture = _open(path)
+    try:
+        capture.set(cv2.CAP_PROP_POS_MSEC, start_s * 1000.0)
+        k = k_min
+        while k <= k_max:
+            # The design prefers PTS timestamps; fixed-rig cameras run at a
+            # constant frame rate and the container fps is probed, so this is
+            # the same instant read through the frame index.
+            timestamp = capture.get(cv2.CAP_PROP_POS_FRAMES) / info.fps
+            if not capture.grab():
+                return
+            target = k * step_s
+            if timestamp >= target - 1e-6:
+                ok, frame = capture.retrieve()
+                if not ok:
+                    return
+                while k <= k_max and timestamp >= k * step_s - 1e-6:
+                    yield k * step_s, frame
+                    k += 1
+    finally:
+        capture.release()
 
 
 def export_frames(

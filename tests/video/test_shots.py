@@ -7,6 +7,7 @@ real video file. Each series entry is the magnitude for one sampled interval;
 degenerate to trust).
 """
 
+import math
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 
@@ -23,29 +24,37 @@ def _patch_video(
     monkeypatch: pytest.MonkeyPatch,
     magnitudes: list[float | None],
     sample_interval_s: float = 0.5,
-) -> list[float]:
-    """Feed ``magnitudes`` through the sampling and estimation seams.
+) -> None:
+    """Drive the sampling seam with an explicit magnitude series.
 
-    Returns the sample timestamps so tests can align expected boundaries.
+    The fake is stateless: a frame's brightness carries its global sample
+    index, so a window (or a forked worker) can look its slice up without a
+    shared iterator. ``None`` entries make the fake estimator raise.
     """
-    timestamps = [i * sample_interval_s for i in range(len(magnitudes) + 1)]
-    remaining = iter(magnitudes)
+    duration_s = (len(magnitudes) + 1) * sample_interval_s
 
-    def fake_iter_frames(path: Path, *, step_s: float):
+    def fake_probe(path):
+        from tennis_analytics.io.video import VideoInfo
+
         assert path == VIDEO
-        assert step_s == pytest.approx(sample_interval_s)
-        for timestamp in timestamps:
-            yield timestamp, np.zeros((8, 8, 3), np.uint8)
+        return VideoInfo(10.0, int(10 * duration_s), duration_s, 64, 48)
 
-    def fake_estimate_motion(prev_frame: np.ndarray, curr_frame: np.ndarray):
-        value = next(remaining)
+    def fake_window(path, *, start_s, stop_s, step_s):
+        k_min = math.ceil((start_s - 1e-9) / sample_interval_s)
+        k_max = min(math.floor((stop_s + 1e-9) / sample_interval_s), len(magnitudes))
+        for k in range(k_min, k_max + 1):
+            yield k * sample_interval_s, np.full((8, 8, 3), k % 256, np.uint8)
+
+    def fake_estimate_motion(prev_frame, curr_frame):
+        index = int(curr_frame[0, 0, 0])
+        value = magnitudes[index - 1]
         if value is None:
             raise ValueError("not enough trackable features to estimate motion")
         return value, 0.0, 0.0
 
-    monkeypatch.setattr(shots, "iter_frames", fake_iter_frames)
+    monkeypatch.setattr(shots, "probe", fake_probe)
+    monkeypatch.setattr(shots, "iter_frames_window", fake_window)
     monkeypatch.setattr(shots, "estimate_motion", fake_estimate_motion)
-    return timestamps
 
 
 def test_shot_dataclass_exposes_expected_fields() -> None:
@@ -181,3 +190,65 @@ def test_non_positive_sample_interval_raises(monkeypatch: pytest.MonkeyPatch) ->
     _patch_video(monkeypatch, [1.0] * 12)
     with pytest.raises(ValueError):
         detect_static_shots(VIDEO, sample_interval_s=0.0)
+
+
+def test_parallel_detection_matches_serial(monkeypatch) -> None:
+    magnitudes = [1.0] * 16 + [30.0] * 6 + [1.0] * 40 + [None] + [1.0] * 30
+    _patch_video(monkeypatch, magnitudes)
+    serial = detect_static_shots(VIDEO, workers=1)
+    _patch_video(monkeypatch, magnitudes)
+    parallel = detect_static_shots(VIDEO, workers=5)
+    assert [s.start_s for s in parallel] == pytest.approx([s.start_s for s in serial])
+    assert [s.end_s for s in parallel] == pytest.approx([s.end_s for s in serial])
+    assert [s.stability_score for s in parallel] == pytest.approx(
+        [s.stability_score for s in serial]
+    )
+    assert len(parallel) == len(serial) >= 2
+
+
+def test_workers_clamped_for_short_video(monkeypatch) -> None:
+    _patch_video(monkeypatch, [1.0] * 10)  # 5 s: too short for even one window
+    assert detect_static_shots(VIDEO, workers=64) == detect_static_shots(VIDEO, workers=1)
+
+
+def test_cut_on_window_boundary_stays_a_break(monkeypatch) -> None:
+    # workers=4 over 90 pairs clamps to W=3, boundaries at pair indices 30, 60:
+    # the cut (index 30) lands exactly on a window boundary and must not join.
+    magnitudes = [1.0] * 30 + [None] + [1.0] * 59
+    _patch_video(monkeypatch, magnitudes)
+    serial = detect_static_shots(VIDEO, workers=1)
+    _patch_video(monkeypatch, magnitudes)
+    parallel = detect_static_shots(VIDEO, workers=4)
+    assert len(parallel) == 2 == len(serial)
+    assert [s.end_s for s in parallel] == pytest.approx([s.end_s for s in serial])
+    assert [s.start_s for s in parallel] == pytest.approx([s.start_s for s in serial])
+
+
+def test_window_missing_one_magnitude_raises(monkeypatch) -> None:
+    # 120 pairs split into four windows of 30; the window starting at 15 s
+    # yields its last frame, so its series comes one magnitude short. The
+    # length guard must fail loudly instead of returning a silently shorter
+    # (and timestamp-shifted) series.
+    _patch_video(monkeypatch, [1.0] * 120)
+    full_window = shots.iter_frames_window
+
+    def short_window(path, *, start_s, stop_s, step_s):
+        frames = list(full_window(path, start_s=start_s, stop_s=stop_s, step_s=step_s))
+        if abs(start_s - 15.0) < 1e-9:
+            frames.pop()
+        yield from frames
+
+    monkeypatch.setattr(shots, "iter_frames_window", short_window)
+    with pytest.raises(RuntimeError, match="incomplete magnitude series"):
+        detect_static_shots(VIDEO, workers=4)
+
+
+def test_window_failure_propagates(monkeypatch) -> None:
+    def broken_window(path, *, start_s, stop_s, step_s):
+        raise ValueError("cannot decode window")
+        yield  # pragma: no cover
+
+    _patch_video(monkeypatch, [1.0] * 200)
+    monkeypatch.setattr(shots, "iter_frames_window", broken_window)
+    with pytest.raises(ValueError):
+        detect_static_shots(VIDEO, workers=4)
