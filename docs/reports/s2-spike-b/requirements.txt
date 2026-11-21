@@ -1,0 +1,5 @@
+# Spike B environment (isolated venv; the project environment stays torch-free).
+# Runtime deps only: ai-edge-litert runs the two official MediaPipe .tflite
+# models on CPU (XNNPACK). See SOURCES.md for the model hashes.
+-e .
+ai-edge-litert

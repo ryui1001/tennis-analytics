@@ -62,15 +62,17 @@ S0 基盤・S1 コート校正は受入完了（証跡: `results/s0/`, `results/
 - 承認: 「新出力を基準採用」の方針について人が明示承認（2026-11-21）。
   S2 側は候補時刻 sample2 t=400.0 → 395.0 への差し替えと、
   Worktree 側の旧キャッシュ再生成を要する（`results/s2/frame-candidates.md`）。
+- S2 スパイク比較（2026-11-22 人の承認・判断）:
+  A案（Ultralytics YOLO-pose）を本線に採用。B案（torch-free）の全検証資源
+  （コード・重み取得元・実験スクリプト）は `docs/reports/s2-spike-b/` に保管。
 
 ## 次にやること（S2 選手と姿勢）
 
-1. S2 設計書の作成（`docs/designs/YYYY-MM-DD-s2-player-pose-design.md`）:
-   - YOLOv8-pose 等の軽量モデル選定とバウンディングボックス・足首キーポイント検出
-   - コート座標系への接地位置（feet position）射影
-   - 遮蔽・選手重なりに対する頑健性の確保
-2. S2 実装計画書の作成（`docs/superpowers/plans/YYYY-MM-DD-s2-player-pose.md`）
-3. テスト先行（TDD）による検出・姿勢推定モジュールの実装
+1. Task 13: 勝者 A案（Ultralytics YOLO-pose）を本線へ昇格（`src/tennis_analytics/detect/`）:
+   - `imgsz=1920` または上位モデルによる遠景検出率の向上（目標 ≥ 95%）
+   - S1 コート校正に基づくコート外・審判領域フィルタの実装
+   - 接地点と bbox 位置関係に基づく評価マッチング規則の改修
+2. Task 14: S2 受入検査の実施（2動画 × 2フレームレートの計4通り）と証跡保存
 
 ## 検証データ
 
