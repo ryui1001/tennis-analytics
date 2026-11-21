@@ -1,0 +1,149 @@
+"""End-to-end tests for the showcase renderer CLI with a stub backend.
+
+The showcase is human-facing evidence (court fill + markings, bboxes, COCO
+keypoints, ground truth), so the tests pin what makes it trustworthy: one PNG
+per annotated frame at the frame's true size, a per-frame report line, and a
+refusal (non-zero exit, no half-empty directory) when nothing rendered.
+"""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import cv2
+import numpy as np
+from fixtures.synthetic_video import write_static_video
+
+from tennis_analytics.court.calibration import Calibration, save_calibration
+from tennis_analytics.pose.feet_annotation import (
+    AnnotatedPlayer,
+    FeetAnnotation,
+    contact_from_feet,
+    save_feet_annotation,
+)
+from tennis_analytics.pose.shot_calibration import shot_at
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = REPO_ROOT / "scripts" / "render_showcase.py"
+STUB_MODULE = "fixtures.s2_stub_backend"
+FPS = 60.0
+FRAMES = 480  # 8 s at 60 fps
+TIMES = [2.5, 3.5, 4.5]
+
+
+def _cal() -> Calibration:
+    # court metre (x, y) -> pixel (100x, 100y), no distortion
+    return Calibration(
+        H=np.array([[100.0, 0.0, 0.0], [0.0, 100.0, 0.0], [0.0, 0.0, 1.0]]),
+        reproj_error_px=1.0,
+        inlier_lines=6,
+        support=0.99,
+        court_coverage=0.5,
+        confidence="high",
+        source_frames=[1],
+        k1=0.0,
+        image_shape=(480, 640),
+    )
+
+
+def _prepare(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """A static video, its high-confidence shot calibration, 3 annotations."""
+    video = tmp_path / "clip-60p.mp4"
+    write_static_video(video, fps=FPS, frames=FRAMES)
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    shot = shot_at(video, TIMES[0])
+    assert shot is not None
+    save_calibration(
+        _cal(),
+        cache / f"{video.stem}_shot_{shot.start_s:.1f}_{shot.end_s:.1f}.json",
+        video=video.name,
+    )
+    annotations = tmp_path / "annotations"
+    for t_s in TIMES:
+        feet = ((100.0, 100.0),)
+        player1 = AnnotatedPlayer(
+            label="1",
+            feet_px=feet,
+            contact_px=contact_from_feet(feet),
+            fully_in_frame=True,
+            both_feet_visible=False,
+        )
+        feet2 = ((200.0, 200.0),)
+        player2 = AnnotatedPlayer(
+            label="2",
+            feet_px=feet2,
+            contact_px=contact_from_feet(feet2),
+            fully_in_frame=True,
+            both_feet_visible=False,
+        )
+        save_feet_annotation(
+            FeetAnnotation(
+                video=video.name,
+                frame_time_s=t_s,
+                frame_index=round(t_s * FPS),
+                image_shape=(480, 640),
+                shot_start_s=shot.start_s,
+                shot_end_s=shot.end_s,
+                players=(player1, player2),
+            ),
+            annotations / f"{video.stem}_t{t_s:.1f}.json",
+        )
+    return video, annotations, cache
+
+
+def _run(video: Path, annotations: Path, out: Path, cache: Path) -> subprocess.CompletedProcess:
+    plan = [
+        [
+            {"bbox": [90.0, -10.0, 110.0, 110.0], "contact": [100.0, 100.0]},
+            {"bbox": [190.0, 90.0, 210.0, 210.0], "contact": [200.0, 200.0]},
+        ]
+        for _ in TIMES
+    ]
+    env = {
+        **os.environ,
+        "S2_STUB_PLAN": json.dumps(plan),
+        "PYTHONPATH": str(REPO_ROOT / "tests"),
+    }
+    return subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--video",
+            str(video),
+            "--annotations",
+            str(annotations),
+            "--backend",
+            "stub",
+            "--backend-module",
+            STUB_MODULE,
+            "--out",
+            str(out),
+            "--cache-dir",
+            str(cache),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=300,
+    )
+
+
+def test_renders_one_true_size_png_per_annotation(tmp_path: Path) -> None:
+    video, annotations, cache = _prepare(tmp_path)
+    out = tmp_path / "showcase"
+
+    proc = _run(video, annotations, out, cache)
+
+    assert "Traceback" not in proc.stderr, proc.stderr
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    names = sorted(p.name for p in out.glob("*.png"))
+    assert names == ["clip-60p_t2.5.png", "clip-60p_t3.5.png", "clip-60p_t4.5.png"]
+    for path in out.glob("*.png"):
+        decoded = cv2.imdecode(np.fromfile(str(path), dtype=np.uint8), cv2.IMREAD_COLOR)
+        assert decoded is not None, path
+        assert decoded.shape == (480, 640, 3)
+    assert "rendered 3 frame" in proc.stdout

@@ -145,4 +145,5 @@ S0 基盤・S1 コート校正・**S2 選手と姿勢**は受入完了（証跡:
 | `results/s0/` | S0 受入証跡 |
 | `results/s1/` | S1 受入記録およびショット校正結果 JSON・オーバーレイ |
 | `results/s2/acceptance.md` | S2 受入記録（4 ランの metrics・オーバーレイは同ディレクトリ） |
+| `results/s2/showcase/` | S0-S2 展示用 20 枚（コート線塗り＋選手BOX/キーポイント＋正解誤差、`sheet.jpg` に一覧） |
 | `results/s2/drift/` | ドリフト追従補正の受入証跡（評価 JSON・補正前後オーバーレイ） |
