@@ -210,7 +210,7 @@ git add docs/annotation-guide.md docs/annotation-guide-feet.md
 git commit -m "docs(s2): add foot contact annotation guide"
 ```
 
-- [ ] **Step 5: 人に引き渡す（待ち点）**
+- [x] **Step 5: 人に引き渡す（待ち点）**
 
 人が 20 フレーム分の正解を `datasets/annotations/feet/` に置く。Task 4〜9 は正解が無くても進め、Task 10 以降は正解が必要。**ここで一度人に報告し、ラベル付けを待つ。**
 
@@ -530,7 +530,7 @@ Expected: `spikes/s2_a/.venv/bin/python -c "import ultralytics, tennis_analytics
 
 `UltralyticsBackend`（`name = "ultralytics"`）は `YOLO(<重み>)` を `imgsz=1280` で呼び、COCO 17点を `key_px` / `key_conf` へ写し、人物マスクは `model(..., ret_masks=True)` が無ければ bbox 下端＋`estimate_contact` で代用する。`stats()` は `torch.cuda.max_memory_allocated()` を MB に換えた `{"peak_gpu_mb": ...}` を返す。GPU は `torch.cuda.set_per_process_memory_fraction` で**上限 3 GB** を確保し、`torch.cuda.OutOfMemoryError` を捕まえて CPU に落ち、その旨を `stats()["device"]` に出す。重みは `weights/` に置く。
 
-- [ ] **Step 3: 正解20フレームに検査を通す**
+- [x] **Step 3: 正解20フレームに検査を通す**
 
 ```bash
 PYTHONPATH=. spikes/s2_a/.venv/bin/python scripts/evaluate_players.py \
@@ -539,7 +539,7 @@ PYTHONPATH=. spikes/s2_a/.venv/bin/python scripts/evaluate_players.py \
 ```
 Expected: `results/s2/spike-a/sample1-near-1080p60/metrics.json` が出る（`sample2` も同様）。人が付けた正解がまだなら Task 3 の待ち点まで待つ。
 
-- [ ] **Step 4: 速度実測（300フレーム）**
+- [x] **Step 4: 速度実測（300フレーム）**
 
 ```bash
 PYTHONPATH=. spikes/s2_a/.venv/bin/python scripts/evaluate_players.py \
@@ -548,7 +548,7 @@ PYTHONPATH=. spikes/s2_a/.venv/bin/python scripts/evaluate_players.py \
 ```
 Expected: `metrics.json` の `timing` に 1フレームあたり秒数と使用デバイス、`backend_stats` にピーク GPU MB が入る。CPU と GPU で1回ずつ。
 
-- [ ] **Step 5: 比較表に A の列を埋めて Commit（結果ファイルはコミットしない）**
+- [x] **Step 5: 比較表に A の列を埋めて Commit（結果ファイルはコミットしない）**
 
 `results/s2/spike-comparison.md` に設計 §5 の軸どおり数値を記入し、失敗・未計測は空欄と理由を書く。コミットするのは `.gitignore` と、`spike-comparison.md` を `docs/` 等に写すならそのドキュメントのみ。
 
@@ -571,9 +571,9 @@ Task 10 と同じ形のプロブ。設計 §5-B の取り決め（公式配布�
 
 前処理（リサイズ／正規化）と後処理（NMS、キーポイント復号）を自前で書く。`PersonObservation` への写像と接地点は Task 6 を共通利用する。`stats()` はプロセス RSS MB と推論1件の中央値秒を返す。
 
-- [ ] **Step 3: Task 10 の Step 3・4 を同じコマンドで繰り返す**（`--backend torchfree --backend-module spikes.s2_b.<...>_backend --out results/s2/spike-b`）
+- [x] **Step 3: Task 10 の Step 3・4 を同じコマンドで繰り返す**（`--backend torchfree --backend-module spikes.s2_b.<...>_backend --out results/s2/spike-b`）
 
-- [ ] **Step 4: 比較表に B の列を埋める**
+- [x] **Step 4: 比較表に B の列を埋める**
 
 動かなかった場合は、試したコマンドと失敗理由を同じ表に記録する（数値の空欄だけで終わらせない）。
 
@@ -584,7 +584,7 @@ Task 10 と同じ形のプロブ。設計 §5-B の取り決め（公式配布�
 **Files:**
 - Modify: `results/s2/spike-comparison.md`
 
-- [ ] **Step 1: 表を完成させる**（A・B・（動かなければ）不能理由。軸は設計 §5 の比較表の見出しどおり）
+- [x] **Step 1: 表を完成させる**（A・B・（動かなければ）不能理由。軸は設計 §5 の比較表の見出しどおり）
 
 - [ ] **Step 2: 人に渡して判断を仰ぐ（待ち点）**
 
