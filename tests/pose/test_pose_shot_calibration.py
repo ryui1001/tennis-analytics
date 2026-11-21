@@ -1,12 +1,17 @@
 """Tests binding a frame time to its static shot and that shot's calibration."""
 
+import json
 from pathlib import Path
 
 import numpy as np
 import pytest
 from fixtures.synthetic_video import write_static_video
 
-from tennis_analytics.court.calibration import Calibration
+from tennis_analytics.court.calibration import (
+    Calibration,
+    load_calibration,
+    save_calibration,
+)
 from tennis_analytics.court.solve import Keypoint
 from tennis_analytics.pose import shot_calibration
 from tennis_analytics.pose.shot_calibration import cached_shot_calibration, shot_at
@@ -178,3 +183,128 @@ def test_corrected_calibration_without_samples_keeps_the_shot_matrix() -> None:
     corrected = shot_calibration.corrected_calibration(cal, [], 0.5)
 
     assert corrected.H == pytest.approx(cal.H)
+
+
+def _seed_shot_cache(cache: Path, video: Path) -> None:
+    cache.mkdir(parents=True, exist_ok=True)
+    shots = [{"start_s": 1.0, "end_s": 3.0, "duration_s": 2.0, "stability_score": 0.9}]
+    (cache / f"{video.stem}_shots_step0.5.json").write_text(json.dumps(shots), encoding="utf-8")
+    save_calibration(
+        _fixture_calibration(), cache / f"{video.stem}_shot_1.0_3.0.json", video=video.name
+    )
+
+
+def _fake_track(samples: list[DriftSample]) -> tuple[list[Shot], ...]:
+    """Counting fake measure seam; the returned list records the shots measured."""
+    calls: list[Shot] = []
+
+    def fake(video: Path, shot: Shot, *, anchor_t: float | None = None, step_s: float = 0.3):
+        calls.append(shot)
+        return samples
+
+    return calls, fake
+
+
+def test_cached_shot_drift_writes_once_and_replays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    video = tmp_path / "sample.mp4"
+    cache = tmp_path / "cache"
+    _seed_shot_cache(cache, video)
+    track = [
+        DriftSample(t_s=1.0, matrix=np.eye(3), ok=True),
+        DriftSample(t_s=3.0, matrix=_translate(10.0, -3.0), ok=True),
+    ]
+    calls, fake = _fake_track(track)
+    monkeypatch.setattr(shot_calibration, "measure_drift_track", fake)
+    shot = Shot(start_s=1.0, end_s=3.0, duration_s=2.0, stability_score=0.9)
+
+    first = shot_calibration.cached_shot_drift(video, shot, cache)
+    path = cache / f"{video.stem}_shot_1.0_3.0_drift.json"
+    assert calls == [shot]
+    assert [s.t_s for s in first] == pytest.approx([1.0, 3.0])
+    assert path.is_file()
+
+    second = shot_calibration.cached_shot_drift(video, shot, cache)
+    assert calls == [shot]
+    assert [s.t_s for s in second] == pytest.approx([1.0, 3.0])
+    assert [s.ok for s in second] == [True, True]
+    assert second[1].matrix == pytest.approx(_translate(10.0, -3.0))
+
+
+def test_drift_track_json_roundtrip(tmp_path: Path) -> None:
+    samples = [
+        DriftSample(t_s=0.0, matrix=np.eye(3), ok=True),
+        DriftSample(t_s=0.5, matrix=np.eye(3), ok=False),
+        DriftSample(t_s=1.0, matrix=_translate(4.0, -2.0), ok=True),
+    ]
+    path = tmp_path / "track.json"
+
+    shot_calibration.save_drift_track(
+        samples, path, video="sample.mp4", anchor_t=0.5, step_s=0.3
+    )
+    loaded = shot_calibration.load_drift_track(path)
+
+    assert [s.t_s for s in loaded] == pytest.approx([0.0, 0.5, 1.0])
+    assert [s.ok for s in loaded] == [True, False, True]
+    assert loaded[1].matrix == pytest.approx(np.eye(3))
+    assert loaded[2].matrix == pytest.approx(_translate(4.0, -2.0))
+
+
+def test_calibration_at_returns_corrected_calibration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    video = tmp_path / "sample.mp4"
+    cache = tmp_path / "cache"
+    _seed_shot_cache(cache, video)
+    track = [
+        DriftSample(t_s=1.0, matrix=np.eye(3), ok=True),
+        DriftSample(t_s=3.0, matrix=_translate(10.0, -3.0), ok=True),
+    ]
+    shot_calibration.save_drift_track(
+        track, cache / f"{video.stem}_shot_1.0_3.0_drift.json", video="sample.mp4",
+        anchor_t=2.0, step_s=0.3,
+    )
+
+    def boom(*args: object, **kwargs: object) -> None:
+        raise AssertionError("drift was measured despite the cache")
+
+    monkeypatch.setattr(shot_calibration, "measure_drift_track", boom)
+
+    corrected = shot_calibration.calibration_at(video, 2.0, cache_dir=cache)
+
+    assert corrected is not None
+    raw = load_calibration(cache / f"{video.stem}_shot_1.0_3.0.json")
+    assert corrected.H == pytest.approx(_translate(5.0, -1.5) @ raw.H)
+    assert corrected.confidence == "high"
+
+
+def test_calibration_at_is_identity_when_nothing_is_trusted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    video = tmp_path / "sample.mp4"
+    cache = tmp_path / "cache"
+    _seed_shot_cache(cache, video)
+    track = [
+        DriftSample(t_s=1.0, matrix=np.eye(3), ok=False),
+        DriftSample(t_s=3.0, matrix=np.eye(3), ok=False),
+    ]
+    shot_calibration.save_drift_track(
+        track, cache / f"{video.stem}_shot_1.0_3.0_drift.json", video="sample.mp4",
+        anchor_t=2.0, step_s=0.3,
+    )
+
+    corrected = shot_calibration.calibration_at(video, 2.0, cache_dir=cache)
+
+    raw = load_calibration(cache / f"{video.stem}_shot_1.0_3.0.json")
+    assert corrected is not None
+    assert corrected.H == pytest.approx(raw.H)
+    assert corrected.confidence == "high"
+
+
+def test_calibration_at_returns_none_outside_shots(tmp_path: Path) -> None:
+    video = tmp_path / "sample.mp4"
+    cache = tmp_path / "cache"
+    _seed_shot_cache(cache, video)
+
+    assert shot_calibration.calibration_at(video, 10.0, cache_dir=cache) is None

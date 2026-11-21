@@ -13,6 +13,7 @@ pixels were shot with instead of the interval's average.
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import asdict, replace
 from pathlib import Path
 
@@ -25,7 +26,7 @@ from tennis_analytics.court.calibration import (
     save_calibration,
 )
 from tennis_analytics.court.solve import Keypoint
-from tennis_analytics.video.drift import DriftSample
+from tennis_analytics.video.drift import DriftSample, measure_drift_track
 from tennis_analytics.video.shots import Shot, detect_static_shots
 
 MAX_GAP_S = 2.0
@@ -79,6 +80,93 @@ def cached_shot_calibration(
     cache_dir.mkdir(parents=True, exist_ok=True)
     save_calibration(cal, path, video=video.name)
     return cal
+
+
+def save_drift_track(
+    samples: Sequence[DriftSample],
+    path: Path,
+    *,
+    video: str,
+    anchor_t: float,
+    step_s: float,
+) -> None:
+    """Write a drift track, untrusted points included (carrying identity)."""
+    payload = {
+        "video": video,
+        "anchor_t": anchor_t,
+        "step_s": step_s,
+        "samples": [
+            {
+                "t": sample.t_s,
+                "ok": bool(sample.ok),
+                "matrix": np.asarray(sample.matrix, dtype=float).tolist(),
+            }
+            for sample in samples
+        ],
+    }
+    Path(path).write_text(json.dumps(payload, indent=2) + "\n")
+
+
+def load_drift_track(path: Path) -> list[DriftSample]:
+    """Read a drift track written by ``save_drift_track``."""
+    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    return [
+        DriftSample(
+            t_s=float(sample["t"]),
+            matrix=np.asarray(sample["matrix"], dtype=float),
+            ok=bool(sample["ok"]),
+        )
+        for sample in payload["samples"]
+    ]
+
+
+def cached_shot_drift(
+    video: Path,
+    shot: Shot,
+    cache_dir: Path,
+    *,
+    anchor_t: float | None = None,
+    step_s: float = 0.3,
+) -> list[DriftSample]:
+    """Return the shot's drift track, measuring it only if the cache is empty.
+
+    The track is one decode-and-estimate pass over the whole shot, so it is
+    worth the file: every later frame of the shot asks only for an
+    interpolation.
+    """
+    video = Path(video)
+    cache_dir = Path(cache_dir)
+    path = cache_dir / f"{video.stem}_shot_{shot.start_s:.1f}_{shot.end_s:.1f}_drift.json"
+    if path.is_file():
+        return load_drift_track(path)
+    anchor_time = (shot.start_s + shot.end_s) / 2.0 if anchor_t is None else anchor_t
+    samples = measure_drift_track(video, shot, anchor_t=anchor_time, step_s=step_s)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    save_drift_track(samples, path, video=video.name, anchor_t=anchor_time, step_s=step_s)
+    return samples
+
+
+def calibration_at(
+    video: Path,
+    t_s: float,
+    *,
+    cache_dir: Path,
+    scan_step_s: float = 0.5,
+    step_s: float = 0.3,
+) -> Calibration | None:
+    """Return the calibration valid at ``t_s``, drift correction included.
+
+    ``None`` when ``t_s`` lies in no static shot - the same explicit failure
+    as :func:`shot_at`, never a calibration borrowed from a neighbouring
+    shot. Everything else is cache-backed: the shot scan, the pooled
+    calibration and the drift track are each computed at most once.
+    """
+    shot = shot_at(video, t_s, step_s=scan_step_s, cache_dir=cache_dir)
+    if shot is None:
+        return None
+    cal = cached_shot_calibration(video, shot, cache_dir)
+    track = cached_shot_drift(video, shot, cache_dir, step_s=step_s)
+    return corrected_calibration(cal, track, t_s)
 
 
 def drift_at(samples: list[DriftSample] | tuple[DriftSample, ...], t_s: float) -> np.ndarray | None:
