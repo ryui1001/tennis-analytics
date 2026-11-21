@@ -1,6 +1,7 @@
 """Detect static-camera shots in a fixed-rig video with four safeguards.
 
-Frames are sampled every ``sample_interval_s`` and consecutive pairs are
+Frames are decoded sequentially within a window, sampled every
+``sample_interval_s``, and consecutive pairs are
 scored with :func:`~tennis_analytics.video.motion.estimate_motion`. The
 resulting magnitude series is median-smoothed so handheld jitter stays below
 the threshold (safeguard 1), runs of calm intervals are grouped and runs
@@ -11,14 +12,13 @@ Intervals whose motion cannot be trusted (``ValueError`` from the estimator,
 e.g. a hard cut) act as non-stationary breaks; the detector never guesses.
 """
 
-import itertools
 import math
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
-from tennis_analytics.io.video import iter_frames
+from tennis_analytics.io.video import iter_frames_window, probe
 from tennis_analytics.video.motion import estimate_motion, motion_magnitude
 
 SMOOTH_WINDOW = 3
@@ -94,6 +94,37 @@ def _stability(magnitudes: list[float], threshold: float) -> float:
     return max(0.0, min(1.0, 1.0 - mean / threshold))
 
 
+def measure_magnitudes(
+    video_path: Path,
+    *,
+    start_s: float,
+    stop_s: float,
+    sample_interval_s: float,
+) -> tuple[list[float], list[float]]:
+    """Collect grid timestamps and adjacent motion magnitudes in one window.
+
+    Only estimator failures become infinite magnitudes; decoding failures
+    propagate to the caller. Frames are consumed sequentially, retaining only
+    the preceding sample for motion estimation.
+    """
+    timestamps: list[float] = []
+    magnitudes: list[float] = []
+    prev_frame = None
+    for timestamp, frame in iter_frames_window(
+        video_path, start_s=start_s, stop_s=stop_s, step_s=sample_interval_s
+    ):
+        timestamps.append(timestamp)
+        if prev_frame is not None:
+            try:
+                dx, dy, ds = estimate_motion(prev_frame, frame)
+            except ValueError:
+                magnitudes.append(math.inf)
+            else:
+                magnitudes.append(motion_magnitude(dx, dy, ds))
+        prev_frame = frame
+    return timestamps, magnitudes
+
+
 def detect_static_shots(
     video_path: Path,
     *,
@@ -104,8 +135,9 @@ def detect_static_shots(
 ) -> list[Shot]:
     """Return the static shots of ``video_path``, ordered by start time.
 
-    Samples frames every ``sample_interval_s`` seconds and treats an interval
-    as stationary while the smoothed motion magnitude stays under
+    Probes the duration and samples frames sequentially every
+    ``sample_interval_s`` seconds, treating an interval as stationary while
+    the smoothed motion magnitude stays under
     ``motion_threshold``. Fewer than two samples yield no shots.
     """
     if sample_interval_s <= 0.0:
@@ -117,18 +149,16 @@ def detect_static_shots(
     if motion_threshold <= 0.0:
         raise ValueError("motion_threshold must be positive")
 
-    samples = list(iter_frames(Path(video_path), step_s=sample_interval_s))
-    if len(samples) < 2:
+    info = probe(Path(video_path))
+    sample_count = int(math.floor((info.duration_s - 1e-9) / sample_interval_s)) + 1  # noqa: RUF046
+    if sample_count < 2:
         return []
-    timestamps = [timestamp for timestamp, _ in samples]
-
-    magnitudes: list[float] = []
-    for (_, prev), (_, curr) in itertools.pairwise(samples):
-        try:
-            dx, dy, ds = estimate_motion(prev, curr)
-            magnitudes.append(motion_magnitude(dx, dy, ds))
-        except ValueError:
-            magnitudes.append(math.inf)
+    timestamps, magnitudes = measure_magnitudes(
+        Path(video_path),
+        start_s=0.0,
+        stop_s=(sample_count - 1) * sample_interval_s,
+        sample_interval_s=sample_interval_s,
+    )
 
     # A cut stays a break even when smoothing would hide it: only measured
     # intervals can be stationary, and merging never bridges an unmeasured one.

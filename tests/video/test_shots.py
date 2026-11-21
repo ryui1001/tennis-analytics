@@ -7,6 +7,7 @@ real video file. Each series entry is the magnitude for one sampled interval;
 degenerate to trust).
 """
 
+import math
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 
@@ -23,29 +24,37 @@ def _patch_video(
     monkeypatch: pytest.MonkeyPatch,
     magnitudes: list[float | None],
     sample_interval_s: float = 0.5,
-) -> list[float]:
-    """Feed ``magnitudes`` through the sampling and estimation seams.
+) -> None:
+    """Drive the sampling seam with an explicit magnitude series.
 
-    Returns the sample timestamps so tests can align expected boundaries.
+    The fake is stateless: a frame's brightness carries its global sample
+    index, so a window (or a forked worker) can look its slice up without a
+    shared iterator. ``None`` entries make the fake estimator raise.
     """
-    timestamps = [i * sample_interval_s for i in range(len(magnitudes) + 1)]
-    remaining = iter(magnitudes)
+    duration_s = (len(magnitudes) + 1) * sample_interval_s
 
-    def fake_iter_frames(path: Path, *, step_s: float):
+    def fake_probe(path):
+        from tennis_analytics.io.video import VideoInfo
+
         assert path == VIDEO
-        assert step_s == pytest.approx(sample_interval_s)
-        for timestamp in timestamps:
-            yield timestamp, np.zeros((8, 8, 3), np.uint8)
+        return VideoInfo(10.0, int(10 * duration_s), duration_s, 64, 48)
 
-    def fake_estimate_motion(prev_frame: np.ndarray, curr_frame: np.ndarray):
-        value = next(remaining)
+    def fake_window(path, *, start_s, stop_s, step_s):
+        k_min = math.ceil((start_s - 1e-9) / sample_interval_s)
+        k_max = min(math.floor((stop_s + 1e-9) / sample_interval_s), len(magnitudes))
+        for k in range(k_min, k_max + 1):
+            yield k * sample_interval_s, np.full((8, 8, 3), k % 256, np.uint8)
+
+    def fake_estimate_motion(prev_frame, curr_frame):
+        index = int(curr_frame[0, 0, 0])
+        value = magnitudes[index - 1]
         if value is None:
             raise ValueError("not enough trackable features to estimate motion")
         return value, 0.0, 0.0
 
-    monkeypatch.setattr(shots, "iter_frames", fake_iter_frames)
+    monkeypatch.setattr(shots, "probe", fake_probe)
+    monkeypatch.setattr(shots, "iter_frames_window", fake_window)
     monkeypatch.setattr(shots, "estimate_motion", fake_estimate_motion)
-    return timestamps
 
 
 def test_shot_dataclass_exposes_expected_fields() -> None:
