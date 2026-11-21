@@ -7,8 +7,10 @@ import pytest
 from fixtures.synthetic_video import write_static_video
 
 from tennis_analytics.court.calibration import Calibration
+from tennis_analytics.court.solve import Keypoint
 from tennis_analytics.pose import shot_calibration
 from tennis_analytics.pose.shot_calibration import cached_shot_calibration, shot_at
+from tennis_analytics.video.drift import DriftSample
 from tennis_analytics.video.shots import Shot
 
 FPS = 60.0
@@ -82,3 +84,97 @@ def test_cached_shot_calibration_writes_then_reuses_the_file(
     second = cached_shot_calibration(static_video, shot, cache)
     assert calls == [shot]
     assert second == fake
+
+
+def _translate(tx: float, ty: float) -> np.ndarray:
+    return np.array([[1.0, 0.0, tx], [0.0, 1.0, ty], [0.0, 0.0, 1.0]])
+
+
+def _fixture_calibration() -> Calibration:
+    keypoints = (
+        Keypoint("near_left", (-5.0, -11.0), (50.0, 80.0), "visible"),
+        Keypoint("far_right", (5.0, 11.0), (900.0, 300.0), "out_of_frame"),
+    )
+    return Calibration(
+        H=np.array([[2.0, 0.1, 50.0], [0.0, 1.5, 80.0], [0.0, 0.001, 1.0]]),
+        reproj_error_px=1.0,
+        inlier_lines=9,
+        support=0.98,
+        court_coverage=0.6,
+        confidence="high",
+        source_frames=[10],
+        k1=-0.02,
+        image_shape=(2160, 3840),
+        keypoints=keypoints,
+    )
+
+
+def test_drift_at_interpolates_between_samples() -> None:
+    samples = [
+        DriftSample(t_s=0.0, matrix=np.eye(3), ok=True),
+        DriftSample(t_s=1.0, matrix=_translate(10.0, 0.0), ok=True),
+    ]
+
+    mid = shot_calibration.drift_at(samples, 0.5)
+    on_grid = shot_calibration.drift_at(samples, 1.0)
+
+    assert mid is not None
+    assert mid[0, 2] == pytest.approx(5.0)
+    assert on_grid is not None
+    assert on_grid[0, 2] == pytest.approx(10.0)
+
+
+def test_drift_at_returns_none_outside_and_across_gaps() -> None:
+    samples = [
+        DriftSample(t_s=0.0, matrix=np.eye(3), ok=True),
+        DriftSample(t_s=1.0, matrix=_translate(10.0, 0.0), ok=True),
+    ]
+    gapped = [
+        DriftSample(t_s=0.0, matrix=np.eye(3), ok=True),
+        DriftSample(t_s=2.5, matrix=_translate(10.0, 0.0), ok=True),
+    ]
+    with_failure_between = [
+        DriftSample(t_s=0.0, matrix=np.eye(3), ok=True),
+        DriftSample(t_s=0.5, matrix=np.eye(3), ok=False),
+        DriftSample(t_s=1.0, matrix=_translate(10.0, 0.0), ok=True),
+    ]
+
+    assert shot_calibration.drift_at(samples, -0.1) is None
+    assert shot_calibration.drift_at(samples, 1.1) is None
+    assert shot_calibration.drift_at(gapped, 1.25) is None
+    interpolated = shot_calibration.drift_at(with_failure_between, 0.5)
+    assert interpolated is not None
+    assert interpolated[0, 2] == pytest.approx(5.0)
+
+
+def test_corrected_calibration_composes_and_preserves_evidence() -> None:
+    cal = _fixture_calibration()
+    samples = [
+        DriftSample(t_s=0.0, matrix=np.eye(3), ok=True),
+        DriftSample(t_s=1.0, matrix=_translate(10.0, -3.0), ok=True),
+    ]
+
+    corrected = shot_calibration.corrected_calibration(cal, samples, 0.5)
+
+    expected_d = _translate(5.0, -1.5)
+    assert corrected.H == pytest.approx(expected_d @ cal.H)
+    assert corrected.keypoints[0].image_xy_px == pytest.approx((55.0, 78.5))
+    assert corrected.keypoints[1].image_xy_px == pytest.approx((905.0, 298.5))
+    assert corrected.keypoints[0].court_xy_m == (-5.0, -11.0)
+    assert corrected.keypoints[0].status == "visible"
+    assert corrected.confidence == "high"
+    assert corrected.support == 0.98
+    assert corrected.reproj_error_px == 1.0
+    assert corrected.k1 == -0.02
+    assert corrected.image_shape == (2160, 3840)
+    # The caller's calibration is never mutated.
+    assert cal.keypoints[0].image_xy_px == (50.0, 80.0)
+    assert cal.H[0, 2] == 50.0
+
+
+def test_corrected_calibration_without_samples_keeps_the_shot_matrix() -> None:
+    cal = _fixture_calibration()
+
+    corrected = shot_calibration.corrected_calibration(cal, [], 0.5)
+
+    assert corrected.H == pytest.approx(cal.H)
