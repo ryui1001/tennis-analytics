@@ -79,3 +79,18 @@ criteria are met is the implementer's decision.
 - `README.md`, `docs/`, `STATUS.md`: Japanese, written directly in natural
   Japanese. The PLaMo translation server was retired on 2026-11-19, so the
   write-in-English-then-translate step no longer applies.
+
+## Agent and Model Execution Roles
+
+To prevent unnecessary token usage while maintaining high output quality:
+- **Parent Agent (Antigravity session)**:
+  - Role: Direction setting, requirement clarification, design decisions, supervision, test/code review, and human interaction.
+  - Model: Gemini Flash / Medium tier. High-tier models (Hydrogen, etc.) should only be used when deep architectural deliberation is explicitly requested, and must be switched back promptly.
+- **Worker Subagent (Background / Local Qwen / OpenCode)**:
+  - Role: Routine implementation tasks, writing test-first code, executing test commands, running evaluation scripts, and organizing results.
+  - Tool / Environment: `opencode` CLI in the background, configured to run local Qwen (e.g. `strata/qwen3.8-flash-next-ud-iq4-xs-v31-mtp`) or local models, keeping token consumption minimal.
+- **Workflow**:
+  1. Parent drafts the specific task specification and requirements.
+  2. Worker agent (OpenCode / local Qwen) implements and verifies the task in the background.
+  3. Parent inspects git diff, test outputs, and review evidence before confirming completion to the human partner.
+
