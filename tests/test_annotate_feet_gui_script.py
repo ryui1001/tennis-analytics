@@ -114,3 +114,237 @@ def test_run_keeps_the_overview_window_open(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(picker, "_wait_action", lambda extra: ("enter", None))
     assert len(picker.run()) == 4
     assert destroyed == []
+
+
+def test_window_resizes_only_on_first_creation(monkeypatch: pytest.MonkeyPatch) -> None:
+    resized: list[tuple[str, int, int]] = []
+    monkeypatch.setattr(gui.cv2, "namedWindow", lambda *args: None)
+    monkeypatch.setattr(gui.cv2, "setMouseCallback", lambda *args: None)
+    monkeypatch.setattr(gui.cv2, "imshow", lambda *args: None)
+    monkeypatch.setattr(gui.cv2, "resizeWindow", lambda t, w, h: resized.append((t, w, h)))
+
+    shared_windows: set[str] = set()
+    picker = gui._Picker(
+        np.zeros((1080, 1920, 3), np.uint8), "test", created_windows=shared_windows
+    )
+    img = np.zeros((900, 1600, 3), np.uint8)
+    picker._window("feet annotation", img)
+    picker._window("feet annotation", img)
+    assert resized == [("feet annotation", 1600, 900)]
+
+
+def test_refine_upscales_zoom_window_and_maps_click_back_to_frame(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shown: list[tuple[str, tuple[int, ...]]] = []
+    resized: list[tuple[str, int, int]] = []
+    monkeypatch.setattr(gui.cv2, "namedWindow", lambda *args: None)
+    monkeypatch.setattr(gui.cv2, "setMouseCallback", lambda *args: None)
+    monkeypatch.setattr(gui.cv2, "destroyWindow", lambda *args: None)
+    monkeypatch.setattr(gui.cv2, "imshow", lambda t, img: shown.append((t, img.shape)))
+    monkeypatch.setattr(gui.cv2, "resizeWindow", lambda t, w, h: resized.append((t, w, h)))
+
+    frame = np.zeros((2160, 3840, 3), dtype=np.uint8)
+    picker = gui._Picker(frame, "test")
+    # Rough click at (500, 600) -> crop starts at (500 - CROP_HALF, 600 - CROP_HALF)
+    x0 = 500 - gui.CROP_HALF
+    y0 = 600 - gui.CROP_HALF
+    zoom_scale = gui.ZOOM_DISPLAY_SIZE / (2 * gui.CROP_HALF)
+    injected = False
+
+    def wait_with_click(_delay: int) -> int:
+        nonlocal injected
+        if not injected:
+            # Click at exact center of the upscaled zoom display
+            picker.click = (gui.ZOOM_DISPLAY_SIZE / 2.0, gui.ZOOM_DISPLAY_SIZE / 2.0)
+            injected = True
+        return 255
+
+    monkeypatch.setattr(gui.cv2, "waitKey", wait_with_click)
+    point = picker._refine((500.0, 600.0))
+    assert point == pytest.approx((x0 + gui.CROP_HALF, y0 + gui.CROP_HALF))
+    assert shown[0][1][:2] == (gui.ZOOM_DISPLAY_SIZE, gui.ZOOM_DISPLAY_SIZE)
+    assert resized == [(shown[0][0], gui.ZOOM_DISPLAY_SIZE, gui.ZOOM_DISPLAY_SIZE)]
+    assert zoom_scale > 1.0
+
+
+def test_pick_one_skip_right_foot_records_right_skipped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    picker = gui._Picker(np.zeros((900, 1600, 3), np.uint8), "test")
+    monkeypatch.setattr(picker, "_overview", lambda *args, **kwargs: None)
+    monkeypatch.setattr(picker, "_refine", lambda rough: rough)
+    actions = iter([("click", (100.0, 200.0)), ("skip_right", None)])
+    monkeypatch.setattr(picker, "_wait_action", lambda *args, **kwargs: next(actions))
+
+    pick = picker._pick_one("test", [])
+    assert pick == PlayerPick(((100.0, 200.0),), one_foot=True, skipped_foot="right")
+
+
+def test_pick_one_skip_left_foot_records_left_skipped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    picker = gui._Picker(np.zeros((900, 1600, 3), np.uint8), "test")
+    monkeypatch.setattr(picker, "_overview", lambda *args, **kwargs: None)
+    monkeypatch.setattr(picker, "_refine", lambda rough: rough)
+    actions = iter([("o", None), ("click", (300.0, 400.0))])
+    monkeypatch.setattr(picker, "_wait_action", lambda *args, **kwargs: next(actions))
+
+    pick = picker._pick_one("test", [])
+    assert pick == PlayerPick(((300.0, 400.0),), one_foot=True, skipped_foot="left")
+
+
+def test_pick_one_off_screen_ignores_button_press_before_click(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    picker = gui._Picker(np.zeros((900, 1600, 3), np.uint8), "test")
+    monkeypatch.setattr(picker, "_overview", lambda *args, **kwargs: None)
+    monkeypatch.setattr(picker, "_refine", lambda rough: rough)
+    # Previously, pressing another button (e.g. "o" or "f") after "f" hit `assert click is not None`.
+    actions = iter([("f", None), ("f", None), ("click", (120.0, 150.0))])
+    monkeypatch.setattr(picker, "_wait_action", lambda *args, **kwargs: next(actions))
+
+    pick = picker._pick_one("test", [])
+    assert pick == PlayerPick(((120.0, 150.0),), out_of_frame=True)
+
+
+def test_pick_one_undo_on_second_foot_resets_only_first_foot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    picker = gui._Picker(np.zeros((900, 1600, 3), np.uint8), "test")
+    monkeypatch.setattr(picker, "_overview", lambda *args, **kwargs: None)
+    monkeypatch.setattr(picker, "_refine", lambda rough: rough)
+    actions = iter(
+        [
+            ("click", (100.0, 200.0)),  # wrong first foot
+            ("undo", None),             # undo first foot
+            ("click", (110.0, 210.0)),  # corrected first foot
+            ("click", (130.0, 220.0)),  # second foot
+        ]
+    )
+    monkeypatch.setattr(picker, "_wait_action", lambda *args, **kwargs: next(actions))
+
+    pick = picker._pick_one("test", [])
+    assert pick == PlayerPick(((110.0, 210.0), (130.0, 220.0)))
+
+
+def test_pick_one_retry_in_zoom_on_second_foot_preserves_first_foot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    picker = gui._Picker(np.zeros((900, 1600, 3), np.uint8), "test")
+    monkeypatch.setattr(picker, "_overview", lambda *args, **kwargs: None)
+    refined = iter([(100.0, 200.0), None, (140.0, 230.0)])
+    monkeypatch.setattr(picker, "_refine", lambda rough: next(refined))
+    actions = iter(
+        [
+            ("click", (100.0, 200.0)),
+            ("click", (999.0, 999.0)),  # wrong click -> zoom RETRY returns None
+            ("click", (140.0, 230.0)),  # corrected second foot
+        ]
+    )
+    monkeypatch.setattr(picker, "_wait_action", lambda *args, **kwargs: next(actions))
+
+    pick = picker._pick_one("test", [])
+    assert pick == PlayerPick(((100.0, 200.0), (140.0, 230.0)))
+
+
+def test_main_replenishes_candidates_until_target_count_is_reached(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    video = tmp_path / "sample1-near-1080p60.mp4"
+    video.write_bytes(b"")
+    out_dir = tmp_path / "annotations"
+    preview_dir = tmp_path / "preview"
+    cache_dir = tmp_path / "cache"
+
+    shots = [SimpleNamespace(start_s=10.0, end_s=20.0)]
+    monkeypatch.setattr(gui, "probe", lambda v: SimpleNamespace(fps=60.0))
+    monkeypatch.setattr(gui, "_scan_shots", lambda v, step_s, cache_dir: shots)
+    monkeypatch.setattr(gui, "shot_at", lambda v, t_s, cache_dir=None: shots[0] if 10.0 <= t_s <= 20.0 else None)
+    monkeypatch.setattr(
+        gui,
+        "cached_shot_calibration",
+        lambda v, shot, cache_dir: SimpleNamespace(confidence="high"),
+    )
+    monkeypatch.setattr(gui, "frame_at", lambda v, t_s: np.zeros((480, 640, 3), dtype=np.uint8))
+    monkeypatch.setattr(gui, "_close_windows", lambda: None)
+
+    picked_times: list[float] = []
+
+    class FakePicker:
+        def __init__(self, frame, progress, created_windows=None):
+            self.progress = progress
+
+        def run(self):
+            # Extract t= from progress string; skip t=11.0 (occluded)
+            t_str = self.progress.split("t=")[1].split()[0]
+            t_val = float(t_str)
+            picked_times.append(t_val)
+            if t_val == 11.0:
+                raise gui._SkipFrame
+            return [
+                PlayerPick(((10.0, 20.0), (30.0, 40.0))),
+                PlayerPick(((100.0, 20.0), (120.0, 40.0))),
+                PlayerPick(((200.0, 20.0), (220.0, 40.0))),
+                PlayerPick(((300.0, 20.0), (320.0, 40.0))),
+            ]
+
+    monkeypatch.setattr(gui, "_Picker", FakePicker)
+
+    exit_code = gui.main(
+        [
+            "--video",
+            str(video),
+            "--times",
+            "10,11",
+            "--target-count",
+            "2",
+            "--out",
+            str(out_dir),
+            "--preview-dir",
+            str(preview_dir),
+            "--cache-dir",
+            str(cache_dir),
+        ]
+    )
+    assert exit_code == 0
+    # t=10.0 saved, t=11.0 skipped, so it should automatically fetch t=12.0 and save 2 total
+    assert picked_times == [10.0, 11.0, 12.0]
+    assert len(list(out_dir.glob("sample1-near-1080p60_t*.json"))) == 2
+
+
+def test_pick_one_merges_close_feet_on_confirmation_instead_of_crashing_at_save(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    picker = gui._Picker(np.zeros((900, 1600, 3), np.uint8), "test")
+    monkeypatch.setattr(picker, "_overview", lambda *args, **kwargs: None)
+    monkeypatch.setattr(picker, "_refine", lambda rough: rough)
+    # Two feet 6.0 px apart (< 8.0 px MIN_FOOT_SEPARATION_PX), then user confirms merge ("enter")
+    actions = iter([("click", (100.0, 200.0)), ("click", (106.0, 200.0)), ("enter", None)])
+    monkeypatch.setattr(picker, "_wait_action", lambda *args, **kwargs: next(actions))
+
+    pick = picker._pick_one("test", [])
+    assert pick == PlayerPick(((103.0, 200.0),), one_foot=True)
+
+
+def test_pick_one_close_feet_can_retry_second_foot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    picker = gui._Picker(np.zeros((900, 1600, 3), np.uint8), "test")
+    monkeypatch.setattr(picker, "_overview", lambda *args, **kwargs: None)
+    monkeypatch.setattr(picker, "_refine", lambda rough: rough)
+    # Close click, user chooses retry ("retry"), then clicks a separated second foot
+    actions = iter(
+        [
+            ("click", (100.0, 200.0)),
+            ("click", (104.0, 200.0)),
+            ("retry", None),
+            ("click", (120.0, 200.0)),
+        ]
+    )
+    monkeypatch.setattr(picker, "_wait_action", lambda *args, **kwargs: next(actions))
+
+    pick = picker._pick_one("test", [])
+    assert pick == PlayerPick(((100.0, 200.0), (120.0, 200.0)))

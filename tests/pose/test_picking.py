@@ -104,3 +104,24 @@ def test_built_annotation_round_trips_through_the_existing_writer(tmp_path: Path
     path = tmp_path / "feet.json"
     save_feet_annotation(ann, path)
     assert load_feet_annotation(path) == ann
+
+
+def test_build_annotation_records_which_foot_was_skipped() -> None:
+    ann = build_annotation(
+        VIDEO,
+        80.0,
+        60.0,
+        (2160, 3840),
+        72.5,
+        91.0,
+        (
+            _picks()[0],
+            PlayerPick(((310.0, 405.0),), one_foot=True, skipped_foot="left"),
+            PlayerPick(((510.0, 605.0),), one_foot=True, skipped_foot="right"),
+            _picks()[3],
+        ),
+    )
+    assert ann.players[1].both_feet_visible is False
+    assert ann.players[1].note == "one_foot:left_skipped"
+    assert ann.players[2].both_feet_visible is False
+    assert ann.players[2].note == "one_foot:right_skipped"

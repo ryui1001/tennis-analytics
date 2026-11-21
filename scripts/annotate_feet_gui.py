@@ -4,25 +4,28 @@
 Run this in a throwaway GUI environment; the project environment stays
 headless. Each frame is read through ``frame_at`` and checked against a
 high-confidence static shot, then the four players are clicked in order.
-The overview window is created once and updated in place; only the small zoom
+The overview window is created once and updated in place; only the zoom
 window opens and closes around each click.
 
-Buttons are drawn on the overview: ONE FOOT records a single sole, OFF SCREEN
-marks a player outside the frame, UNDO goes back one player, SKIP drops the
-frame, SAVE writes the JSON. Keys remain available: left click = sole,
-``o`` = one foot, ``f`` = off-screen, ``b`` = retry the current point,
-``u`` = redo previous player, ``s`` = skip, ``q``/Esc = abort, Enter = save.
+Buttons are drawn on the overview: SKIP LEFT / SKIP RIGHT records a single
+visible sole (recording which foot was skipped), OFF SCREEN marks a player
+outside the frame, UNDO goes back one step/player, SKIP drops the frame and
+advances to the next candidate, SAVE writes the JSON.
 """
 
 import argparse
-from collections.abc import Mapping, Sequence
+import math
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 
 import cv2
 import numpy as np
 
 from tennis_analytics.io.video import frame_at, probe
-from tennis_analytics.pose.feet_annotation import save_feet_annotation
+from tennis_analytics.pose.feet_annotation import (
+    MIN_FOOT_SEPARATION_PX,
+    save_feet_annotation,
+)
 from tennis_analytics.pose.picking import (
     PlayerPick,
     annotation_path,
@@ -30,20 +33,44 @@ from tennis_analytics.pose.picking import (
     parse_times,
     preview_path,
 )
-from tennis_analytics.pose.shot_calibration import cached_shot_calibration, shot_at
+from tennis_analytics.pose.shot_calibration import (
+    _scan_shots,
+    cached_shot_calibration,
+    shot_at,
+)
 
 VIEW_WIDTH = 1600.0
 CROP_HALF = 110
+ZOOM_DISPLAY_SIZE = 800
 WINDOW_TITLE = "feet annotation"
-HELP = "player: click left sole then right sole | o one foot | f off screen | b retry point | u back | s skip | q abort"
+HELP = "player: click left sole then right sole | l/o skip left | f off screen | u back | s skip | q abort"
 SAVE_HELP = "4 players ready | SAVE writes JSON | u redo player 4 | s skip | q abort"
 EDIT_BUTTONS = (
     ("UNDO (u)", "undo"),
     ("SKIP (s)", "skip"),
-    ("ONE FOOT (o)", "o"),
+    ("SKIP LEFT (l/o)", "o"),
     ("OFF SCREEN (f)", "f"),
 )
+SECOND_FOOT_BUTTONS = (
+    ("UNDO (u)", "undo"),
+    ("SKIP (s)", "skip"),
+    ("SKIP RIGHT (r/o)", "skip_right"),
+)
+RIGHT_ONLY_BUTTONS = (
+    ("UNDO (u)", "undo"),
+    ("SKIP (s)", "skip"),
+)
+OFF_SCREEN_BUTTONS = (
+    ("UNDO (u)", "undo"),
+    ("SKIP (s)", "skip"),
+)
 SAVE_BUTTONS = (("SAVE (Enter)", "enter"), ("UNDO (u)", "undo"), ("SKIP (s)", "skip"))
+CLOSE_FEET_BUTTONS = (
+    ("MERGE 1 POINT (Enter)", "enter"),
+    ("RETRY 2nd (b)", "retry"),
+    ("UNDO 1st (u)", "undo"),
+    ("SKIP (s)", "skip"),
+)
 RETRY_BUTTON = (("RETRY (b)", "retry"),)
 _BUTTON_COLOUR = (40, 90, 40)
 _BUTTON_TEXT = (255, 255, 255)
@@ -74,7 +101,12 @@ class _RedoPlayer(Exception):
 class _Picker:
     """cv2 window state for one frame; all saved values come from clicks."""
 
-    def __init__(self, frame: np.ndarray, progress: str) -> None:
+    def __init__(
+        self,
+        frame: np.ndarray,
+        progress: str,
+        created_windows: set[str] | None = None,
+    ) -> None:
         self.frame = frame
         self.height, self.width = frame.shape[:2]
         self.scale = min(1.0, VIEW_WIDTH / self.width)
@@ -83,6 +115,7 @@ class _Picker:
         else:
             self.view = frame.copy()
         self.progress = progress
+        self.created_windows = created_windows if created_windows is not None else set()
         self.click: tuple[float, float] | None = None
         self.ui_action: str | None = None
         self.button_rects: list[tuple[tuple[int, int, int, int], str]] = []
@@ -101,7 +134,10 @@ class _Picker:
         return click[0] / self.scale, click[1] / self.scale
 
     def _window(self, title: str, image: np.ndarray) -> None:
-        cv2.namedWindow(title, cv2.WINDOW_NORMAL)
+        if title not in self.created_windows:
+            cv2.namedWindow(title, cv2.WINDOW_NORMAL)
+            cv2.resizeWindow(title, image.shape[1], image.shape[0])
+            self.created_windows.add(title)
         cv2.setMouseCallback(title, self._mouse)
         cv2.imshow(title, image)
 
@@ -155,6 +191,7 @@ class _Picker:
         picks: list[PlayerPick],
         help_text: str,
         buttons: Sequence[tuple[str, str]] = EDIT_BUTTONS,
+        in_progress_feet: Sequence[tuple[float, float]] = (),
     ) -> np.ndarray:
         canvas = self.view.copy()
         for index, pick in enumerate(picks, start=1):
@@ -170,32 +207,59 @@ class _Picker:
             if pick.feet:
                 u, v = pick.feet[0]
                 cv2.putText(
-                    canvas, str(index), (round(u * self.scale) + 8, round(v * self.scale) - 8),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2, cv2.LINE_AA,
+                    canvas,
+                    str(index),
+                    (round(u * self.scale) + 8, round(v * self.scale) - 8),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6,
+                    (0, 0, 255),
+                    2,
+                    cv2.LINE_AA,
                 )
+        for u, v in in_progress_feet:
+            cv2.drawMarker(
+                canvas,
+                (round(u * self.scale), round(v * self.scale)),
+                (0, 220, 0),
+                cv2.MARKER_CROSS,
+                12,
+                2,
+            )
         caption = f"{self.progress}  {help_text}"
         cv2.putText(
-            canvas, caption, (10, canvas.shape[0] - 12),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA,
+            canvas,
+            caption,
+            (10, canvas.shape[0] - 12),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            (255, 255, 255),
+            1,
+            cv2.LINE_AA,
         )
         self._draw_buttons(canvas, buttons)
         self._window(title, canvas)
         return canvas
 
     def _refine(self, rough: tuple[float, float]) -> tuple[float, float] | None:
-        """Open a zoom to place one sole; RETRY/b returns None to re-pick."""
+        """Open a zoom window to place one sole; RETRY/b returns None to re-pick."""
         x, y = rough
         x0 = int(min(max(x - CROP_HALF, 0), max(self.width - 2 * CROP_HALF, 0)))
         y0 = int(min(max(y - CROP_HALF, 0), max(self.height - 2 * CROP_HALF, 0)))
-        crop = self.frame[y0 : y0 + 2 * CROP_HALF, x0 : x0 + 2 * CROP_HALF].copy()
+        crop = self.frame[y0 : y0 + 2 * CROP_HALF, x0 : x0 + 2 * CROP_HALF]
+        zoom_scale = ZOOM_DISPLAY_SIZE / (2 * CROP_HALF)
+        display_w = max(1, round(crop.shape[1] * zoom_scale))
+        display_h = max(1, round(crop.shape[0] * zoom_scale))
+        display = cv2.resize(crop, (display_w, display_h), interpolation=cv2.INTER_LINEAR)
+
         zoom_title = f"zoom {self.progress}"
-        self._draw_buttons(crop, RETRY_BUTTON)
-        self._window(zoom_title, crop)
+        self._draw_buttons(display, RETRY_BUTTON)
+        self._window(zoom_title, display)
         self.click = None
         self.ui_action = None
         while True:
             if self.ui_action == "retry":
                 self.ui_action = None
+                self.created_windows.discard(zoom_title)
                 cv2.destroyWindow(zoom_title)
                 return None
             key = cv2.waitKey(30) & 0xFF
@@ -203,55 +267,160 @@ class _Picker:
                 _close_windows()
                 raise SystemExit("cancelled")
             if key == ord("s"):
+                self.created_windows.discard(zoom_title)
+                cv2.destroyWindow(zoom_title)
                 raise _SkipFrame
             if key == ord("b"):
+                self.created_windows.discard(zoom_title)
                 cv2.destroyWindow(zoom_title)
                 return None
             if self.click is not None:
                 u, v = self.click
                 self.click = None  # consumed here; must not become the next sole's click
+                self.created_windows.discard(zoom_title)
                 cv2.destroyWindow(zoom_title)
-                return x0 + u, y0 + v
+                return x0 + u / zoom_scale, y0 + v / zoom_scale
+
+    def _pick_off_screen(
+        self, title: str, picks: list[PlayerPick], player_num: int
+    ) -> tuple[float, float] | None:
+        """Wait for one approximate click for an off-screen player, or None on undo/retry."""
+        help_text = (
+            f"P{player_num}/4 [OFF SCREEN] | click approximate point | u back | s skip frame"
+        )
+        self._overview(title, picks, help_text, OFF_SCREEN_BUTTONS)
+        while True:
+            action, click = self._wait_action({ord("u"): "u", ord("b"): "retry"})
+            if action in ("u", "undo", "retry"):
+                return None
+            if action == "click" and click is not None:
+                refined = self._refine(self._to_frame_coords(click))
+                if refined is not None:
+                    return refined
+                self._overview(title, picks, help_text, OFF_SCREEN_BUTTONS)
+
+    def _confirm_close_feet(
+        self,
+        title: str,
+        picks: list[PlayerPick],
+        player_num: int,
+        left_foot: tuple[float, float],
+        right_foot: tuple[float, float],
+    ) -> str:
+        """Ask the human whether close feet (< MIN_FOOT_SEPARATION_PX) are one contact."""
+        gap = math.dist(left_foot, right_foot)
+        help_text = (
+            f"P{player_num}/4: feet {gap:.1f} px apart (< {MIN_FOOT_SEPARATION_PX:.0f} px) | "
+            "Enter merge 1 point | b retry 2nd | u undo 1st"
+        )
+        self._overview(
+            title,
+            picks,
+            help_text,
+            CLOSE_FEET_BUTTONS,
+            in_progress_feet=(left_foot, right_foot),
+        )
+        while True:
+            action, _ = self._wait_action(
+                {ord("m"): "enter", ord("b"): "retry", ord("u"): "undo"}
+            )
+            if action in ("enter", "retry", "undo", "u"):
+                return "undo" if action == "u" else action
 
     def _pick_one(self, title: str, picks: list[PlayerPick]) -> PlayerPick:
-        """Pick one player; any retry re-shows the overview before continuing."""
-        action, click = self._wait_action(
-            {ord("o"): "o", ord("f"): "f", ord("u"): "u", ord("b"): "retry"}
-        )
-        if action in ("u", "undo"):
-            raise _RedoPlayer
-        if action == "retry":
-            self._overview(title, picks, HELP)
-            return self._pick_one(title, picks)
-
-        mode = "two" if action == "click" else action
-        if click is None:
-            action, click = self._wait_action({ord("b"): "retry"})
-            if action == "retry":
-                self._overview(title, picks, HELP)
-                return self._pick_one(title, picks)
-            assert click is not None
-        first = self._refine(self._to_frame_coords(click))
-        if first is None:
-            self._overview(title, picks, HELP)
-            return self._pick_one(title, picks)
-
-        if mode == "two":
-            action, second = self._wait_action({ord("b"): "retry"})
-            if action == "retry" or second is None:
-                self._overview(title, picks, HELP)
-                return self._pick_one(title, picks)
-            point = self._refine(self._to_frame_coords(second))
-            if point is None:
-                self._overview(title, picks, HELP)
-                return self._pick_one(title, picks)
-            return PlayerPick((first, point))
+        """Pick one player with two-step left/right sole selection and clean undo/skip."""
+        player_num = len(picks) + 1
+        left_foot: tuple[float, float] | None = None
+        left_skipped = False
 
         while True:
-            action, _ = self._wait_action({})
-            if action == "enter":
-                break
-        return PlayerPick((first,), one_foot=mode == "o", out_of_frame=mode == "f")
+            if not left_skipped and left_foot is None:
+                help_text = (
+                    f"P{player_num}/4 [1/2: LEFT foot] | click sole | "
+                    "l/o skip left | f off screen | u back | s skip"
+                )
+                self._overview(title, picks, help_text, EDIT_BUTTONS)
+                action, click = self._wait_action(
+                    {
+                        ord("o"): "o",
+                        ord("l"): "o",
+                        ord("f"): "f",
+                        ord("u"): "u",
+                        ord("b"): "retry",
+                    }
+                )
+                if action in ("u", "undo"):
+                    raise _RedoPlayer
+                if action == "retry":
+                    continue
+                if action == "o":
+                    left_skipped = True
+                    continue
+                if action == "f":
+                    point = self._pick_off_screen(title, picks, player_num)
+                    if point is None:
+                        continue
+                    return PlayerPick((point,), out_of_frame=True)
+                if action == "click" and click is not None:
+                    refined = self._refine(self._to_frame_coords(click))
+                    if refined is not None:
+                        left_foot = refined
+                continue
+
+            in_progress = (left_foot,) if left_foot is not None else ()
+            if left_foot is not None:
+                buttons = SECOND_FOOT_BUTTONS
+                help_text = (
+                    f"P{player_num}/4 [2/2: RIGHT foot] | click sole | "
+                    "r/o skip right | u undo left | s skip"
+                )
+                extra_keys = {
+                    ord("r"): "skip_right",
+                    ord("o"): "skip_right",
+                    ord("u"): "u",
+                    ord("b"): "retry",
+                }
+            else:
+                buttons = RIGHT_ONLY_BUTTONS
+                help_text = (
+                    f"P{player_num}/4 [2/2: RIGHT foot, LEFT skipped] | "
+                    "click sole | u undo | s skip"
+                )
+                extra_keys = {ord("u"): "u", ord("b"): "retry"}
+
+            self._overview(
+                title, picks, help_text, buttons, in_progress_feet=in_progress
+            )
+            action, click = self._wait_action(extra_keys)
+            if action in ("u", "undo", "retry"):
+                left_foot = None
+                left_skipped = False
+                continue
+            if action == "skip_right" and left_foot is not None:
+                return PlayerPick((left_foot,), one_foot=True, skipped_foot="right")
+            if action == "click" and click is not None:
+                refined = self._refine(self._to_frame_coords(click))
+                if refined is None:
+                    continue
+                if left_skipped:
+                    return PlayerPick((refined,), one_foot=True, skipped_foot="left")
+                assert left_foot is not None
+                if math.dist(left_foot, refined) < MIN_FOOT_SEPARATION_PX:
+                    decision = self._confirm_close_feet(
+                        title, picks, player_num, left_foot, refined
+                    )
+                    if decision == "retry":
+                        continue
+                    if decision == "undo":
+                        left_foot = None
+                        left_skipped = False
+                        continue
+                    midpoint = (
+                        (left_foot[0] + refined[0]) / 2.0,
+                        (left_foot[1] + refined[1]) / 2.0,
+                    )
+                    return PlayerPick((midpoint,), one_foot=True)
+                return PlayerPick((left_foot, refined))
 
     def run(self) -> list[PlayerPick]:
         """Collect four players, then wait for SAVE/Enter; keep the window open."""
@@ -273,21 +442,107 @@ class _Picker:
                 picks.pop()
 
 
+def _iter_candidate_times(
+    video: Path,
+    initial_times: Sequence[float],
+    cache_dir: Path,
+    *,
+    step_s: float,
+    replenish: bool,
+) -> Iterator[float]:
+    """Yield initial times first, then step through high-confidence shots if needed."""
+    seen: set[float] = set()
+    for t_s in initial_times:
+        key = round(t_s, 3)
+        if key not in seen:
+            seen.add(key)
+            yield t_s
+
+    if not replenish:
+        return
+
+    shots = _scan_shots(video, 0.5, cache_dir)
+    high_shots = [
+        shot
+        for shot in shots
+        if cached_shot_calibration(video, shot, cache_dir).confidence == "high"
+    ]
+    anchor = max(initial_times) + step_s if initial_times else None
+    all_candidates: list[float] = []
+    for shot in high_shots:
+        t_s = shot.start_s + 0.5
+        if initial_times and shot.start_s <= max(initial_times) <= shot.end_s:
+            t_s = max(t_s, max(initial_times) + step_s)
+        while t_s <= shot.end_s - 0.5 + 1e-6:
+            all_candidates.append(round(t_s, 3))
+            t_s += step_s
+    # If anchor skipped earlier times in shots, append them at the end as fallback.
+    if anchor is not None:
+        for shot in high_shots:
+            t_s = shot.start_s + 0.5
+            while t_s <= shot.end_s - 0.5 + 1e-6:
+                all_candidates.append(round(t_s, 3))
+                t_s += step_s
+
+    for key in all_candidates:
+        if key not in seen:
+            seen.add(key)
+            yield key
+
+
+def _count_saved_annotations(video: Path, out_dir: Path) -> int:
+    if not out_dir.exists():
+        return 0
+    return len(list(out_dir.glob(f"{video.stem}_t*.json")))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--video", required=True, type=Path)
-    parser.add_argument("--times", required=True, help="comma-separated frame times in seconds")
+    parser.add_argument("--times", default=None, help="comma-separated frame times in seconds")
+    parser.add_argument(
+        "--target-count",
+        type=int,
+        default=None,
+        help="keep drawing new candidate frames until this many annotations are saved",
+    )
+    parser.add_argument(
+        "--step",
+        type=float,
+        default=1.0,
+        help="step in seconds when drawing replacement candidate frames (default: 1.0)",
+    )
     parser.add_argument("--out", type=Path, default=Path("datasets/annotations/feet"))
     parser.add_argument("--preview-dir", type=Path, default=Path("results/s2/feet_preview"))
     parser.add_argument("--cache-dir", type=Path, default=Path("results/s2/shot_calibration"))
     parser.add_argument("--overwrite", action="store_true", help="rewrite existing annotation files")
     args = parser.parse_args(argv)
 
+    if args.times is None and args.target_count is None:
+        parser.error("either --times or --target-count is required")
+
     video = args.video
-    times = parse_times(args.times)
+    initial_times = parse_times(args.times) if args.times else ()
     info = probe(video)
-    for index, t_s in enumerate(times, start=1):
-        progress = f"frame {index}/{len(times)} t={t_s:.1f}"
+    shared_windows: set[str] = set()
+
+    saved_count = 0 if args.overwrite else _count_saved_annotations(video, args.out)
+    if args.target_count is not None and saved_count >= args.target_count:
+        print(f"already have {saved_count}/{args.target_count} annotations for {video.name}")
+        return 0
+
+    candidates = _iter_candidate_times(
+        video,
+        initial_times,
+        args.cache_dir,
+        step_s=args.step,
+        replenish=args.target_count is not None,
+    )
+    for index, t_s in enumerate(candidates, start=1):
+        if args.target_count is not None:
+            progress = f"saved {saved_count}/{args.target_count} t={t_s:.1f}"
+        else:
+            progress = f"frame {index}/{len(initial_times)} t={t_s:.1f}"
         destination = annotation_path(video, t_s, args.out)
         if destination.exists() and not args.overwrite:
             print(f"{progress}: already saved, skipping ({destination})")
@@ -302,7 +557,7 @@ def main(argv: list[str] | None = None) -> int:
             continue
         frame = frame_at(video, t_s)
         try:
-            picks = _Picker(frame, progress).run()
+            picks = _Picker(frame, progress, created_windows=shared_windows).run()
         except _SkipFrame:
             print(f"{progress}: skipped by human")
             continue
@@ -317,7 +572,11 @@ def main(argv: list[str] | None = None) -> int:
         )
         preview = preview_path(video, t_s, args.preview_dir)
         save_feet_annotation(ann, destination, preview=frame, preview_path=preview)
+        saved_count += 1
         print(f"{progress}: saved {destination} and {preview}")
+        if args.target_count is not None and saved_count >= args.target_count:
+            print(f"reached target count {saved_count}/{args.target_count} for {video.name}")
+            break
     _close_windows()
     return 0
 

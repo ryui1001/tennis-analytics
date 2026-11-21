@@ -26,6 +26,13 @@ class PlayerPick:
     feet: tuple[tuple[float, float], ...]
     one_foot: bool = False
     out_of_frame: bool = False
+    skipped_foot: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.skipped_foot not in (None, "left", "right"):
+            raise ValueError(
+                f"skipped_foot must be 'left', 'right', or None, got {self.skipped_foot!r}"
+            )
 
 
 def annotation_path(video: str, t_s: float, out_dir: Path) -> Path:
@@ -55,6 +62,16 @@ def parse_times(text: str) -> tuple[float, ...]:
     return tuple(values)
 
 
+def _pick_note(pick: PlayerPick) -> str:
+    if pick.out_of_frame:
+        return "out_of_frame"
+    if pick.skipped_foot is not None:
+        return f"one_foot:{pick.skipped_foot}_skipped"
+    if pick.one_foot:
+        return "one_foot"
+    return ""
+
+
 def build_annotation(
     video: str,
     t_s: float,
@@ -67,7 +84,7 @@ def build_annotation(
     """Build the annotation without inventing or changing any clicked value."""
     players = []
     for index, pick in enumerate(picks, start=1):
-        note = "out_of_frame" if pick.out_of_frame else ("one_foot" if pick.one_foot else "")
+        note = _pick_note(pick)
         players.append(
             AnnotatedPlayer(
                 label=str(index),
