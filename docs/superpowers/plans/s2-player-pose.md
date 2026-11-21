@@ -55,7 +55,7 @@
 
 JSON の形は設計 §6.4 と同じ（`frame_index` は `round(frame_time_s × 30.0)` ではなく、呼び出し側が渡した値を書く。`contact_px` は `feet_px` の中点）。検証は `save_feet_annotation` と `load_feet_annotation` の両方で行い、壊れたファイルは書き出し時点で弾く。
 
-- [ ] **Step 1: 失敗するテストを書く** `tests/pose/test_feet_annotation.py`
+- [x] **Step 1: 失敗するテストを書く** `tests/pose/test_feet_annotation.py`
 
 ```python
 def test_round_trip_keeps_players_and_contact() -> None: ...
@@ -74,26 +74,26 @@ def test_two_players_whose_feet_are_3_px_apart_are_accepted() -> None: ...
 def test_preview_marks_every_contact_point(tmp_path: Path) -> None: ...
 ```
 
-- [ ] **Step 2: 実行して失敗を確認**
+- [x] **Step 2: 実行して失敗を確認**
 
 Run: `uv run pytest tests/pose/test_feet_annotation.py -q`
 Expected: FAIL（`No module named 'tennis_analytics.pose'`）
 
-- [ ] **Step 3: `src/tennis_analytics/pose/feet_annotation.py` を実装する**
+- [x] **Step 3: `src/tennis_analytics/pose/feet_annotation.py` を実装する**
 
 検証は `_validate(ann)` に集約し、`save` は `_validate` → JSON 書き出し（`ensure_ascii=False`, `indent=2`）→ 必要なら `preview` に接地点クロマと `label` を描いて `preview_path` へ PNG、の順。読み込み時は欠落キー・型・範囲を同じ `_validate` と `_player_from_json` で通す。
 
-- [ ] **Step 4: 実行して成功を確認**
+- [x] **Step 4: 実行して成功を確認**
 
 Run: `uv run pytest tests/pose/test_feet_annotation.py -q`
 Expected: PASS
 
-- [ ] **Step 5: ruff と全体**
+- [x] **Step 5: ruff と全体**
 
 Run: `uv run ruff check . && uv run pytest -q`
 Expected: クリーン、既存183件も含め全件 PASS
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add src/tennis_analytics/pose tests/pose
@@ -131,7 +131,7 @@ git commit -m "feat(pose): add foot contact ground truth reader and writer"
 --write-frame           指定時、対象フレームを --frame-dir に PNG で出して終了する
 ```
 
-- [ ] **Step 1: 失敗するテストを書く** `tests/pose/test_shot_calibration.py`
+- [x] **Step 1: 失敗するテストを書く** `tests/pose/test_shot_calibration.py`
 
 ```python
 def test_shot_at_returns_the_containing_static_shot(tmp_path: Path) -> None: ...
@@ -141,16 +141,16 @@ def test_cached_shot_calibration_writes_then_reuses_the_file(tmp_path: Path, mon
 
 `test_cached_shot_calibration_...` は `monkeypatch` で `calibrate_shot` を偽 `Calibration` に置き換え、呼び出し回数が1回になること（2回目呼び出しで偽関数が呼ばれないこと）でキャッシュを証明する。
 
-- [ ] **Step 2: 実行して失敗を確認**
+- [x] **Step 2: 実行して失敗を確認**
 
 Run: `uv run pytest tests/pose/test_shot_calibration.py -q`
 Expected: FAIL（`shot_at` が無い）
 
-- [ ] **Step 3: `shot_at` と `cached_shot_calibration` を実装**
+- [x] **Step 3: `shot_at` と `cached_shot_calibration` を実装**
 
 `shot_at` は `detect_static_shots`（既定の `step_s` を `step_s` 引数で渡す）で走査し、`shot.start_s <= t_s <= shot.end_s` を返す。走査結果が重い場合は上記の shots JSON キャッシュを使う。
 
-- [ ] **Step 4: 失敗するテストを書く** `tests/test_annotate_feet_script.py`
+- [x] **Step 4: 失敗するテストを書く** `tests/test_annotate_feet_script.py`
 
 `tests/fixtures/` に静的な合成コート動画（60fps・120フレーム、Task 8 のヘルパーを先に作って共通化してよい）を置くヘルパーを使い、`subprocess` で実行する。
 
@@ -161,14 +161,14 @@ def test_script_marks_out_of_frame_and_one_foot_labels(tmp_path: Path) -> None: 
 def test_write_frame_flag_only_exports_the_png(tmp_path: Path) -> None: ...
 ```
 
-- [ ] **Step 5: 実行して失敗を確認 → `scripts/annotate_feet.py` を実装 → 成功を確認**
+- [x] **Step 5: 実行して失敗を確認 → `scripts/annotate_feet.py` を実装 → 成功を確認**
 
 Run: `uv run pytest tests/test_annotate_feet_script.py -q`
 Expected: 実装前は FAIL、実装後は PASS
 
 実装の要点: `probe` で解像度と fps を取り、`shot_at` が `None` なら `raise SystemExit("no static shot contains ...")`。`calibrate_shot` 経由の `confidence != "high"` は**警告を出して続行**する（人が選んだフレームの取り直しを軽くするため。合否判定で Task 9 が除外する）。`frame_index` は `round(time × fps)`。`contact_px` は `contact_from_feet`。
 
-- [ ] **Step 6: ruff と全体 → Commit**
+- [x] **Step 6: ruff と全体 → Commit**
 
 ```bash
 uv run ruff check . && uv run pytest -q
@@ -188,22 +188,22 @@ git commit -m "feat(pose): add foot annotation writer with shot gate"
 - Consumes: Task 2 の `scripts/annotate_feet.py`、`load_feet_annotation`
 - Produces: 人が 20 フレーム分の正解を付けるための手順。後続タスクは `datasets/annotations/feet/*.json` がこの手順で生成される前提で書く。
 
-- [ ] **Step 1: 手順書を書く**
+- [x] **Step 1: 手順書を書く**
 
 `docs/annotation-guide.md` と同じ体裁で、次を含む: 接地位置の定義（**2足の靴底の接地点の中点**。片足のみ視認ならその足）／ピックは左足→右足の順、片足なら Enter で1点確定／`f` 画面外、`o` 片足のみ、`u` 1人戻る、`q` 中止／`--write-frame` で PNG を出す命令、GUI なしの環境なので 4隅と同じ使い捨て GUI 環境（`uv run --no-project --with numpy --with opencv-python`）でピックする、得られた座標列を `--points` に貼る、`--preview` で4人分の印を目視確認する、`load_feet_annotation` で読み戻して確認する。使い捨てのピック用スニペットは手順書に埋め込み、リポジトリには置かない（4隅の手順と同じ扱い）。
 
-- [ ] **Step 2: フレーム選びの条件を書き、候補時刻を出す**
+- [x] **Step 2: フレーム選びの条件を書き、候補時刻を出す**
 
 手順書に明記する条件: **`high` の静止ショットの中**／4人全員が頭頂から靴底まで画面内、放送用オーバーレイ（`sample1` の左上スコアボード等）に1pxも重ならない／影が靴底と繋がって見えてよい（影判定の実力は Task 14 で見える）。`sample2` は安定ショットが 72.5〜91.0 s と 393.5〜400.5 s、`sample1` は動画全域の1ショット。10フレームは派生版のコストを抑えるため短い窓に固めて選ぶ。候補時刻表を `results/s2/frame-candidates.md` に出す（git 管理外）。
 
-- [ ] **Step 3: 手順書どおりの乾式確認**
+- [x] **Step 3: 手順書どおりの乾式確認**
 
 `sample2` の shot00 内で1時刻を選び、`--write-frame` → 適当な座標8点 → `--preview` → `load_feet_annotation` の読み戻しまで、`--out results/s2/guide-check/` で通す（`datasets/annotations/feet/` には書かない）。
 
 Run: `uv run python scripts/annotate_feet.py --video datasets/samples/sample2-wide-2160p60.mp4 --time 80.0 --write-frame --frame-dir results/s2/guide-check`
 Expected: PNG が1枚出て、`shape` が `(2160, 3840, 3)` と表示される
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add docs/annotation-guide.md docs/annotation-guide-feet.md
@@ -228,7 +228,7 @@ git commit -m "docs(s2): add foot contact annotation guide"
   - `to_court_meters(cal: Calibration, pts_px: np.ndarray) -> np.ndarray`
   - `to_image_pixels(cal: Calibration, pts_m: np.ndarray) -> np.ndarray`
 
-- [ ] **Step 1: 失敗するテストを書く** `tests/court/test_project.py`
+- [x] **Step 1: 失敗するテストを書く** `tests/court/test_project.py`
 
 ```python
 def test_round_trip_through_project_recovers_court_points() -> None: ...   # k1 != 0 で 1e-6 m 以内
@@ -240,16 +240,16 @@ def test_only_project_calls_the_bare_conversion_functions() -> None:
     # court パッケージ内と court/project.py のだけに限定されていることを assert する
 ```
 
-- [ ] **Step 2: 実行して失敗を確認**
+- [x] **Step 2: 実行して失敗を確認**
 
 Run: `uv run pytest tests/court/test_project.py -q`
 Expected: FAIL（`No module named 'tennis_analytics.court.project'`）
 
-- [ ] **Step 3: 実装**
+- [x] **Step 3: 実装**
 
 `to_court_meters` は `image_to_court(cal.H, pts, k1=cal.k1, image_shape=cal.image_shape)` の薄いラッパー、`to_image_pixels` は逆方向。座標入力 `(N, 2)` を受け、1点 `(2,)` は内部で `(1, 2)` に直して `(2,)` で返す。
 
-- [ ] **Step 4: 実行して成功を確認 → ruff → Commit**
+- [x] **Step 4: 実行して成功を確認 → ruff → Commit**
 
 ```bash
 uv run pytest tests/court/test_project.py -q && uv run ruff check .
@@ -277,7 +277,7 @@ git commit -m "feat(court): funnel court-pixel conversions through one projectio
   - `available_backends() -> tuple[str, ...]`
   - `with_court_position(obs: PersonObservation, cal: Calibration) -> PersonObservation`（`contact_px` が `None` なら `contact_m = None` のまま同じオブジェクトを返す）
 
-- [ ] **Step 1: 失敗するテストを書く** `tests/detect/test_base.py`
+- [x] **Step 1: 失敗するテストを書く** `tests/detect/test_base.py`
 
 ```python
 def test_registered_backend_is_returned_by_name() -> None: ...
@@ -286,12 +286,12 @@ def test_with_court_position_fills_contact_m() -> None: ...
 def test_with_court_position_keeps_none_contact() -> None: ...
 ```
 
-- [ ] **Step 2: 実行して失敗を確認 → Step 3: 実装 → Step 4: 成功を確認**
+- [x] **Step 2: 実行して失敗を確認 → Step 3: 実装 → Step 4: 成功を確認**
 
 Run: `uv run pytest tests/detect/test_base.py -q`
 Expected: 実装前 FAIL、実装後 PASS
 
-- [ ] **Step 5: ruff → Commit**
+- [x] **Step 5: ruff → Commit**
 
 ```bash
 uv run ruff check . && uv run pytest -q
@@ -314,7 +314,7 @@ git commit -m "feat(detect): add person observation contract and backend registr
   - `@dataclass(frozen=True) class ContactEstimate: px: tuple[float, float] | None; conf: float; reason: str`（`reason` は `"ok"` / `"no_feet_visible"` / `"in_shadow"` / `"off_frame"`）
   - `estimate_contact(image_bgr: np.ndarray, ankles_px: Sequence[tuple[float, float]], person_bottom_px: float) -> ContactEstimate`
 
-- [ ] **Step 1: 失敗するテストを書く** `tests/pose/test_contact.py`
+- [x] **Step 1: 失敗するテストを書く** `tests/pose/test_contact.py`
 
 合成フレーム（コートを均一な青、影を一様な暗い細長領域として描く）で検証する。
 
@@ -330,16 +330,16 @@ def test_contact_below_the_image_edge_is_reported_off_frame() -> None: ...
 def test_confidence_is_zero_when_px_is_none() -> None: ...
 ```
 
-- [ ] **Step 2: 実行して失敗を確認**
+- [x] **Step 2: 実行して失敗を確認**
 
 Run: `uv run pytest tests/pose/test_contact.py -q`
 Expected: FAIL
 
-- [ ] **Step 3: 実装**
+- [x] **Step 3: 実装**
 
 候補点は足首（複数なら中点）から `person_bottom_px` まで縦に下ろした点。影の判定は、候補点付近のパッチ輝度と、その上下左右のコート面輝度の比が既定の暗さ比（`SHADOW_DARKNESS_RATIO = 0.6`）を下回り、かつ暗い連結成分が縦長（高さ/幅 ≥ 3）で人物側端まで続いている場合 `in_shadow`。数値はテストの合成画像で決める（実装者が動かしてよいが、テストを緩めて通すことは禁止）。
 
-- [ ] **Step 4: 実行して成功を確認 → ruff → Commit**
+- [x] **Step 4: 実行して成功を確認 → ruff → Commit**
 
 ```bash
 uv run pytest tests/pose/test_contact.py -q && uv run ruff check .
@@ -376,7 +376,7 @@ git commit -m "feat(pose): estimate ground contact point with shadow rejection"
 - `in_denominator` は `fully_in_frame` の人だけ `True`。検出率の分母はこれ。
 - どの正解にも採用されなかった候補は `unmatched_on_court`、コート外は `unmatched_off_court`。
 
-- [ ] **Step 1: 失敗するテストを書く** `tests/pose/test_evaluate.py`
+- [x] **Step 1: 失敗するテストを書く** `tests/pose/test_evaluate.py`
 
 ```python
 def test_error_is_the_metric_distance_between_truth_and_output() -> None: ...   # 0.5 m 一致の例
@@ -390,12 +390,12 @@ def test_p90_uses_the_agreed_percentile_of_the_error_list() -> None: ...        
 def test_passes_requires_all_three_thresholds_for_one_video() -> None: ...
 ```
 
-- [ ] **Step 2: 実行して失敗を確認 → Step 3: 実装 → Step 4: 成功を確認**
+- [x] **Step 2: 実行して失敗を確認 → Step 3: 実装 → Step 4: 成功を確認**
 
 Run: `uv run pytest tests/pose/test_evaluate.py -q`
 Expected: 実装前 FAIL、実装後 PASS
 
-- [ ] **Step 5: ruff → Commit**
+- [x] **Step 5: ruff → Commit**
 
 ```bash
 uv run ruff check . && uv run pytest -q
@@ -421,7 +421,7 @@ git commit -m "feat(pose): add player measurement matching and acceptance metric
 
 `cv2.VideoWriter_fourcc(*"mp4v")` を使い、`probe(input).fps / keep_every` を `VideoWriter` の fps に渡す。音源は扱わない。`--start-s` / `--end-s` で窓を絞れるようにする（設計 §4 の派生コスト抑制）。
 
-- [ ] **Step 1: 失敗するテストを書く** `tests/test_make_30fps_script.py`
+- [x] **Step 1: 失敗するテストを書く** `tests/test_make_30fps_script.py`
 
 `tests/fixtures/synthetic_video.py` に `write_static_video(path: Path, *, fps: float, frames: int, marker_offset: int = 0) -> None`（縦縞の位置をフレーム番号に比例させた合成フレームを `mp4v` で書く）を用意し、それを使う。
 
@@ -434,12 +434,12 @@ def test_window_flags_limit_the_written_range(tmp_path: Path) -> None: ...
 def test_keep_every_other_than_two_is_applied(tmp_path: Path) -> None: ...
 ```
 
-- [ ] **Step 2: 実行して失敗を確認 → Step 3: `src/tennis_analytics/io/thinning.py` と `scripts/make_30fps.py` を実装 → Step 4: 成功を確認**
+- [x] **Step 2: 実行して失敗を確認 → Step 3: `src/tennis_analytics/io/thinning.py` と `scripts/make_30fps.py` を実装 → Step 4: 成功を確認**
 
 Run: `uv run pytest tests/test_make_30fps_script.py -q`
 Expected: 実装前 FAIL、実装後 PASS
 
-- [ ] **Step 5: ruff → Commit**
+- [x] **Step 5: ruff → Commit**
 
 ```bash
 uv run ruff check . && uv run pytest -q
@@ -472,7 +472,7 @@ git commit -m "feat(io): add frame-thinned video writer for 30fps checks"
 
 出力は `<out>/<video stem>/` に `detections.csv`（列: `t, backend, det_index, x0, y0, x1, y1, contact_u, contact_v, x_m, y_m, confidence, contact_conf`）、`metrics.json`（`VideoSummary` を dict にしたもの、`--timing` があれば `timing` と `backend_stats` も）、オーバレイ PNG（コートの重ね描き＋観測の bbox・接地点・`label` 正解印）。合否が基準外なら終了コード 1。
 
-- [ ] **Step 1: 失敗するテストを書く** `tests/test_evaluate_players_script.py`
+- [x] **Step 1: 失敗するテストを書く** `tests/test_evaluate_players_script.py`
 
 `tests/fixtures/s2_stub_backend.py` に `register_backend("stub", StubBackend)` を実行するモジュールを用意する（`StubBackend.detect` は、環境変数 `S2_STUB_PLAN` に指定した JSON で観測リストを時系列ごと返す。GPU 不要）。合成動画＋合成 `FeetAnnotation`（`--annotations` は一時ディレクトリ）で `subprocess` 実行する。
 
@@ -486,14 +486,14 @@ def test_backend_module_flag_registers_an_extra_backend(tmp_path: Path) -> None:
 def test_timing_flag_adds_speed_and_backend_stats(tmp_path: Path) -> None: ...
 ```
 
-- [ ] **Step 2: 実行して失敗を確認 → Step 3: 実装 → Step 4: 成功を確認**
+- [x] **Step 2: 実行して失敗を確認 → Step 3: 実装 → Step 4: 成功を確認**
 
 Run: `uv run pytest tests/test_evaluate_players_script.py -q`
 Expected: 実装前 FAIL、実装後 PASS
 
 実装の要点: 正解を `frame_time_s` 順に並べ、`shot_at` で_shot_を引き当て、`cached_shot_calibration` の `confidence != "high"` は観測を通さず `skipped` に記録。`get_backend` の `detect` は 1フレームずつ呼び、`with_court_position(obs, cal)` で `contact_m` を埋めてから `match_frames` へ渡す。`--backend-module` は `importlib.import_module` で読み、登録副作用を待つ。
 
-- [ ] **Step 5: ruff と全体 → Commit**
+- [x] **Step 5: ruff と全体 → Commit**
 
 ```bash
 uv run ruff check . && uv run pytest -q
@@ -517,7 +517,7 @@ git commit -m "feat(eval): add player detection acceptance evaluator"
 - Consumes: Task 5 `PersonObservation` / `register_backend`、Task 6 `estimate_contact`、Task 9 の CLI
 - Produces: `register_backend("ultralytics", ...)` を登録するモジュール `spikes.s2_a.ultralytics_backend`（`PYTHONPATH=.` で import できる位置に置く）と、`results/s2/spike-a/<video stem>/` の検査出力
 
-- [ ] **Step 1: 隔離環境を作る**（プロジェクト環境には torch を入れない）
+- [x] **Step 1: 隔離環境を作る**（プロジェクト環境には torch を入れない）
 
 ```bash
 mkdir -p spikes/s2_a && uv venv spikes/s2_a/.venv
@@ -526,7 +526,7 @@ uv pip install --python spikes/s2_a/.venv/bin/python -e . ultralytics "torch>=2.
 
 Expected: `spikes/s2_a/.venv/bin/python -c "import ultralytics, tennis_analytics"` が成功する。依存衝突（`opencv-python` と `opencv-python-headless`）で止まったら、`--override` ではなく `uv pip install --no-deps` と必要パッケージの明示指定で解決する。
 
-- [ ] **Step 2: バックエンドを作る**
+- [x] **Step 2: バックエンドを作る**
 
 `UltralyticsBackend`（`name = "ultralytics"`）は `YOLO(<重み>)` を `imgsz=1280` で呼び、COCO 17点を `key_px` / `key_conf` へ写し、人物マスクは `model(..., ret_masks=True)` が無ければ bbox 下端＋`estimate_contact` で代用する。`stats()` は `torch.cuda.max_memory_allocated()` を MB に換えた `{"peak_gpu_mb": ...}` を返す。GPU は `torch.cuda.set_per_process_memory_fraction` で**上限 3 GB** を確保し、`torch.cuda.OutOfMemoryError` を捕まえて CPU に落ち、その旨を `stats()["device"]` に出す。重みは `weights/` に置く。
 
@@ -563,11 +563,11 @@ Task 10 と同じ形のプロブ。設計 §5-B の取り決め（公式配布�
 - Create: `spikes/s2_b/__init__.py`、`spikes/s2_b/<backend>_backend.py`
 - Create: `spikes/s2_b/SOURCES.md`（ダウンロード元 URL と SHA256）
 
-- [ ] **Step 1: 重みを確定する（半日箱の開始）**
+- [x] **Step 1: 重みを確定する（半日箱の開始）**
 
 第一候補は MoveNet MultiPose Thunder（検出ボックス＋17点、Apache-2.0）。公式配布のアーティファクトのみを使い、`SOURCES.md` に URL と SHA256 を記録する。公式に非 torch 実行のアーティファクトが無く、MMPose `.pth` からの変換が必要な場合、変換は `uv run --no-project --with ...` の使い捨て環境で行い、**半日を超えたら打ち切って「B案は公式の非 torch アーティファクトが無いため比較不能」を比較表に書く**。
 
-- [ ] **Step 2: バックエンドを実装**（`register_backend("torchfree", ...)`）
+- [x] **Step 2: バックエンドを実装**（`register_backend("torchfree", ...)`）
 
 前処理（リサイズ／正規化）と後処理（NMS、キーポイント復号）を自前で書く。`PersonObservation` への写像と接地点は Task 6 を共通利用する。`stats()` はプロセス RSS MB と推論1件の中央値秒を返す。
 
