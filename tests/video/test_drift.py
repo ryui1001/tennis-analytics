@@ -7,12 +7,15 @@ pass by actually recovering the motion it was shown.
 """
 
 import math
+from pathlib import Path
 
 import cv2
 import numpy as np
 import pytest
 
+from tennis_analytics.video import drift
 from tennis_analytics.video.drift import estimate_drift
+from tennis_analytics.video.shots import Shot
 
 
 def _noise(size: tuple[int, int], seed: int = 7) -> np.ndarray:
@@ -98,3 +101,75 @@ def test_estimate_drift_rejects_motion_beyond_cap() -> None:
 
     with pytest.raises(ValueError):
         estimate_drift(anchor, moved)
+
+
+VIDEO = Path("/nonexistent/sample.mp4")
+SHOT = Shot(start_s=0.0, end_s=2.0, duration_s=2.0, stability_score=1.0)
+
+
+def _patch_track(
+    monkeypatch: pytest.MonkeyPatch, shifts: list[float | None]
+) -> dict[str, list[float]]:
+    """Drive the decoding and estimation seams with an explicit shift series.
+
+    The fake frames carry their grid index as brightness, exactly as the shot
+    detector's fake does, and ``None`` makes the fake estimator raise - so
+    each test drives one point of the track into each branch.
+    """
+    calls: dict[str, list[float]] = {"anchor_t": []}
+
+    def fake_frame_at(path, t_s):
+        calls["anchor_t"].append(t_s)
+        return np.full((8, 8, 3), 99, np.uint8)
+
+    def fake_window(path, *, start_s, stop_s, step_s):
+        for k, shift in enumerate(shifts):
+            yield k * step_s, np.full((8, 8, 3), k % 256, np.uint8)
+
+    def fake_estimate(anchor_frame, frame):
+        k = int(frame[0, 0, 0])
+        shift = shifts[k]
+        if shift is None:
+            raise ValueError("not enough trackable features to estimate drift")
+        return _similarity(0.0, 1.0, shift, 0.0)
+
+    monkeypatch.setattr(drift, "frame_at", fake_frame_at)
+    monkeypatch.setattr(drift, "iter_frames_window", fake_window)
+    monkeypatch.setattr(drift, "estimate_drift", fake_estimate)
+    return calls
+
+
+def test_track_covers_grid_and_anchors_at_midpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _patch_track(monkeypatch, [0.0, 1.0, 90.0, None, 0.0])
+
+    samples = drift.measure_drift_track(VIDEO, SHOT, step_s=0.5)
+
+    assert [sample.t_s for sample in samples] == pytest.approx([0.0, 0.5, 1.0, 1.5, 2.0])
+    assert all(isinstance(sample, drift.DriftSample) for sample in samples)
+    assert calls["anchor_t"] == [1.0]
+
+
+def test_track_marks_failures_as_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_track(monkeypatch, [0.0, 1.0, 90.0, None, 0.0])
+
+    samples = drift.measure_drift_track(VIDEO, SHOT, step_s=0.5)
+
+    failed = samples[3]
+    assert failed.ok is False
+    assert failed.matrix == pytest.approx(np.eye(3))
+
+
+def test_track_flags_outlier_samples(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_track(monkeypatch, [0.0, 1.0, 90.0, None, 0.0])
+
+    samples = drift.measure_drift_track(VIDEO, SHOT, step_s=0.5)
+
+    assert [sample.ok for sample in samples] == [True, True, False, False, True]
+
+
+def test_explicit_anchor_time_is_used(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _patch_track(monkeypatch, [0.0, 1.0, 90.0, None, 0.0])
+
+    drift.measure_drift_track(VIDEO, SHOT, anchor_t=0.5, step_s=0.5)
+
+    assert calls["anchor_t"] == [0.5]
