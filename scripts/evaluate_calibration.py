@@ -129,7 +129,7 @@ def run_shot_mode(args: argparse.Namespace) -> None:
     ``high`` verdict counts as a success (B1). A run with no shots found, or
     with the high rate under the acceptance bar, exits 1.
     """
-    shots = detect_static_shots(args.video)
+    shots = detect_static_shots(args.video, workers=args.workers)
     info = probe(args.video)
     args.out.mkdir(parents=True, exist_ok=True)
 
