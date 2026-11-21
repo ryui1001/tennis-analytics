@@ -187,3 +187,40 @@ def test_timing_flag_adds_speed_and_backend_stats(tmp_path: Path) -> None:
     assert metrics["timing"]["frames"] == 4
     assert metrics["timing"]["median_latency_ms"] > 0.0
     assert metrics["backend_stats"] == {"peak_gpu_mb": 0.0}
+
+
+def _foreign_annotation(annotations: Path, name: str) -> None:
+    ann = FeetAnnotation(
+        video=name,
+        frame_time_s=1.5,
+        frame_index=round(1.5 * FPS),
+        image_shape=(480, 640),
+        shot_start_s=0.0,
+        shot_end_s=8.0,
+        players=(_player("1", 300.0, 300.0), _player("2", 400.0, 400.0)),
+    )
+    save_feet_annotation(ann, annotations / f"{Path(name).stem}_t1.5.json")
+
+
+def test_annotations_for_other_videos_are_ignored(tmp_path: Path) -> None:
+    # both videos' ground truth shares one directory; each run must filter
+    # by the --video name instead of refusing the whole directory.
+    video, annotations, cache = _prepare(tmp_path)
+    _foreign_annotation(annotations, "other-clip-60p.mp4")
+    out = tmp_path / "out"
+    proc = _run(video, annotations, out, cache, _perfect_plan())
+    assert proc.returncode == 0, proc.stderr
+    metrics = json.loads((out / video.stem / "metrics.json").read_text())
+    assert metrics["video"] == video.name
+    assert metrics["n_annotated"] == 6  # the two foreign players are not counted
+
+
+def test_directory_with_only_foreign_annotations_exits(tmp_path: Path) -> None:
+    video, annotations, cache = _prepare(tmp_path)
+    for path in annotations.glob("*.json"):
+        path.unlink()
+    _foreign_annotation(annotations, "other-clip-60p.mp4")
+    out = tmp_path / "out"
+    proc = _run(video, annotations, out, cache, _perfect_plan())
+    assert proc.returncode != 0
+    assert "belong" in proc.stdout + proc.stderr

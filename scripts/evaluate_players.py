@@ -121,7 +121,15 @@ def main(argv: list[str] | None = None) -> int:
     annotation_paths = sorted(args.annotations.glob("*.json"))
     if not annotation_paths:
         raise SystemExit(f"no annotation JSONs under {args.annotations}")
-    annotations = [load_feet_annotation(path) for path in annotation_paths]
+    all_annotations = [load_feet_annotation(path) for path in annotation_paths]
+    # One directory holds every video's ground truth; each run evaluates one
+    # video and ignores the rest (the acceptance loop passes the same dir).
+    annotations = [a for a in all_annotations if a.video == video.name]
+    if not annotations:
+        raise SystemExit(f"no annotations under {args.annotations} belong to {video.name}")
+    ignored = len(all_annotations) - len(annotations)
+    if ignored:
+        print(f"ignoring {ignored} annotation(s) that belong to other videos")
 
     result_dir = args.out / video.stem
     result_dir.mkdir(parents=True, exist_ok=True)
@@ -132,11 +140,6 @@ def main(argv: list[str] | None = None) -> int:
     kept: list[FeetAnnotation] = []
     csv_rows: list[str] = []
     for ann in sorted(annotations, key=lambda a: a.frame_time_s):
-        if ann.video != video.name:
-            raise SystemExit(
-                f"annotation {ann.video} t={ann.frame_time_s} belongs to another video "
-                f"than {video.name}"
-            )
         t_s = ann.frame_time_s
         shot = shot_at(video, t_s, cache_dir=args.cache_dir)
         if shot is None:
