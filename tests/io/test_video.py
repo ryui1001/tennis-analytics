@@ -2,7 +2,13 @@ import cv2
 import numpy as np
 import pytest
 
-from tennis_analytics.io.video import export_frames, frame_at, iter_frames, probe
+from tennis_analytics.io.video import (
+    export_frames,
+    frame_at,
+    iter_frames,
+    iter_frames_window,
+    probe,
+)
 
 
 def _make_video(path, frames: int = 30, fps: float = 10.0) -> None:
@@ -59,3 +65,36 @@ def test_export_frames_writes_pngs_and_manifest(tmp_path) -> None:
     assert (out / "frame_000001.png").is_file()
     assert (out / "frames.json").is_file()
     assert entries[1]["t"] == 1.0
+
+
+def test_iter_frames_window_yields_grid_times(tmp_path) -> None:
+    path = tmp_path / "clip.mp4"
+    _make_video(path)
+    samples = [t for t, _ in iter_frames_window(path, start_s=1.0, stop_s=1.75, step_s=0.5)]
+    assert samples == [1.0, 1.5]
+
+
+def test_iter_frames_window_picks_first_frame_at_or_after_target(tmp_path) -> None:
+    path = tmp_path / "clip.mp4"
+    _make_video(path)
+    # Grid 1.25 s picks frame 13 (frame time 1.3 s); mp4v decodes flat-gray
+    # frames off by ~2.7 while neighbouring frames differ by ~8.
+    samples = list(iter_frames_window(path, start_s=1.25, stop_s=1.25, step_s=0.25))
+    assert [t for t, _ in samples] == [1.25]
+    assert abs(float(samples[0][1].mean()) - float((13 * 8) % 256)) < 5.0
+
+
+def test_iter_frames_window_stops_when_frames_run_out(tmp_path) -> None:
+    path = tmp_path / "clip.mp4"
+    _make_video(path)
+    samples = [t for t, _ in iter_frames_window(path, start_s=2.5, stop_s=10.0, step_s=0.5)]
+    assert samples == [2.5]  # the clip ends at 3.0 s (last index 29)
+
+
+def test_iter_frames_window_rejects_bad_window(tmp_path) -> None:
+    path = tmp_path / "clip.mp4"
+    _make_video(path)
+    with pytest.raises(ValueError):
+        list(iter_frames_window(path, start_s=-0.5, stop_s=1.0, step_s=0.5))
+    with pytest.raises(ValueError):
+        list(iter_frames_window(path, start_s=2.0, stop_s=1.0, step_s=0.5))

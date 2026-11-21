@@ -1,6 +1,7 @@
 """Video reading, seeking and frame export."""
 
 import json
+import math
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -70,6 +71,36 @@ def iter_frames(path: Path, *, step_s: float) -> Iterator[tuple[float, np.ndarra
     while timestamp < info.duration_s - 1e-9:
         yield timestamp, frame_at(path, timestamp)
         timestamp += step_s
+
+
+def iter_frames_window(
+    path: Path, *, start_s: float, stop_s: float, step_s: float
+) -> Iterator[tuple[float, np.ndarray]]:
+    """Yield frames sequentially at grid timestamps within the window."""
+    if start_s < 0.0 or stop_s < start_s:
+        raise ValueError("invalid time window")
+    if step_s <= 0.0:
+        raise ValueError("step_s must be positive")
+    info = probe(path)
+    k_min = math.ceil((start_s - 1e-9) / step_s)
+    k_max = math.floor((stop_s + 1e-9) / step_s)
+    capture = _open(path)
+    try:
+        capture.set(cv2.CAP_PROP_POS_MSEC, start_s * 1000.0)
+        k = k_min
+        while k <= k_max:
+            timestamp = capture.get(cv2.CAP_PROP_POS_FRAMES) / info.fps
+            if not capture.grab():
+                return
+            target = k * step_s
+            if timestamp >= target - 1e-6:
+                ok, frame = capture.retrieve()
+                if not ok:
+                    return
+                yield target, frame
+                k += 1
+    finally:
+        capture.release()
 
 
 def export_frames(
