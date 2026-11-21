@@ -19,6 +19,7 @@ from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
+import cv2
 import numpy as np
 
 from tennis_analytics.io.video import iter_frames_window, probe
@@ -31,6 +32,7 @@ MERGE_GAP_SAMPLES = 4
 """Gaps up to this many samples between calm runs are negligible."""
 
 MIN_PAIRS_PER_WINDOW = 30
+"""Smallest window, in sampled pairs, that is worth its own worker process."""
 
 
 @dataclass(frozen=True)
@@ -132,6 +134,10 @@ def measure_magnitudes(
 
 def _measure_window_task(task: tuple[Path, float, float, float]) -> tuple[list[float], list[float]]:
     """Unpack a picklable window task for a worker process."""
+    # Child-side hardening after fork: OpenCV's internal thread pools belong
+    # to the parent and are dead here; 0 keeps the child single-threaded,
+    # which is what the tiny 360p motion math wants anyway.
+    cv2.setNumThreads(0)
     path, start_s, stop_s, interval_s = task
     return measure_magnitudes(
         path, start_s=start_s, stop_s=stop_s, sample_interval_s=interval_s
@@ -153,6 +159,10 @@ def detect_static_shots(
     ``sample_interval_s`` seconds, treating an interval as stationary while
     the smoothed motion magnitude stays under
     ``motion_threshold``. Fewer than two samples yield no shots.
+
+    ``workers`` defaults to ``min(16, cpus)`` and splits the series into
+    windows of at least ``MIN_PAIRS_PER_WINDOW`` pairs, each measured in a
+    forked worker process; ``workers == 1`` runs in-process.
     """
     if sample_interval_s <= 0.0:
         raise ValueError("sample_interval_s must be positive")
@@ -186,8 +196,20 @@ def detect_static_shots(
              bounds[i + 1] * sample_interval_s, sample_interval_s)
             for i in range(window_count)
         ]
-        with ProcessPoolExecutor(max_workers=window_count, mp_context=mp.get_context("fork")) as pool:
-            windows = list(pool.map(_measure_window_task, tasks))
+        # fork + OpenCV: children inherit the parent's internal thread pools,
+        # which are dead in a fork, and per-child pools inflate use past the
+        # core count (~27 cores observed). Cap the parent at 0 around the pool
+        # so children inherit that; single-threaded is what the tiny 360p
+        # motion math wants anyway. Restore the parent's value afterwards.
+        parent_threads = cv2.getNumThreads()
+        cv2.setNumThreads(0)
+        try:
+            with ProcessPoolExecutor(
+                max_workers=window_count, mp_context=mp.get_context("fork")
+            ) as pool:
+                windows = list(pool.map(_measure_window_task, tasks))
+        finally:
+            cv2.setNumThreads(parent_threads)
         timestamps, magnitudes = windows[0]
         for window_timestamps, window_magnitudes in windows[1:]:
             timestamps.extend(window_timestamps[1:])

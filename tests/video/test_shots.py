@@ -224,6 +224,25 @@ def test_cut_on_window_boundary_stays_a_break(monkeypatch) -> None:
     assert [s.start_s for s in parallel] == pytest.approx([s.start_s for s in serial])
 
 
+def test_window_missing_one_magnitude_raises(monkeypatch) -> None:
+    # 120 pairs split into four windows of 30; the window starting at 15 s
+    # yields its last frame, so its series comes one magnitude short. The
+    # length guard must fail loudly instead of returning a silently shorter
+    # (and timestamp-shifted) series.
+    _patch_video(monkeypatch, [1.0] * 120)
+    full_window = shots.iter_frames_window
+
+    def short_window(path, *, start_s, stop_s, step_s):
+        frames = list(full_window(path, start_s=start_s, stop_s=stop_s, step_s=step_s))
+        if abs(start_s - 15.0) < 1e-9:
+            frames.pop()
+        yield from frames
+
+    monkeypatch.setattr(shots, "iter_frames_window", short_window)
+    with pytest.raises(RuntimeError, match="incomplete magnitude series"):
+        detect_static_shots(VIDEO, workers=4)
+
+
 def test_window_failure_propagates(monkeypatch) -> None:
     def broken_window(path, *, start_s, stop_s, step_s):
         raise ValueError("cannot decode window")

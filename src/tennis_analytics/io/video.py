@@ -76,7 +76,12 @@ def iter_frames(path: Path, *, step_s: float) -> Iterator[tuple[float, np.ndarra
 def iter_frames_window(
     path: Path, *, start_s: float, stop_s: float, step_s: float
 ) -> Iterator[tuple[float, np.ndarray]]:
-    """Yield frames sequentially at grid timestamps within the window."""
+    """Yield frames sequentially at grid timestamps within the window.
+
+    Each grid timestamp is served by the first decoded frame at or after it
+    (with a float-safe margin). When no frame falls between two consecutive
+    targets, that one decoded frame is yielded for several timestamps.
+    """
     if start_s < 0.0 or stop_s < start_s:
         raise ValueError("invalid time window")
     if step_s <= 0.0:
@@ -89,6 +94,9 @@ def iter_frames_window(
         capture.set(cv2.CAP_PROP_POS_MSEC, start_s * 1000.0)
         k = k_min
         while k <= k_max:
+            # The design prefers PTS timestamps; fixed-rig cameras run at a
+            # constant frame rate and the container fps is probed, so this is
+            # the same instant read through the frame index.
             timestamp = capture.get(cv2.CAP_PROP_POS_FRAMES) / info.fps
             if not capture.grab():
                 return

@@ -215,7 +215,12 @@ def main() -> None:
         help="timestamps drawn with the video-level calibration (nearest sampled frame each)",
     )
     parser.add_argument("--out", type=Path, default=Path("results/s1"))
-    parser.add_argument("--workers", type=int, default=None, help="worker processes (default: min(8, CPUs))")
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="worker processes (defaults: frame mode min(8, CPUs), shot mode min(16, CPUs))",
+    )
     parser.add_argument(
         "--mode",
         choices=["frame", "shot"],
