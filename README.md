@@ -29,6 +29,12 @@ uv run pytest
 以降のコマンドはすべて `uv run python scripts/...` のように `uv run` を接頭辞に
 付けて実行します。
 
+### 選手検出の重みファイル
+
+S2 の選手検出（`tennis_analytics.detect.yolo_pose`）には `weights/yolo11s.pt` と
+`weights/yolo11s-pose.pt` を使用します。未配置の場合は初回実行時に Ultralytics が
+自動で取得します（手動配置する場合は `weights/` 配下に置いてください）。
+
 ## ステータス
 
 S1のコート校正は実装済みですが、受入基準は未通過です。`STATUS.md`を参照してください。

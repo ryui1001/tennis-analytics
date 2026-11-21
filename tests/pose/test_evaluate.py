@@ -441,3 +441,34 @@ def test_summary_reports_the_error_sample_size() -> None:
     assert summary.n_scored == 2
     assert summary.n_errors == 1
     assert passes(_summary(n_errors=1))
+
+
+def test_overlapping_boxes_prefer_closer_foot_over_higher_confidence() -> None:
+    """A tall near-side bbox covering a far-side truth must not steal the match."""
+    far_truth = _truth("3", (100.0, 120.0))
+    far_obs = PersonObservation(
+        bbox_px=(85.0, 60.0, 115.0, 122.0),
+        key_px={},
+        key_conf={},
+        contact_px=(100.0, 121.0),
+        contact_m=(1.0, 10.0),
+        contact_conf=0.8,
+        confidence=0.45,
+        backend="stub",
+    )
+    near_obs = PersonObservation(
+        bbox_px=(70.0, 100.0, 130.0, 320.0),
+        key_px={},
+        key_conf={},
+        contact_px=(100.0, 315.0),
+        contact_m=(1.0, -5.0),
+        contact_conf=0.9,
+        confidence=0.92,
+        backend="stub",
+    )
+    annotation = _annotation(far_truth)
+    reports = match_frames([annotation], {1.0: [near_obs, far_obs]}, {1.0: _cal()})
+    (player,) = reports[0].players
+    assert player.detected
+    # Must match far_obs (truth_m=(1.0, 1.2) vs far_obs=(1.0, 10.0)), NOT near_obs (-5.0)
+    assert player.error_m == pytest.approx(8.8)

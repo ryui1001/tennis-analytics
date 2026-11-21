@@ -184,9 +184,20 @@ def _match_one(
     truths = {player.label: _truth_point(player, cal) for player in ann.players}
     for player in ann.players:
         matches = [obs for obs in candidates if _bbox_covers(obs, player.contact_px)]
-        # Ties in detection confidence fall through to the contact estimate,
-        # never to the order the backend happened to return.
-        best = max(matches, key=lambda obs: (obs.confidence, obs.contact_conf)) if matches else None
+        # Closest foot/contact wins so a tall near-side bbox cannot steal a
+        # far-side player's match; equal-distance ties fall through to confidence.
+        best = (
+            min(
+                matches,
+                key=lambda obs: (
+                    _foot_distance(obs, player.contact_px),
+                    -obs.confidence,
+                    -obs.contact_conf,
+                ),
+            )
+            if matches
+            else None
+        )
         chosen_for[player.label] = best
         if best is not None:
             chosen_count[id(best)] = chosen_count.get(id(best), 0) + 1
@@ -261,6 +272,13 @@ def _within_court(point_m: tuple[float, float]) -> bool:
         abs(point_m[0]) <= HALF_WIDTH_M + COURT_MARGIN_M
         and abs(point_m[1]) <= HALF_LENGTH_M + COURT_MARGIN_M
     )
+
+
+def _foot_distance(obs: PersonObservation, contact_px: tuple[float, float]) -> float:
+    if obs.contact_px is not None:
+        return math.dist(obs.contact_px, contact_px)
+    x0, _, x1, y1 = obs.bbox_px
+    return math.dist(((x0 + x1) / 2.0, y1), contact_px)
 
 
 def _bbox_covers(obs: PersonObservation, contact_px: tuple[float, float]) -> bool:

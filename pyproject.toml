@@ -2,7 +2,13 @@
 name = "tennis-analytics"
 version = "0.1.0"
 requires-python = ">=3.11"
-dependencies = ["numpy>=1.26", "opencv-python-headless>=4.9", "scipy>=1.13"]
+dependencies = [
+    "numpy>=1.26",
+    "opencv-python-headless>=4.9",
+    "scipy>=1.13",
+    "torch>=2.4",
+    "ultralytics>=8.3",
+]
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.6"]
