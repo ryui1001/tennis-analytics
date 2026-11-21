@@ -94,7 +94,13 @@ def _prepare(tmp_path: Path) -> tuple[Path, Path, Path]:
     return video, annotations, cache
 
 
-def _run(video: Path, annotations: Path, out: Path, cache: Path) -> subprocess.CompletedProcess:
+def _run(
+    video: Path,
+    annotations: Path,
+    out: Path,
+    cache: Path,
+    times: str = "",
+) -> subprocess.CompletedProcess:
     plan = [
         [
             {"bbox": [90.0, -10.0, 110.0, 110.0], "contact": [100.0, 100.0]},
@@ -107,29 +113,25 @@ def _run(video: Path, annotations: Path, out: Path, cache: Path) -> subprocess.C
         "S2_STUB_PLAN": json.dumps(plan),
         "PYTHONPATH": str(REPO_ROOT / "tests"),
     }
-    return subprocess.run(
-        [
-            sys.executable,
-            str(SCRIPT),
-            "--video",
-            str(video),
-            "--annotations",
-            str(annotations),
-            "--backend",
-            "stub",
-            "--backend-module",
-            STUB_MODULE,
-            "--out",
-            str(out),
-            "--cache-dir",
-            str(cache),
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-        env=env,
-        timeout=300,
-    )
+    argv = [
+        sys.executable,
+        str(SCRIPT),
+        "--video",
+        str(video),
+        "--annotations",
+        str(annotations),
+        "--backend",
+        "stub",
+        "--backend-module",
+        STUB_MODULE,
+        "--out",
+        str(out),
+        "--cache-dir",
+        str(cache),
+    ]
+    if times:
+        argv += ["--times", times]
+    return subprocess.run(argv, check=False, capture_output=True, text=True, env=env, timeout=300)
 
 
 def test_renders_one_true_size_png_per_annotation(tmp_path: Path) -> None:
@@ -147,3 +149,17 @@ def test_renders_one_true_size_png_per_annotation(tmp_path: Path) -> None:
         assert decoded is not None, path
         assert decoded.shape == (480, 640, 3)
     assert "rendered 3 frame" in proc.stdout
+
+
+def test_times_mode_renders_without_annotations(tmp_path: Path) -> None:
+    """`--times` draws un-annotated frames: no ground-truth layer is required."""
+    video, _annotations, cache = _prepare(tmp_path)
+    out = tmp_path / "unannotated"
+
+    proc = _run(video, tmp_path / "no-annotations-here", out, cache, times="1.5,2.5")
+
+    assert "Traceback" not in proc.stderr, proc.stderr
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    names = sorted(p.name for p in out.glob("*.png"))
+    assert names == ["clip-60p_t1.5.png", "clip-60p_t2.5.png"]
+    assert "rendered 2 frame" in proc.stdout

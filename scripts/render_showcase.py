@@ -196,11 +196,18 @@ def render_frame(
     frame: np.ndarray,
     cal: Calibration,
     observations: list[PersonObservation],
-    ann: FeetAnnotation,
+    ann: FeetAnnotation | None,
     measurements_by_label: dict[str, object],
     backend_name: str,
+    *,
+    video_name: str,
+    t_s: float,
 ) -> np.ndarray:
-    """Compose one showcase image (court + people + ground truth + header)."""
+    """Compose one showcase image (court + people + ground truth + header).
+
+    ``ann`` is ``None`` for un-annotated ``--times`` frames: no ground-truth
+    layer, and the legend says so instead of promising marks that are absent.
+    """
     canvas = frame.copy()
     scale = max(1.0, canvas.shape[1] / 1600.0)
     _draw_filled_court(canvas, cal, scale)
@@ -211,8 +218,9 @@ def render_frame(
         cv2.rectangle(canvas, (x0, y0), (x1, y1), (150, 150, 150), 1, cv2.LINE_AA)
     for index, obs in enumerate(players):
         _draw_person(canvas, obs, _PLAYER_COLOURS[index % len(_PLAYER_COLOURS)], scale)
-    _draw_ground_truth(canvas, ann, measurements_by_label, scale)
-    _text(canvas, f"{ann.video}  t={ann.frame_time_s:.1f} s", (14, round(46 * scale)), 1.1 * scale, _COLOUR_TEXT)
+    if ann is not None:
+        _draw_ground_truth(canvas, ann, measurements_by_label, scale)
+    _text(canvas, f"{video_name}  t={t_s:.1f} s", (14, round(46 * scale)), 1.1 * scale, _COLOUR_TEXT)
     _text(
         canvas,
         f"players {len(players)} (of {len(observations)} detections)"
@@ -222,14 +230,15 @@ def render_frame(
         0.95 * scale,
         _COLOUR_TEXT,
     )
-    _text(
-        canvas,
+    legend = (
         "court fill+lines: calibration  |  colour box & skeleton: player (court + 2 m)"
-        "  |  grey box: other detection  |  magenta x: human GT, (o)=outside scoring margin",
-        (14, round(122 * scale)),
-        0.85 * scale,
-        _COLOUR_TEXT,
+        "  |  grey box: other detection"
     )
+    if ann is not None:
+        legend += "  |  magenta x: human GT, (o)=outside scoring margin"
+    else:
+        legend += "  |  un-annotated frame (no GT)"
+    _text(canvas, legend, (14, round(122 * scale)), 0.85 * scale, _COLOUR_TEXT)
     return canvas
 
 
@@ -242,18 +251,22 @@ def run(args: argparse.Namespace) -> int:
         raise SystemExit(str(error)) from error
 
     video = args.video
-    annotations = [
-        load_feet_annotation(path)
-        for path in sorted(args.annotations.glob("*.json"))
-        if load_feet_annotation(path).video == video.name
-    ]
-    if not annotations:
-        raise SystemExit(f"no annotations under {args.annotations} belong to {video.name}")
+    if args.times:
+        stamps = [float(part) for part in args.times.split(",") if part.strip()]
+        jobs: list[tuple[float, FeetAnnotation | None]] = [(t_s, None) for t_s in stamps]
+    else:
+        annotations = [
+            load_feet_annotation(path)
+            for path in sorted(args.annotations.glob("*.json"))
+            if load_feet_annotation(path).video == video.name
+        ]
+        if not annotations:
+            raise SystemExit(f"no annotations under {args.annotations} belong to {video.name}")
+        jobs = [(ann.frame_time_s, ann) for ann in sorted(annotations, key=lambda a: a.frame_time_s)]
 
     args.out.mkdir(parents=True, exist_ok=True)
     rendered = 0
-    for ann in sorted(annotations, key=lambda a: a.frame_time_s):
-        t_s = ann.frame_time_s
+    for t_s, ann in jobs:
         cal = calibration_at(video, t_s, cache_dir=args.cache_dir)
         if cal is None:
             print(f"t={t_s:8.1f}  skip: no static shot contains it")
@@ -263,12 +276,24 @@ def run(args: argparse.Namespace) -> int:
             continue
         frame = frame_at(video, t_s)
         observations = [with_court_position(obs, cal) for obs in backend.detect(frame)]
-        report = match_frames([ann], {t_s: observations}, {t_s: cal}, run="showcase")[0]
-        by_label = {player.label: player for player in report.players}
-        canvas = render_frame(frame, cal, observations, ann, by_label, backend.name)
+        by_label: dict[str, object] = {}
+        errors: list[float] = []
+        if ann is not None:
+            report = match_frames([ann], {t_s: observations}, {t_s: cal}, run="showcase")[0]
+            by_label = {player.label: player for player in report.players}
+            errors = [p.error_m for p in report.players if p.error_m is not None]
+        canvas = render_frame(
+            frame,
+            cal,
+            observations,
+            ann,
+            by_label,
+            backend.name,
+            video_name=video.name,
+            t_s=t_s,
+        )
         path = args.out / f"{video.stem}_t{t_s:.1f}.png"
         cv2.imwrite(str(path), canvas)
-        errors = [p.error_m for p in report.players if p.error_m is not None]
         median = float(np.median(errors)) if errors else float("nan")
         print(
             f"t={t_s:8.1f}  players={sum(1 for o in observations if _is_player(o))}"
@@ -291,6 +316,11 @@ def main() -> None:
     )
     parser.add_argument("--out", type=Path, default=Path("results/s2/showcase"))
     parser.add_argument("--cache-dir", type=Path, default=Path("results/s2/shot_calibration"))
+    parser.add_argument(
+        "--times",
+        default="",
+        help="comma-separated seconds to render instead of the annotated frames (no GT layer)",
+    )
     args = parser.parse_args()
     sys.exit(run(args))
 
