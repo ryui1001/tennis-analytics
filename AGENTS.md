@@ -84,13 +84,13 @@ criteria are met is the implementer's decision.
 
 To prevent unnecessary token usage while maintaining high output quality:
 - **Parent Agent (Antigravity session)**:
-  - Role: Direction setting, requirement clarification, design decisions, supervision, test/code review, and human interaction.
-  - Model: Gemini Flash / Medium tier. High-tier models (Hydrogen, etc.) should only be used when deep architectural deliberation is explicitly requested, and must be switched back promptly.
+  - Role: Direction setting, architectural orchestration, requirement clarification, design decisions, supervision, test/code review, and human interaction.
+  - Model: Gemini Hydrogen (High-tier / Orchestrator). Leads high-level decisions, task drafting, monitoring, and quality assurance.
 - **Worker Subagent (Background / Local Qwen / OpenCode)**:
-  - Role: Routine implementation tasks, writing test-first code, executing test commands, running evaluation scripts, and organizing results.
+  - Role: Routine implementation tasks, writing test-first code, executing heavy test/evaluation commands, running benchmark scripts, and organizing raw results.
   - Tool / Environment: `opencode` CLI in the background, configured to run local Qwen (e.g. `strata/qwen3.8-flash-next-ud-iq4-xs-v31-mtp`) or local models, keeping token consumption minimal.
 - **Workflow**:
-  1. Parent drafts the specific task specification and requirements.
-  2. Worker agent (OpenCode / local Qwen) implements and verifies the task in the background.
-  3. Parent inspects git diff, test outputs, and review evidence before confirming completion to the human partner.
+  1. Parent (Hydrogen) deliberates and drafts the specific task specification and requirements.
+  2. Worker agent (OpenCode / local Qwen) executes and implements in the background.
+  3. Parent (Hydrogen) inspects git diff, verifies output, reviews code/evidence, and reports to the human partner.
 
