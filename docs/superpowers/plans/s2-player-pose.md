@@ -611,7 +611,7 @@ git commit -m "docs(s2): record the chosen detection backend from the spike comp
 - Consumes: Task 5 の契約（`PersonBackend`）、Task 6 の `estimate_contact`
 - Produces: `register_backend("<winner>", ...)` を import 副作用で登録する本線モジュール。`scripts/evaluate_players.py` は `--backend-module tennis_analytics.detect.<winner>` で読む（既定の import にはしない。既製の torch 系を毎回読み込まないため）
 
-- [ ] **Step 1: 失敗するテストを書く**（モデル本体は呼ばない）
+- [x] **Step 1: 失敗するテストを書く**（モデル本体は呼ばない）
 
 ```python
 def test_keypoints_map_to_coco_names_and_confidence() -> None: ...   # 偽の推論結果を受け取る
@@ -623,12 +623,12 @@ def test_gpu_memory_fraction_is_capped_before_inference(monkeypatch) -> None: ..
 
 推論部は `_run_inference(frame: np.ndarray) -> list[dict]` のように推論だけを切り出した薄い関数にし、テストは monkeypatch で偽結果を返す。GPU が無い環境でも `pytest` が通るようにする。
 
-- [ ] **Step 2: 実行して失敗を確認 → Step 3: 昇格実装＋依存追加 → Step 4: 成功を確認**
+- [x] **Step 2: 実行して失敗を確認 → Step 3: 昇格実装＋依存追加 → Step 4: 成功を確認**
 
 Run: `uv sync && uv run pytest -q`
 Expected: 新規テスト含め全件 PASS（`uv sync` で解決できない GPU 版 torch は `[tool.uv.sources]` / `[[tool.uv.index]]` で公式インデックスを指定して解決する。解決できなければ人間に報告し、`uv run --no-project` 運用にしない理由を添える）
 
-- [ ] **Step 5: ruff と全体 → Commit**
+- [x] **Step 5: ruff と全体 → Commit**
 
 ```bash
 uv run ruff check . && uv run pytest -q
@@ -645,7 +645,7 @@ git commit -m "feat(detect): promote the chosen person backend into the package"
 - Modify: `STATUS.md`（150行以内を保つ）
 - Modify: `docs/roadmap.md`（S2 の状態。合格なら「完了」、次の「次」は S3）
 
-- [ ] **Step 1: 正解フレームを含む窓で 30fps 派生版を作る**
+- [x] **Step 1: 正解フレームを含む窓で 30fps 派生版を作る**
 
 ```bash
 uv run python scripts/make_30fps.py --input datasets/samples/sample1-near-1080p60.mp4 \
@@ -653,7 +653,7 @@ uv run python scripts/make_30fps.py --input datasets/samples/sample1-near-1080p6
 ```
 Expected: 標準出力に書き出し枚数と fps。`frame_at` で窓内の1時刻を読み、元の偶数番号フレームと見かけが一致することを人が1枚確認する。
 
-- [ ] **Step 2: 4通り（動画2 × フレームレート2）で受入検査を回す**
+- [x] **Step 2: 4通り（動画2 × フレームレート2）で受入検査を回す**
 
 ```bash
 for v in sample1-near-1080p60 sample1-near-1080p30 sample2-wide-2160p60 sample2-wide-2160p30; do
@@ -663,11 +663,11 @@ done
 ```
 Expected: 各 `results/s2/final/<stem>/metrics.json`。`passes()` が False の組み合わせがあれば終了コード 1。
 
-- [ ] **Step 3: `results/s2/acceptance.md` に記録する**
+- [x] **Step 3: `results/s2/acceptance.md` に記録する**
 
 4通りそれぞれの `VideoSummary`（検出率、誤差の中央値・90pt、足首キーポイント取得率、測定人数、`skipped` の内訳）、コートの内/外の誤検出件数、`shared_count`、オーバレイ画像のパス、GPU/CPU の別とピーク占有、そして**基準を満たさなかった項目の実測値と推定原因**。基準の緩和は書かない。
 
-- [ ] **Step 4: `STATUS.md` と `docs/roadmap.md` を更新して Commit**
+- [x] **Step 4: `STATUS.md` と `docs/roadmap.md` を更新して Commit**
 
 ```bash
 git add STATUS.md docs/roadmap.md
