@@ -98,3 +98,15 @@ def test_iter_frames_window_rejects_bad_window(tmp_path) -> None:
         list(iter_frames_window(path, start_s=-0.5, stop_s=1.0, step_s=0.5))
     with pytest.raises(ValueError):
         list(iter_frames_window(path, start_s=2.0, stop_s=1.0, step_s=0.5))
+
+
+def test_iter_frames_window_shares_a_frame_between_close_targets(tmp_path) -> None:
+    path = tmp_path / "clip.mp4"
+    _make_video(path)
+    samples = list(iter_frames_window(path, start_s=0.0, stop_s=0.1, step_s=0.05))
+    assert [t for t, _ in samples] == [0.0, 0.05, 0.1]
+    means = [float(frame.mean()) for _, frame in samples]
+    assert means[1] == pytest.approx(means[2], abs=1e-9)
+    assert means == sorted(means)
+    # Encoded frame values pin the selected indices to [0, 1, 1].
+    assert means == pytest.approx([0.0, 8.0, 8.0], abs=5.0)

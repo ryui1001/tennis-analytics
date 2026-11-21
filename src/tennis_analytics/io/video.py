@@ -97,8 +97,9 @@ def iter_frames_window(
                 ok, frame = capture.retrieve()
                 if not ok:
                     return
-                yield target, frame
-                k += 1
+                while k <= k_max and timestamp >= k * step_s - 1e-6:
+                    yield k * step_s, frame
+                    k += 1
     finally:
         capture.release()
 
