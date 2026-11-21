@@ -55,17 +55,18 @@ def test_iter_frames_window_yields_grid_times(tmp_path) -> None:
 def test_iter_frames_window_picks_first_frame_at_or_after_target(tmp_path) -> None:
     path = tmp_path / "clip.mp4"
     _make_video(path)
-    # グリッド 1.25 s の初フレームは index 13（フレーム時刻 1.3 s）
+    # Grid 1.25 s picks frame 13 (frame time 1.3 s); mp4v decodes flat-gray
+    # frames off by ~2.7 while neighbouring frames differ by ~8.
     samples = list(iter_frames_window(path, start_s=1.25, stop_s=1.25, step_s=0.25))
     assert [t for t, _ in samples] == [1.25]
-    assert abs(float(samples[0][1].mean()) - float((13 * 8) % 256)) < 2.0
+    assert abs(float(samples[0][1].mean()) - float((13 * 8) % 256)) < 5.0
 
 
 def test_iter_frames_window_stops_when_frames_run_out(tmp_path) -> None:
     path = tmp_path / "clip.mp4"
     _make_video(path)
     samples = [t for t, _ in iter_frames_window(path, start_s=2.5, stop_s=10.0, step_s=0.5)]
-    assert samples == [2.5]  # 動画は 3.0 s（index 29 まで）
+    assert samples == [2.5]  # the clip ends at 3.0 s (last index 29)
 
 
 def test_iter_frames_window_rejects_bad_window(tmp_path) -> None:
@@ -89,7 +90,7 @@ Expected: `ImportError`（`iter_frames_window` が無い）で collect error
 1. 引数検証（`ValueError`）と `probe` で fps・duration を取る
 2. グリッド対象のインデックスを `k_min = ceil((start_s - 1e-9) / step_s)` 〜 `k_max = floor((stop_s + 1e-9) / step_s)`、時刻は `target_k = k * step_s`（**累積ではなく乗算**。sample2 のような端数 fps でも窓境界がずれない）
 3. 1 度だけ `capture.set(cv2.CAP_PROP_POS_MSEC, start_s * 1000.0)` してシーク
-4. ループ: 毎フレーム **grab 前に** `capture.get(cv2.CAP_PROP_POS_FRAMES) / fps` を実時刻とみなし、`実時刻 >= target_k - 0.5 / fps` なら `retrieve()` して `(target_k, frame)` を yield、次の target へ。以降のフレームは `grab()` だけ送る
+4. ループ: 毎フレーム **grab 前に** `capture.get(cv2.CAP_PROP_POS_FRAMES) / fps` を実時刻とみなし、`実時刻 >= target_k - 1e-6`（浮動小数安全マージのみ。半フレーム分の早 adoption は意味と食い違うため不可）なら `retrieve()` して `(target_k, frame)` を yield、次の target へ。以降のフレームは `grab()` だけ送る
 5. `grab()` 失敗で終了
 
 - [ ] **Step 4: 実行してパスを確認**
@@ -233,13 +234,13 @@ def test_parallel_detection_matches_serial(monkeypatch) -> None:
 
 
 def test_workers_clamped_for_short_video(monkeypatch) -> None:
-    _patch_video(monkeypatch, [1.0] * 10)  # 5 s = 1 窓に満たない
+    _patch_video(monkeypatch, [1.0] * 10)  # 5 s: too short for even one window
     assert detect_static_shots(VIDEO, workers=64) == detect_static_shots(VIDEO, workers=1)
 
 
 def test_cut_on_window_boundary_stays_a_break(monkeypatch) -> None:
-    # 90 ペアを workers=4 → W=3 に分けると境界はペア index 30, 60。
-    # カット（index 30）がちょうど窓の境界ペアに載っても窓を跨いで結合しない
+    # workers=4 over 90 pairs clamps to W=3, boundaries at pair indices 30, 60:
+    # the cut (index 30) lands exactly on a window boundary and must not join.
     magnitudes = [1.0] * 30 + [None] + [1.0] * 59
     _patch_video(monkeypatch, magnitudes)
     serial = detect_static_shots(VIDEO, workers=1)
@@ -322,7 +323,7 @@ def test_shot_mode_forwards_workers(tmp_path, monkeypatch, capsys) -> None:
 
     monkeypatch.setattr(module, "detect_static_shots", fake_detect)
     monkeypatch.setattr(sys, "argv", [..., "--mode", "shot", "--workers", "5", ...])
-    with pytest.raises(SystemExit):  # shots 0 なので exit 1
+    with pytest.raises(SystemExit):  # no shots found exits 1
         module.main()
     assert seen["workers"] == 5
 ```
