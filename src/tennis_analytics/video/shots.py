@@ -13,6 +13,9 @@ e.g. a hard cut) act as non-stationary breaks; the detector never guesses.
 """
 
 import math
+import multiprocessing as mp
+import os
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,6 +29,8 @@ SMOOTH_WINDOW = 3
 
 MERGE_GAP_SAMPLES = 4
 """Gaps up to this many samples between calm runs are negligible."""
+
+MIN_PAIRS_PER_WINDOW = 30
 
 
 @dataclass(frozen=True)
@@ -125,6 +130,14 @@ def measure_magnitudes(
     return timestamps, magnitudes
 
 
+def _measure_window_task(task: tuple[Path, float, float, float]) -> tuple[list[float], list[float]]:
+    """Unpack a picklable window task for a worker process."""
+    path, start_s, stop_s, interval_s = task
+    return measure_magnitudes(
+        path, start_s=start_s, stop_s=stop_s, sample_interval_s=interval_s
+    )
+
+
 def detect_static_shots(
     video_path: Path,
     *,
@@ -132,6 +145,7 @@ def detect_static_shots(
     sample_interval_s: float = 0.5,
     max_shots: int = 15,
     motion_threshold: float = 4.0,
+    workers: int | None = None,
 ) -> list[Shot]:
     """Return the static shots of ``video_path``, ordered by start time.
 
@@ -148,17 +162,38 @@ def detect_static_shots(
         raise ValueError("max_shots must be at least 1")
     if motion_threshold <= 0.0:
         raise ValueError("motion_threshold must be positive")
+    if workers is not None and workers < 1:
+        raise ValueError("workers must be at least 1")
 
     info = probe(Path(video_path))
     sample_count = int(math.floor((info.duration_s - 1e-9) / sample_interval_s)) + 1  # noqa: RUF046
     if sample_count < 2:
         return []
-    timestamps, magnitudes = measure_magnitudes(
-        Path(video_path),
-        start_s=0.0,
-        stop_s=(sample_count - 1) * sample_interval_s,
-        sample_interval_s=sample_interval_s,
-    )
+    pairs = sample_count - 1
+    effective_workers = workers if workers is not None else min(16, os.cpu_count() or 1)
+    window_count = max(1, min(effective_workers, math.ceil(pairs / MIN_PAIRS_PER_WINDOW)))
+    if window_count == 1:
+        timestamps, magnitudes = measure_magnitudes(
+            Path(video_path),
+            start_s=0.0,
+            stop_s=pairs * sample_interval_s,
+            sample_interval_s=sample_interval_s,
+        )
+    else:
+        bounds = [round(i * pairs / window_count) for i in range(window_count + 1)]
+        tasks = [
+            (Path(video_path), bounds[i] * sample_interval_s,
+             bounds[i + 1] * sample_interval_s, sample_interval_s)
+            for i in range(window_count)
+        ]
+        with ProcessPoolExecutor(max_workers=window_count, mp_context=mp.get_context("fork")) as pool:
+            windows = list(pool.map(_measure_window_task, tasks))
+        timestamps, magnitudes = windows[0]
+        for window_timestamps, window_magnitudes in windows[1:]:
+            timestamps.extend(window_timestamps[1:])
+            magnitudes.extend(window_magnitudes)
+    if len(magnitudes) != pairs:
+        raise RuntimeError("incomplete magnitude series")
 
     # A cut stays a break even when smoothing would hide it: only measured
     # intervals can be stationary, and merging never bridges an unmeasured one.
