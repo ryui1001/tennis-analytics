@@ -124,11 +124,28 @@ def load_drift_track(path: Path) -> list[DriftSample]:
     ]
 
 
+def shot_drift_path(video: Path, shot: Shot, cache_dir: Path) -> Path:
+    """The cache file a shot's drift track lives in."""
+    name = f"{Path(video).stem}_shot_{shot.start_s:.1f}_{shot.end_s:.1f}_drift.json"
+    return Path(cache_dir) / name
+
+
+def drift_track_metadata(path: Path) -> dict:
+    """The ``video``/``anchor_t``/``step_s`` a saved track was measured with."""
+    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    return {
+        "video": str(payload["video"]),
+        "anchor_t": float(payload["anchor_t"]),
+        "step_s": float(payload["step_s"]),
+    }
+
+
 def cached_shot_drift(
     video: Path,
     shot: Shot,
     cache_dir: Path,
     *,
+    cal: Calibration | None = None,
     anchor_t: float | None = None,
     step_s: float = 0.3,
 ) -> list[DriftSample]:
@@ -136,14 +153,24 @@ def cached_shot_drift(
 
     The track is one decode-and-estimate pass over the whole shot, so it is
     worth the file: every later frame of the shot asks only for an
-    interpolation.
+    interpolation. A cached track answers for its own anchor and grid step -
+    re-probing or re-measuring per call would defeat the cache - unless the
+    requested ``step_s`` differs, which needs a different pass and is done.
+    On a miss the anchor is ``anchor_t`` when given, else the frame best
+    matching ``cal`` (``pick_drift_anchor``), else the midpoint.
     """
     video = Path(video)
     cache_dir = Path(cache_dir)
-    path = cache_dir / f"{video.stem}_shot_{shot.start_s:.1f}_{shot.end_s:.1f}_drift.json"
-    if path.is_file():
+    path = shot_drift_path(video, shot, cache_dir)
+    if path.is_file() and drift_track_metadata(path)["step_s"] == step_s:
         return load_drift_track(path)
-    anchor_time = (shot.start_s + shot.end_s) / 2.0 if anchor_t is None else anchor_t
+    if anchor_t is None:
+        anchor_time = (
+            pick_drift_anchor(video, shot, cal) if cal is not None
+            else (shot.start_s + shot.end_s) / 2.0
+        )
+    else:
+        anchor_time = anchor_t
     samples = measure_drift_track(video, shot, anchor_t=anchor_time, step_s=step_s)
     cache_dir.mkdir(parents=True, exist_ok=True)
     save_drift_track(samples, path, video=video.name, anchor_t=anchor_time, step_s=step_s)
@@ -167,9 +194,17 @@ def pick_drift_anchor(
     midpoint = (shot.start_s + shot.end_s) / 2.0
     if probes < 2:
         return midpoint
+    # Stay a tenth of the duration inside both ends: a frame at the very
+    # edge of a shot can already belong to the neighbouring camera move,
+    # and an anchor so far from the middle halves would strand the other
+    # end's grid points beyond the displacement cap.
+    inset = 0.1 * (shot.end_s - shot.start_s)
+    lo, hi = shot.start_s + inset, shot.end_s - inset
+    if lo >= hi:
+        return midpoint
     best_t: float | None = None
     best_error = float("inf")
-    for timestamp in np.linspace(shot.start_s, shot.end_s, probes):
+    for timestamp in np.linspace(lo, hi, probes):
         try:
             mask = court_line_mask(frame_at(Path(video), float(timestamp)))
         except (OSError, ValueError, cv2.error):
@@ -205,8 +240,7 @@ def calibration_at(
     if shot is None:
         return None
     cal = cached_shot_calibration(video, shot, cache_dir)
-    anchor_t = pick_drift_anchor(video, shot, cal)
-    track = cached_shot_drift(video, shot, cache_dir, anchor_t=anchor_t, step_s=step_s)
+    track = cached_shot_drift(video, shot, cache_dir, cal=cal, step_s=step_s)
     return corrected_calibration(cal, track, t_s)
 
 

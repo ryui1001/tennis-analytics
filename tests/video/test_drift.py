@@ -165,6 +165,9 @@ def test_track_flags_outlier_samples(monkeypatch: pytest.MonkeyPatch) -> None:
     samples = drift.measure_drift_track(VIDEO, SHOT, step_s=0.5)
 
     assert [sample.ok for sample in samples] == [True, True, False, False, True]
+    # A demoted sample is a failed point, and failed points carry identity:
+    # the measured matrix stays out of the data contract.
+    assert samples[2].matrix == pytest.approx(np.eye(3))
 
 
 def test_explicit_anchor_time_is_used(monkeypatch: pytest.MonkeyPatch) -> None:

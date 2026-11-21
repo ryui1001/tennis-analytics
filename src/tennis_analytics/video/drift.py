@@ -195,7 +195,7 @@ def measure_drift_track(
         median = _neighbour_median(displacements, index)
         trusted_flags.append(median is None or abs(value - median) <= OUTLIER_TOLERANCE_PX)
     return [
-        sample if (not sample.ok or trusted) else DriftSample(sample.t_s, sample.matrix, False)
+        sample if (not sample.ok or trusted) else DriftSample(sample.t_s, np.eye(3), False)
         for sample, trusted in zip(samples, trusted_flags, strict=True)
     ]
 

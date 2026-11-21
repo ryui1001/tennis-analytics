@@ -24,8 +24,9 @@ from tennis_analytics.pose.shot_calibration import (
     cached_shot_calibration,
     cached_shot_drift,
     corrected_calibration,
-    pick_drift_anchor,
+    drift_track_metadata,
     shot_at,
+    shot_drift_path,
 )
 from tennis_analytics.video.drift import DriftSample
 from tennis_analytics.viz.overlay import draw_court_overlay
@@ -150,10 +151,9 @@ def run(args: argparse.Namespace) -> int:
         print(f"shot calibration confidence is {cal.confidence}, need high")
         return report(False)
 
-    samples = cached_shot_drift(
-        args.video, shot, cache_dir, anchor_t=pick_drift_anchor(args.video, shot, cal), step_s=args.step
-    )
+    samples = cached_shot_drift(args.video, shot, cache_dir, cal=cal, step_s=args.step)
     payload["track"] = _track_summary(samples, cal.image_shape)
+    payload["track"].update(drift_track_metadata(shot_drift_path(args.video, shot, cache_dir)))
 
     raw_values: list[float] = []
     corrected_values: list[float] = []

@@ -348,7 +348,9 @@ def test_pick_drift_anchor_chooses_the_best_matching_probe(
         tmp_path / "sample.mp4", shot, _fixture_calibration(), probes=8
     )
 
-    assert picked == pytest.approx(2.0)
+    # Probes stay a tenth of the duration inside both ends: 0.7 ... 6.3,
+    # so the worst-table minimum (key 2) is reached at t = 2.3.
+    assert picked == pytest.approx(2.3, abs=1e-6)
 
 
 def test_pick_drift_anchor_falls_back_to_the_midpoint(
@@ -390,16 +392,68 @@ def test_calibration_at_measures_the_track_against_the_picked_anchor(
     _patch_probe(monkeypatch, {1: 5.0, 2: 1.0, 3: 4.0, 4: 6.0, 5: 2.0, 6: 3.0, 7: 7.0, 8: 8.0})
     captured: dict[str, object] = {}
 
-    def fake_drift(video: Path, shot: Shot, cache_dir: Path, *, anchor_t=None, step_s: float = 0.3):
+    def fake_measure(video_path: Path, shot: Shot, *, anchor_t: float | None = None, step_s: float = 0.3):
         captured["anchor_t"] = anchor_t
         return [DriftSample(t_s=1.0, matrix=np.eye(3), ok=True)]
 
-    monkeypatch.setattr(shot_calibration, "cached_shot_drift", fake_drift)
+    monkeypatch.setattr(shot_calibration, "measure_drift_track", fake_measure)
 
-    shot_calibration.calibration_at(video, 2.0, cache_dir=cache)
+    corrected = shot_calibration.calibration_at(video, 2.0, cache_dir=cache)
 
-    # linspace(1.0, 3.0, 8)[1] = 1.2857 -> tag 13 -> worst table misses it;
-    # linspace hits the worst keys only through rounding, so what matters is
-    # that an anchor was chosen and handed to the measurement.
-    assert captured["anchor_t"] is not None
-    assert 1.0 <= captured["anchor_t"] <= 3.0
+    # Probes run inset 10% from both ends: linspace(1.2, 2.8, 8); the fake
+    # worst table makes the key-2 group (t >= 2.11...) the best, and the
+    # measurement must be handed exactly that timestamp.
+    assert captured["anchor_t"] == pytest.approx(2.1142857, abs=1e-4)
+    assert corrected is not None
+
+
+def test_calibration_at_does_not_probe_when_the_track_is_cached(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    video = tmp_path / "sample.mp4"
+    cache = tmp_path / "cache"
+    _seed_shot_cache(cache, video)
+    shot_calibration.save_drift_track(
+        [DriftSample(t_s=1.0, matrix=np.eye(3), ok=True)],
+        cache / f"{video.stem}_shot_1.0_3.0_drift.json",
+        video="sample.mp4", anchor_t=2.0, step_s=0.3,
+    )
+    probes: list[float] = []
+
+    def counting_pick(video_path: Path, shot: Shot, cal: Calibration, *, probes: int = 8) -> float:
+        probes.append(shot.start_s)
+        return 2.0
+
+    monkeypatch.setattr(shot_calibration, "pick_drift_anchor", counting_pick)
+
+    corrected = shot_calibration.calibration_at(video, 2.0, cache_dir=cache)
+
+    assert corrected is not None
+    assert probes == []
+
+
+def test_cached_shot_drift_remeasures_when_the_step_differs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    video = tmp_path / "sample.mp4"
+    cache = tmp_path / "cache"
+    _seed_shot_cache(cache, video)
+    path = cache / f"{video.stem}_shot_1.0_3.0_drift.json"
+    shot_calibration.save_drift_track(
+        [DriftSample(t_s=1.0, matrix=np.eye(3), ok=True)], path,
+        video="sample.mp4", anchor_t=2.0, step_s=0.5,
+    )
+    fresh = [DriftSample(t_s=1.0, matrix=np.eye(3), ok=True)]
+
+    def fake_measure(video_path: Path, shot: Shot, *, anchor_t=None, step_s: float = 0.3):
+        return fresh
+
+    monkeypatch.setattr(shot_calibration, "measure_drift_track", fake_measure)
+    shot = Shot(start_s=1.0, end_s=3.0, duration_s=2.0, stability_score=0.9)
+
+    samples = shot_calibration.cached_shot_drift(video, shot, cache, step_s=0.3)
+
+    assert samples == fresh
+    import json as _json
+
+    assert _json.loads(path.read_text())["step_s"] == 0.3
