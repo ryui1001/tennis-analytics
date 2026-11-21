@@ -24,6 +24,7 @@ from tennis_analytics.pose.shot_calibration import (
     cached_shot_calibration,
     cached_shot_drift,
     corrected_calibration,
+    pick_drift_anchor,
     shot_at,
 )
 from tennis_analytics.video.drift import DriftSample
@@ -33,14 +34,20 @@ MAX_CORRECTED_MEDIAN_PX = 1.0
 MAX_CORRECTED_MAX_PX = 2.0
 
 
-def _worst_marking_median_px(cal: Calibration, mask: np.ndarray) -> float | None:
-    """Largest per-marking median distance for one frame, None if unmeasurable."""
+def _marking_statistics(cal: Calibration, mask: np.ndarray) -> tuple[float | None, float | None]:
+    """One frame's (max, median) over the per-marking median distances.
+
+    The max is the worst line the frame sees; the median across markings
+    is what a viewer reads as "the overlay sits on the lines". Both are
+    reported so the acceptance definition stays the human partner's call.
+    """
     if not mask.any():
-        return None
+        return None, None
     errors = per_marking_median_distance_px(cal, mask)
     if not errors:
-        return None
-    return float(max(errors.values()))
+        return None, None
+    values = list(errors.values())
+    return float(max(values)), float(np.median(values))
 
 
 def _statistics(values: list[float]) -> dict[str, float] | None:
@@ -94,6 +101,8 @@ def run(args: argparse.Namespace) -> int:
         "per_frame": [],
         "raw": None,
         "corrected": None,
+        "raw_median_over_markings": None,
+        "corrected_median_over_markings": None,
     }
 
     def report(passed: bool) -> int:
@@ -107,7 +116,13 @@ def run(args: argparse.Namespace) -> int:
                 f"track: {track['n_samples']} samples ok={track['ok_fraction']:.2f} "
                 f"center_displacement_median={track['center_displacement_median_px']}"
             )
-        for name, stats in (("raw", raw), ("corrected", corrected)):
+        series = (
+            ("raw (worst marking)", raw),
+            ("corrected (worst marking)", corrected),
+            ("raw (median over markings)", payload["raw_median_over_markings"]),
+            ("corrected (median over markings)", payload["corrected_median_over_markings"]),
+        )
+        for name, stats in series:
             if stats is None:
                 print(f"{name}: n/a")
             else:
@@ -135,34 +150,45 @@ def run(args: argparse.Namespace) -> int:
         print(f"shot calibration confidence is {cal.confidence}, need high")
         return report(False)
 
-    samples = cached_shot_drift(args.video, shot, cache_dir, step_s=args.step)
+    samples = cached_shot_drift(
+        args.video, shot, cache_dir, anchor_t=pick_drift_anchor(args.video, shot, cal), step_s=args.step
+    )
     payload["track"] = _track_summary(samples, cal.image_shape)
-    payload["track"]["anchor_t"] = (shot.start_s + shot.end_s) / 2.0
 
     raw_values: list[float] = []
     corrected_values: list[float] = []
+    raw_marking_values: list[float] = []
+    corrected_marking_values: list[float] = []
     for timestamp, frame in iter_frames_window(
         args.video, start_s=shot.start_s, stop_s=shot.end_s, step_s=args.step
     ):
         mask = court_line_mask(frame)
         corrected = corrected_calibration(cal, samples, timestamp)
-        raw_worst = _worst_marking_median_px(cal, mask)
-        corrected_worst = _worst_marking_median_px(corrected, mask)
+        raw_worst, raw_across = _marking_statistics(cal, mask)
+        corrected_worst, corrected_across = _marking_statistics(corrected, mask)
         payload["per_frame"].append(
             {
                 "t": timestamp,
                 "raw_max_median_px": raw_worst,
                 "corrected_max_median_px": corrected_worst,
+                "raw_median_marking_px": raw_across,
+                "corrected_median_marking_px": corrected_across,
                 "raw_error": None if mask.any() else "empty mask",
             }
         )
-        if raw_worst is not None:
-            raw_values.append(raw_worst)
-        if corrected_worst is not None:
-            corrected_values.append(corrected_worst)
+        for value, values in (
+            (raw_worst, raw_values),
+            (corrected_worst, corrected_values),
+            (raw_across, raw_marking_values),
+            (corrected_across, corrected_marking_values),
+        ):
+            if value is not None:
+                values.append(value)
 
     payload["raw"] = _statistics(raw_values)
     payload["corrected"] = _statistics(corrected_values)
+    payload["raw_median_over_markings"] = _statistics(raw_marking_values)
+    payload["corrected_median_over_markings"] = _statistics(corrected_marking_values)
 
     for timestamp in args.overlay_times:
         if not shot.start_s <= timestamp <= shot.end_s:

@@ -17,6 +17,7 @@ from collections.abc import Sequence
 from dataclasses import asdict, replace
 from pathlib import Path
 
+import cv2
 import numpy as np
 
 from tennis_analytics.court.calibration import (
@@ -25,7 +26,10 @@ from tennis_analytics.court.calibration import (
     load_calibration,
     save_calibration,
 )
+from tennis_analytics.court.evaluation import per_marking_median_distance_px
+from tennis_analytics.court.lines import court_line_mask
 from tennis_analytics.court.solve import Keypoint
+from tennis_analytics.io.video import frame_at
 from tennis_analytics.video.drift import DriftSample, measure_drift_track
 from tennis_analytics.video.shots import Shot, detect_static_shots
 
@@ -146,6 +150,42 @@ def cached_shot_drift(
     return samples
 
 
+def pick_drift_anchor(
+    video: Path, shot: Shot, cal: Calibration, *, probes: int = 8
+) -> float:
+    """Choose the grid-free anchor whose lines best match ``cal``.
+
+    Drift correction is exact relative to its anchor: whatever offset the
+    anchor frame itself carries against the pooled calibration becomes a
+    constant every corrected frame inherits. The midpoint is therefore not
+    the safe default it looks like - a frame the camera happened to sit
+    still in is. So ``probes`` timestamps across the shot are decoded,
+    their white-line distances measured against ``cal``, and the best is
+    the anchor. When nothing can be measured the midpoint answers - the
+    old behaviour, never a guess of a better one.
+    """
+    midpoint = (shot.start_s + shot.end_s) / 2.0
+    if probes < 2:
+        return midpoint
+    best_t: float | None = None
+    best_error = float("inf")
+    for timestamp in np.linspace(shot.start_s, shot.end_s, probes):
+        try:
+            mask = court_line_mask(frame_at(Path(video), float(timestamp)))
+        except (OSError, ValueError, cv2.error):
+            continue
+        if not mask.any():
+            continue
+        errors = per_marking_median_distance_px(cal, mask)
+        if not errors:
+            continue
+        error = max(errors.values())
+        if error < best_error:
+            best_error = error
+            best_t = float(timestamp)
+    return midpoint if best_t is None else best_t
+
+
 def calibration_at(
     video: Path,
     t_s: float,
@@ -165,7 +205,8 @@ def calibration_at(
     if shot is None:
         return None
     cal = cached_shot_calibration(video, shot, cache_dir)
-    track = cached_shot_drift(video, shot, cache_dir, step_s=step_s)
+    anchor_t = pick_drift_anchor(video, shot, cal)
+    track = cached_shot_drift(video, shot, cache_dir, anchor_t=anchor_t, step_s=step_s)
     return corrected_calibration(cal, track, t_s)
 
 

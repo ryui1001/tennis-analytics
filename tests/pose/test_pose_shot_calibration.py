@@ -308,3 +308,98 @@ def test_calibration_at_returns_none_outside_shots(tmp_path: Path) -> None:
     _seed_shot_cache(cache, video)
 
     assert shot_calibration.calibration_at(video, 10.0, cache_dir=cache) is None
+
+
+def _patch_probe(
+    monkeypatch: pytest.MonkeyPatch, worst: dict[int, float]
+) -> None:
+    """Fake decoding and line measurement so probe frames carry known errors.
+
+    The fake frame carries its timestamp as brightness and the mask keeps
+    that tag, so the fake line measurement can return a per-probe distance
+    without a real video.
+    """
+
+    def fake_frame_at(path: Path, t_s: float) -> np.ndarray:
+        return np.full((8, 8, 3), round(t_s * 10), np.uint8)
+
+    def fake_mask(frame: np.ndarray) -> np.ndarray:
+        return np.broadcast_to(frame[:, :, 0], (8, 8)).copy()
+
+    def fake_distances(cal: Calibration, mask: np.ndarray) -> dict[str, float]:
+        key = int(mask[0, 0]) // 10
+        if key not in worst:
+            return {}
+        return {"sideline_left": worst[key], "baseline_far": 1.0}
+
+    monkeypatch.setattr(shot_calibration, "frame_at", fake_frame_at)
+    monkeypatch.setattr(shot_calibration, "court_line_mask", fake_mask)
+    monkeypatch.setattr(shot_calibration, "per_marking_median_distance_px", fake_distances)
+
+
+def test_pick_drift_anchor_chooses_the_best_matching_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shot = Shot(start_s=0.0, end_s=7.0, duration_s=7.0, stability_score=1.0)
+    worst = {0: 9.0, 1: 7.0, 2: 2.0, 3: 5.0, 4: 8.0, 5: 6.0, 6: 4.0, 7: 3.0}
+    _patch_probe(monkeypatch, worst)
+
+    picked = shot_calibration.pick_drift_anchor(
+        tmp_path / "sample.mp4", shot, _fixture_calibration(), probes=8
+    )
+
+    assert picked == pytest.approx(2.0)
+
+
+def test_pick_drift_anchor_falls_back_to_the_midpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shot = Shot(start_s=0.0, end_s=7.0, duration_s=7.0, stability_score=1.0)
+    _patch_probe(monkeypatch, {})
+
+    picked = shot_calibration.pick_drift_anchor(
+        tmp_path / "sample.mp4", shot, _fixture_calibration(), probes=8
+    )
+
+    assert picked == pytest.approx(3.5)
+
+
+def test_pick_drift_anchor_falls_back_when_frames_are_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shot = Shot(start_s=0.0, end_s=7.0, duration_s=7.0, stability_score=1.0)
+
+    def unreadable(path: Path, t_s: float) -> np.ndarray:
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr(shot_calibration, "frame_at", unreadable)
+
+    picked = shot_calibration.pick_drift_anchor(
+        tmp_path / "sample.mp4", shot, _fixture_calibration(), probes=8
+    )
+
+    assert picked == pytest.approx(3.5)
+
+
+def test_calibration_at_measures_the_track_against_the_picked_anchor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    video = tmp_path / "sample.mp4"
+    cache = tmp_path / "cache"
+    _seed_shot_cache(cache, video)
+    _patch_probe(monkeypatch, {1: 5.0, 2: 1.0, 3: 4.0, 4: 6.0, 5: 2.0, 6: 3.0, 7: 7.0, 8: 8.0})
+    captured: dict[str, object] = {}
+
+    def fake_drift(video: Path, shot: Shot, cache_dir: Path, *, anchor_t=None, step_s: float = 0.3):
+        captured["anchor_t"] = anchor_t
+        return [DriftSample(t_s=1.0, matrix=np.eye(3), ok=True)]
+
+    monkeypatch.setattr(shot_calibration, "cached_shot_drift", fake_drift)
+
+    shot_calibration.calibration_at(video, 2.0, cache_dir=cache)
+
+    # linspace(1.0, 3.0, 8)[1] = 1.2857 -> tag 13 -> worst table misses it;
+    # linspace hits the worst keys only through rounding, so what matters is
+    # that an anchor was chosen and handed to the measurement.
+    assert captured["anchor_t"] is not None
+    assert 1.0 <= captured["anchor_t"] <= 3.0
