@@ -192,7 +192,7 @@ timestamps, magnitudes = measure_magnitudes(
 - [ ] **Step 4: 実行してパスを確認**
 
 Run: `uv run pytest tests/video/test_shots.py -q && uv run ruff check`
-Expected: 15 件全パス（テスト数は増減なし）・クリーン
+Expected: 14 件全パス（テスト数は増減なし）・クリーン
 
 - [ ] **Step 5: 全テストで退行確認してコミット**
 
@@ -285,7 +285,7 @@ Expected: FAIL（`workers` 引数不存在で TypeError）
 - [ ] **Step 4: 実行してパスを確認**
 
 Run: `uv run pytest tests/video/test_shots.py -q && uv run ruff check`
-Expected: 19 件全パス・クリーン
+Expected: 18 件全パス・クリーン
 
 - [ ] **Step 5: 全テスト確認してコミット**
 
