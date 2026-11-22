@@ -34,6 +34,7 @@ S0 基盤・S1 コート校正・S2 選手と姿勢は受入完了。S2 は 2026
     `PLAYER_COLOURS` で選手別色分け＋誤差 m、bbox フォールバックはオレンジの下端接点と `[FB]`、
     判定圏外は灰色 bbox のみ、GT マーカーは MISS 明示）、30fps 派生 `scripts/make_30fps.py`
   - 静止ショット内ドリフト追従補正（下記 2026-11-22 計測）
+- src/ 挙動不変リファクタ（2026-11-22）: 死代码削除・定数一元化・`solve.py` を公開顔と `solve_candidates`/`solve_refine`/`solve_measure` の 4 モジュールへ分割、長関数の段分割。全 345 テスト・ruff 緑（設計 `docs/superpowers/specs/2026-11-22-src-refactor-design.md`）
 
 ## 測定
 
