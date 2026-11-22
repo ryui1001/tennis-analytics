@@ -1,0 +1,495 @@
+"""Four player slots through occlusion, loss, reacquisition and end switches.
+
+Assignment (Task 7) pairs the four slot predictions with one mesh of
+observations one-to-one; this module decides what each slot *becomes* after
+that pairing, mesh by mesh:
+
+* ``tracked`` — an observation updated it on this mesh;
+* ``predicted`` — nothing matched it, so the Kalman state carries it for at
+  most ``PREDICT_MAX_S`` seconds. Confidence decay is not this module's job
+  (the output layer scales it by how long a position has been predicted);
+* ``lost`` — the prediction window ran out. Going lost throws the velocity
+  away: a player who walked behind the umpire is not still running at 5 m/s,
+  and a lost slot is never extrapolated again. It is only a position without
+  a claim, until an observation brings it back.
+
+Reappearance is scored against the *pair*, not against the field. Players 1-2
+wear the same kit by design, so the shoes, physique and entry order are all
+that separates them; when two candidates for one box score within
+``AMBIGUITY_SCORE_MARGIN`` of each other, the module hands back the box with
+``ambiguous_with`` naming the partner and a halved confidence instead of
+picking a side. A box that a live pair-mate is plainly waiting for is left to
+that player — one measurement never becomes two people's evidence.
+
+All windows are seconds and all distances metres, so the same code runs on a
+60 fps original and its 30 fps derivative.
+"""
+
+import math
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
+
+import numpy as np
+from scipy.optimize import linear_sum_assignment
+
+from tennis_analytics.track.anchor import SlotInit
+from tennis_analytics.track.assoc import DEFAULT_MAHALANOBIS_GATE, AssignmentResult
+from tennis_analytics.track.features import (
+    NEUTRAL_APPEARANCE_DISTANCE,
+    pairwise_player_distance,
+)
+from tennis_analytics.track.kalman import (
+    DEFAULT_PROCESS_NOISE_SD_M,
+    KalmanState,
+    mahalanobis_distance,
+    predict,
+    update,
+)
+from tennis_analytics.track.observation import TrackObservation
+
+#: The slot was updated by an observation on this mesh.
+STATE_TRACKED = "tracked"
+#: The slot is held by the Kalman prediction only.
+STATE_PREDICTED = "predicted"
+#: The slot gave up its prediction; it holds a position with no claim to it.
+STATE_LOST = "lost"
+
+#: How long a slot may be predicted without an observation (§8 confirmed).
+PREDICT_MAX_S = 1.6
+#: Score gap below which the two players of a pair are not told apart (§8).
+AMBIGUITY_SCORE_MARGIN = 0.15
+#: Confidence factor for a slot whose identity inside its pair is not settled.
+AMBIGUITY_CONFIDENCE_FACTOR = 0.5
+#: Within-pair appearance distance above which a return is only provisional
+#: (§9 provisional: a player coming back in someone else's kit is doubted).
+REAPPEAR_APPEARANCE_MAX = 0.35
+#: All four players must cross ``y = 0`` within this to be one end switch (§8).
+END_SWITCH_MAX_DURATION_S = 60.0
+#: Default sampling step of the y histories: the §8 confirmed 30 fps grid.
+#: Callers on another grid pass their own ``step_s`` so the window stays seconds.
+HISTORY_STEP_S = 1.0 / 30.0
+
+# Half the score comes from where the box is, half from who is wearing it.
+_SCORE_POSITION_WEIGHT = 0.5
+_SCORE_APPEARANCE_WEIGHT = 0.5
+
+# Guards so a window exactly at the limit, or a cost difference exactly at the
+# margin, is read as inside / ambiguous rather than lost on float round-off.
+_WINDOW_TOLERANCE_S = 1e-9
+_MARGIN_TOLERANCE = 1e-9
+
+# Stands for "this slot cannot use this observation" in the score matrix.
+_NOT_AVAILABLE = -1.0
+
+
+@dataclass
+class PlayerSlot:
+    """One of the four player tracks, as the state machine holds it.
+
+    ``state`` is the Kalman belief as of the last advance (predicted or
+    updated), ``time_since_update_s`` is the elapsed time since the last
+    observation that actually updated the slot, and ``last_observation`` is
+    that observation — the reference the next appearance comparison is made
+    against. ``ambiguous_with`` names the partner this slot currently cannot
+    be told apart from, or ``None``.
+    """
+
+    slot_id: int
+    player_id: int
+    team: str
+    state: KalmanState
+    track_state: str
+    time_since_update_s: float
+    last_observation: TrackObservation | None
+    confidence: float
+    ambiguous_with: int | None = None
+
+
+def slots_from_anchor(inits: Sequence[SlotInit]) -> list[PlayerSlot]:
+    """Open the four slots on the anchor's trusted states.
+
+    The anchor already checked the formation, so its slots start fully trusted:
+    ``tracked``, a clock of zero and confidence 1.0. The initial state and the
+    observation it came from are adopted as they are.
+    """
+    return [
+        PlayerSlot(
+            slot_id=init.slot_id,
+            player_id=init.player_id,
+            team=init.team,
+            state=init.initial_state,
+            track_state=STATE_TRACKED,
+            time_since_update_s=0.0,
+            last_observation=init.initial_observation,
+            confidence=1.0,
+        )
+        for init in inits
+    ]
+
+
+def advance_slots(
+    slots: Sequence[PlayerSlot],
+    dt_s: float,
+    *,
+    process_noise_sd: float = DEFAULT_PROCESS_NOISE_SD_M,
+) -> list[PlayerSlot]:
+    """Predict every slot ``dt_s`` seconds forward and age its clock.
+
+    A negative ``dt_s`` runs the same machinery backwards for the scan in front
+    of the anchor: the position rewinds along the velocity while the clock —
+    time without observations — still runs forward by ``abs(dt_s)``. A slot that
+    has been predicted for more than ``PREDICT_MAX_S`` seconds becomes ``lost``
+    and gives up its velocity; a ``lost`` slot is left exactly as it was.
+    """
+    advanced: list[PlayerSlot] = []
+    for slot in slots:
+        if slot.track_state == STATE_LOST:
+            advanced.append(replace(slot))
+            continue
+        predicted = predict(slot.state, dt_s, process_noise_sd=process_noise_sd)
+        clock = slot.time_since_update_s + abs(dt_s)
+        if clock > PREDICT_MAX_S:
+            advanced.append(
+                replace(
+                    slot,
+                    state=_without_velocity(predicted),
+                    track_state=STATE_LOST,
+                    time_since_update_s=clock,
+                )
+            )
+        else:
+            advanced.append(
+                replace(
+                    slot,
+                    state=predicted,
+                    track_state=STATE_PREDICTED,
+                    time_since_update_s=clock,
+                )
+            )
+    return advanced
+
+
+def apply_assignment(
+    slots: Sequence[PlayerSlot],
+    observations: Sequence[TrackObservation],
+    assignment: AssignmentResult,
+) -> list[PlayerSlot]:
+    """Fuse the assignment into the slots.
+
+    A matched slot is Kalman-updated, becomes ``tracked``, its clock resets and
+    its confidence is the observation's own (detection × contact). An unmatched
+    slot stays where its prediction left it and drops to ``predicted``; a
+    ``lost`` slot is never reopened here — only :func:`reacquire_lost_slots`
+    brings a lost player back, because that needs the pair comparison below.
+
+    When a second slot of the *same team* could have taken the same observation
+    within ``AMBIGUITY_SCORE_MARGIN``, the update is kept but reported:
+    ``ambiguous_with`` names the partner and the confidence is halved. Position
+    may pick a winner; the kit does not, and a swap must not hide under a
+    confidence figure.
+    """
+    by_slot_id = {slot.slot_id: slot for slot in slots}
+    matched = dict(assignment.matches)
+    updated: list[PlayerSlot] = []
+    for slot in slots:
+        if slot.track_state == STATE_LOST:
+            updated.append(replace(slot))
+            continue
+        obs_index = matched.get(slot.slot_id)
+        obs = None if obs_index is None else observations[obs_index]
+        if obs is None or obs.contact_m is None:
+            updated.append(replace(slot, track_state=STATE_PREDICTED))
+            continue
+
+        state, _ = update(slot.state, obs.contact_m[0], obs.contact_m[1])
+        rival_id = _contested_partner(slot, obs_index, assignment, by_slot_id)
+        confidence = obs.confidence * obs.contact_conf
+        if rival_id is not None:
+            confidence *= AMBIGUITY_CONFIDENCE_FACTOR
+        updated.append(
+            replace(
+                slot,
+                state=state,
+                track_state=STATE_TRACKED,
+                time_since_update_s=0.0,
+                last_observation=obs,
+                confidence=_clamped(confidence),
+                ambiguous_with=rival_id,
+            )
+        )
+    return updated
+
+
+def reacquire_lost_slots(
+    slots: Sequence[PlayerSlot],
+    unassigned_obs: Sequence[TrackObservation],
+    observations: Sequence[TrackObservation],
+    *,
+    margin: float = AMBIGUITY_SCORE_MARGIN,
+) -> list[PlayerSlot]:
+    """Try to bring ``lost`` slots back with the observations nobody took.
+
+    Every candidate is scored for how well it fits a slot — position inside the
+    assignment gate, and the within-pair appearance distance against what the
+    slot last saw. Candidates are then handed to slots one-to-one, minimising
+    total cost, so one box can never resurrect two players.
+
+    A return is reported at full confidence only when the box is clearly this
+    player's: no partner of the same team scores within ``margin`` of it, and
+    the kit matches what the slot last saw. Otherwise the slot still reopens —
+    the measurement is real — but with ``ambiguous_with`` naming the partner
+    and a halved confidence. A box a *live* pair-mate is itself waiting for
+    (nothing else in ``observations`` fits that player as well) is left to
+    them, and the lost slot stays lost rather than being invented back.
+    """
+    lost = [slot for slot in slots if slot.track_state == STATE_LOST]
+    candidates = [obs for obs in unassigned_obs if obs.contact_m is not None]
+    if not lost or not candidates:
+        return [replace(slot) for slot in slots]
+
+    scores = {(slot.slot_id, index): _fit_score(slot, obs) for slot in lost for index, obs in
+              enumerate(candidates)}
+    taken = _best_one_to_one(lost, scores)
+
+    reacquired: list[PlayerSlot] = []
+    for slot in lost:
+        obs_index = taken.get(slot.slot_id)
+        if obs_index is None:
+            reacquired.append(replace(slot))
+            continue
+        obs = candidates[obs_index]
+        if _live_partner_is_waiting_for(slot, obs, slots, observations, margin):
+            reacquired.append(replace(slot))
+            continue
+
+        rival_id, rival_score = _best_partner_score(slot, obs, slots)
+        ours = scores[(slot.slot_id, obs_index)]
+        ambiguous = rival_id is not None and rival_score >= ours - margin - _MARGIN_TOLERANCE
+        doubtful = ambiguous or _appearance_distance(slot, obs) > REAPPEAR_APPEARANCE_MAX
+
+        state, _ = update(slot.state, obs.contact_m[0], obs.contact_m[1])
+        confidence = obs.confidence * obs.contact_conf
+        if doubtful:
+            confidence *= AMBIGUITY_CONFIDENCE_FACTOR
+        reacquired.append(
+            replace(
+                slot,
+                state=state,
+                track_state=STATE_TRACKED,
+                time_since_update_s=0.0,
+                last_observation=obs,
+                confidence=_clamped(confidence),
+                ambiguous_with=rival_id if ambiguous else None,
+            )
+        )
+    return _merge_back(slots, reacquired)
+
+
+def detect_end_switch(
+    y_histories: Mapping[int, Sequence[float]],
+    window_s: float = END_SWITCH_MAX_DURATION_S,
+    *,
+    step_s: float = HISTORY_STEP_S,
+) -> bool:
+    """True when all four players crossed ``y = 0`` inside one ``window_s``.
+
+    ``y_histories`` maps ``player_id`` to that player's y positions on the
+    shared output grid, sampled every ``step_s`` seconds; the crossing times
+    come from the sample index times that step, so the window stays a duration
+    whatever the sampling rate. The histories may cross several times (end
+    switches recur) and the test is whether *some* window of ``window_s``
+    seconds holds a crossing from every player.
+
+    Fewer than four players, or any player who never crossed, is not a switch:
+    a half-court movement is not the sides changing ends.
+    """
+    if len(y_histories) < 4:
+        return False
+
+    events: list[tuple[float, int]] = []
+    for player_id, ys in y_histories.items():
+        crossings = _crossing_times(ys, step_s)
+        if not crossings:
+            return False
+        events.extend((time_s, player_id) for time_s in crossings)
+    events.sort()
+
+    seen: Counter[int] = Counter()
+    covered = 0
+    left = 0
+    for time_s, player_id in events:
+        if seen[player_id] == 0:
+            covered += 1
+        seen[player_id] += 1
+        while covered == len(y_histories):
+            if time_s - events[left][0] <= window_s + _WINDOW_TOLERANCE_S:
+                return True
+            leaving = events[left][1]
+            seen[leaving] -= 1
+            if seen[leaving] == 0:
+                covered -= 1
+            left += 1
+    return False
+
+
+# --------------------------------------------------------------------------
+# internals
+# --------------------------------------------------------------------------
+
+
+def _without_velocity(state: KalmanState) -> KalmanState:
+    """The same position and uncertainty, standing still."""
+    mean = state.mean.copy()
+    mean[2] = 0.0
+    mean[3] = 0.0
+    return KalmanState(mean=mean, covariance=state.covariance.copy())
+
+
+def _clamped(confidence: float) -> float:
+    return max(0.0, min(1.0, confidence))
+
+
+def _appearance_distance(slot: PlayerSlot, obs: TrackObservation) -> float:
+    """How far this observation's kit is from what the slot last saw."""
+    if slot.last_observation is None:
+        return NEUTRAL_APPEARANCE_DISTANCE
+    return pairwise_player_distance(slot.last_observation, obs)
+
+
+def _fit_score(slot: PlayerSlot, obs: TrackObservation) -> float:
+    """How well one observation fits one slot, 1.0 down to 0.0.
+
+    ``0.0`` means it cannot be this player: the box is outside the position
+    gate. Half the score is position, half is the within-pair appearance —
+    shoes and physique, which are the only things separating a pair.
+    """
+    if obs.contact_m is None:
+        return 0.0
+    distance = mahalanobis_distance(slot.state, obs.contact_m[0], obs.contact_m[1])
+    if distance > DEFAULT_MAHALANOBIS_GATE:
+        return 0.0
+    position = 1.0 - distance / DEFAULT_MAHALANOBIS_GATE
+    appearance = 1.0 - min(_appearance_distance(slot, obs), 1.0)
+    return _SCORE_POSITION_WEIGHT * position + _SCORE_APPEARANCE_WEIGHT * appearance
+
+
+def _best_one_to_one(
+    lost: Sequence[PlayerSlot],
+    scores: Mapping[tuple[int, int], float],
+) -> dict[int, int]:
+    """Pair lost slots with candidates one-to-one, best total score first."""
+    candidates = max(index for _, index in scores) + 1
+    matrix = np.full((len(lost), candidates), math.inf, dtype=np.float64)
+    for row, slot in enumerate(lost):
+        for index in range(candidates):
+            score = scores.get((slot.slot_id, index), _NOT_AVAILABLE)
+            if score > 0.0:
+                matrix[row, index] = 1.0 - score
+
+    if not np.isfinite(matrix).any():
+        return {}  # every candidate is outside every slot's gate
+
+    rows, columns = linear_sum_assignment(matrix)
+    return {
+        lost[row].slot_id: int(column)
+        for row, column in zip(rows, columns, strict=True)
+        if np.isfinite(matrix[row, column])
+    }
+
+
+def _best_partner_score(
+    slot: PlayerSlot,
+    obs: TrackObservation,
+    slots: Sequence[PlayerSlot],
+) -> tuple[int | None, float]:
+    """The rival of the same pair who wants this observation most."""
+    best_id: int | None = None
+    best_score = 0.0
+    for other in slots:
+        if other.slot_id == slot.slot_id or other.team != slot.team:
+            continue
+        score = _fit_score(other, obs)
+        if score > best_score:
+            best_id, best_score = other.player_id, score
+    return best_id, best_score
+
+
+def _live_partner_is_waiting_for(
+    slot: PlayerSlot,
+    obs: TrackObservation,
+    slots: Sequence[PlayerSlot],
+    observations: Sequence[TrackObservation],
+    margin: float,
+) -> bool:
+    """True when a live pair-mate has nothing else that fits it as well.
+
+    A tracked player of the same pair who is short of measurements would take
+    this box for itself, so it is that player's evidence — handing it to the
+    missing one would leave the tracked player predicted and fabricate the
+    missing one. When that player has a better-fitting box in this mesh, it is
+    not waiting and the return can go ahead.
+    """
+    for other in slots:
+        if other.slot_id == slot.slot_id or other.team != slot.team:
+            continue
+        if other.track_state == STATE_LOST:
+            continue
+        best_for_other = max((_fit_score(other, o) for o in observations), default=0.0)
+        if _fit_score(other, obs) >= best_for_other - margin - _MARGIN_TOLERANCE:
+            return True
+    return False
+
+
+def _contested_partner(
+    slot: PlayerSlot,
+    obs_index: int,
+    assignment: AssignmentResult,
+    by_slot_id: Mapping[int, PlayerSlot],
+) -> int | None:
+    """The partner whose assignment cost for this box is inside the margin."""
+    chosen = assignment.costs.get((slot.slot_id, obs_index))
+    if chosen is None:
+        return None
+    closest_id: int | None = None
+    closest_gap = math.inf
+    for (other_slot_id, other_index), cost in assignment.costs.items():
+        if other_index != obs_index or other_slot_id == slot.slot_id:
+            continue
+        other = by_slot_id[other_slot_id]
+        if other.team != slot.team:
+            continue  # the other team's kit already tells them apart
+        gap = abs(cost - chosen)
+        if gap < closest_gap:
+            closest_id, closest_gap = other.player_id, gap
+    if closest_gap < AMBIGUITY_SCORE_MARGIN + _MARGIN_TOLERANCE:
+        return closest_id
+    return None
+
+
+def _crossing_times(ys: Sequence[float], step_s: float) -> list[float]:
+    """When this y trace crossed the net, in seconds from the grid start.
+
+    A sign change is a crossing at the first sample on the far side; a sample
+    sitting exactly on the line is a crossing at that sample.
+    """
+    times: list[float] = []
+    sign = 0
+    for index, y_m in enumerate(ys):
+        if y_m == 0.0:
+            times.append(index * step_s)
+            continue
+        current = 1 if y_m > 0.0 else -1
+        if sign != 0 and current != sign:
+            times.append(index * step_s)
+        sign = current
+    return times
+
+
+def _merge_back(
+    slots: Sequence[PlayerSlot],
+    changed: Sequence[PlayerSlot],
+) -> list[PlayerSlot]:
+    """The full four-slot list with the reacquired slots swapped in."""
+    by_slot_id = {slot.slot_id: slot for slot in changed}
+    return [by_slot_id.get(slot.slot_id, replace(slot)) for slot in slots]

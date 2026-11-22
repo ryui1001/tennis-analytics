@@ -533,7 +533,7 @@ git commit -m "feat(track): find the consensus anchor for delayed initialisation
 
 共有観測（1つの観測が2人を覆す区間）は Task 7 の一対一性で1スロットだけが更新され、もう一方は `predicted` のままになる — 「1人分の観測で2人の実測を捏造しない」はこれで担保されることをテストで示す。
 
-- [ ] **Step 1: 失敗するテストを書く** `tests/track/test_slots.py`
+- [x] **Step 1: 失敗するテストを書く** `tests/track/test_slots.py`
 
 ```python
 def test_lost_after_predict_max_seconds_without_observation() -> None: ...   # 1.5 s では predicted、1.7 s 累積で lost
@@ -548,26 +548,50 @@ def test_all_four_crossing_y_zero_within_60_s_is_a_switch_event() -> None: ...
 def test_two_crossers_alone_are_not_a_switch_event() -> None: ...
 ```
 
-- [ ] **Step 2: 実行して失敗を確認**
+- [x] **Step 2: 実行して失敗を確認**
 
 Run: `uv run pytest tests/track/test_slots.py -q`
 Expected: FAIL（`No module named 'tennis_analytics.track.slots'`）
 
-- [ ] **Step 3: 実装**
+- [x] **Step 3: 実装**
 
 `advance` と `apply_assignment` の呼び出し順は tracker 側が担う（予測 → 割当 → 超過で lost）。数値はテストに使う合成座標で先に決め、後から動かす場合は Global Constraints の記録義務に従う。
 
-- [ ] **Step 4: 実行して成功を確認 → ruff**
+- [x] **Step 4: 実行して成功を確認 → ruff**
 
 Run: `uv run pytest tests/track/test_slots.py -q && uv run ruff check src tests scripts`
 Expected: PASS、クリーン
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/tennis_analytics/track/slots.py tests/track/test_slots.py
 git commit -m "feat(track): manage four slots through occlusion, loss and side changes"
 ```
+
+> **実装メモ（Task 9 完了時）**: 実装は人手側の指定インターフェースで確定した（本節本文の `Slot` / `advance` / `predicted_for_s` /
+> `Reacquisition` / `SwitchEvent` は使わない）。`PlayerSlot` は `slot_id` / `player_id` / `team` / `state`（`KalmanState`）/
+> `track_state` / `time_since_update_s` / `last_observation` / `confidence` / `ambiguous_with` の9フィールド。
+> 関数は `slots_from_anchor(inits)` / `advance_slots(slots, dt_s, *, process_noise_sd)` / `apply_assignment(slots, observations, assignment)` /
+> `reacquire_lost_slots(slots, unassigned_obs, observations, *, margin)` / `detect_end_switch(y_histories, window_s, *, step_s)` で、
+> **すべて新しい list を返し、渡されたスロットは変更しない**（本文の `-> None` の破壊的更新ではない）。
+> `advance_slots` は `lost` を一切予測せず、`tracked`/`predicted` を `predicted` に落として `time_since_update_s += abs(dt_s)`。
+> `PREDICT_MAX_S` 超で `lost` に遷移し速度を破棄する（位置は保持）。`time_since_update_s` は lost 後もリセットしない
+> （最後に実測してからいつ経ったかの記録は、出力側の confidence 減衰が使うので正直に残す）。負 `dt_s` では位置を巻き戻し、
+> 経過時間は正方向と同じだけ積む。
+> あいまい判定は2箇所に入れる。`apply_assignment` は Task 7 の `AssignmentResult.costs` を読み、**同一チームの競合スロットとの
+> コスト差**が `AMBIGUITY_SCORE_MARGIN` 未満なら `ambiguous_with` に相手 `player_id` を立てて confidence を半減する
+> （異チーム間はウェア色で解けているので立たない）。`reacquire_lost_slots` は lost スロット × 未割当観測をスコア
+> （位置 0.5 + ペア内外観 0.5、`DEFAULT_MAHALANOBIS_GATE` 外は 0）でハンガリアン一対一配分し、同一チームの最多得点スロットと
+> margin 以内なら `ambiguous_with`、外観距離が `REAPPEAR_APPEARANCE_MAX`（0.35・§9 暫定）を超える場合は暫定として半減する。
+> 同チームの**生存**スロットが「この mesh のどの観測よりもその観測を必要としている」ときは復帰させず lost のまま置く
+> （生存者の実測を失踪者の証拠に転用しない）。
+> `detect_end_switch` は bool を返す（事象区間は Task 10 で組み立ててよい）。y 履歴は共通グリッドの列なので、`step_s`
+> （既定 `HISTORY_STEP_S = 1/30`）で秒へ換算し、60 s 窓はサンプリングレートに依存しない。4人に満たない・誰かが一度も横切らない
+> 場合は False。
+> Task 10 への読み替え: 復帰記録（`quality.reacquisitions`）と `switch_events` の区間は slots.py が返さないので、tracker 側が
+> 状態遷移と `detect_end_switch` の結果から作る。コミットメッセージは
+> `feat(track): add four-slot state machine with reacquisition and ambiguity gating`。
 
 ---
 
