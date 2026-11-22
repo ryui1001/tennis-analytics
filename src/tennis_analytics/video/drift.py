@@ -89,11 +89,7 @@ def estimate_drift(anchor_frame: np.ndarray, frame: np.ndarray) -> np.ndarray:
         scale_to_working = np.array([[factor, 0.0, 0.0], [0.0, factor, 0.0], [0.0, 0.0, 1.0]])
         matrix = scale_to_input @ matrix @ scale_to_working
 
-    height, width = anchor_frame.shape[:2]
-    cx, cy = (width - 1) / 2.0, (height - 1) / 2.0
-    dx = float(matrix[0, 0] * cx + matrix[0, 1] * cy + matrix[0, 2]) - cx
-    dy = float(matrix[1, 0] * cx + matrix[1, 1] * cy + matrix[1, 2]) - cy
-    if math.hypot(dx, dy) > MAX_CENTER_DISPLACEMENT_PX:
+    if _center_displacement(matrix, anchor_frame.shape) > MAX_CENTER_DISPLACEMENT_PX:
         raise ValueError("estimated drift exceeds the trustable displacement")
     if abs(math.degrees(math.atan2(float(matrix[1, 0]), float(matrix[0, 0])))) > MAX_ROTATION_DEG:
         raise ValueError("estimated drift rotation exceeds the trustable range")
@@ -168,6 +164,17 @@ def measure_drift_track(
             samples.append(DriftSample(t_s=timestamp, matrix=matrix, ok=True))
             displacements.append(_center_displacement(matrix, frame.shape))
 
+    trusted_flags = _mark_outliers(samples, displacements)
+    return [
+        sample if (not sample.ok or trusted) else DriftSample(sample.t_s, np.eye(3), False)
+        for sample, trusted in zip(samples, trusted_flags, strict=True)
+    ]
+
+
+def _mark_outliers(
+    samples: list[DriftSample], displacements: list[float | None]
+) -> list[bool]:
+    """Flag each sample as trusted or a mis-tracking against its neighbours."""
     trusted_flags: list[bool] = []
     for index, (sample, value) in enumerate(zip(samples, displacements, strict=True)):
         if not sample.ok or value is None:
@@ -175,10 +182,7 @@ def measure_drift_track(
             continue
         median = _neighbour_median(displacements, index)
         trusted_flags.append(median is None or abs(value - median) <= OUTLIER_TOLERANCE_PX)
-    return [
-        sample if (not sample.ok or trusted) else DriftSample(sample.t_s, np.eye(3), False)
-        for sample, trusted in zip(samples, trusted_flags, strict=True)
-    ]
+    return trusted_flags
 
 
 def _neighbour_median(displacements: list[float | None], index: int) -> float | None:
