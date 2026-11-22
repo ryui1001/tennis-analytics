@@ -241,7 +241,7 @@ git commit -m "feat(track): load and validate the observation cache through the 
   - `mahalanobis(predicted: KalmanState, z_m: tuple[float, float], *, measurement_sd_m: float = DEFAULT_MEASUREMENT_SD_M) -> float`（予測位置に対する観測の新息マハラノビス距離。予測共分散 + 観測雑音の 2×2 innovation 共分散で測る）
   - `update(predicted: KalmanState, z_m: tuple[float, float], *, measurement_sd_m: float = DEFAULT_MEASUREMENT_SD_M) -> KalmanState`
 
-- [ ] **Step 1: 失敗するテストを書く** `tests/track/test_kalman.py`
+- [x] **Step 1: 失敗するテストを書く** `tests/track/test_kalman.py`
 
 ```python
 def test_predict_moves_position_by_velocity_times_dt() -> None: ...
@@ -253,21 +253,21 @@ def test_update_pulls_state_towards_the_observation_and_cuts_covariance() -> Non
 def test_repeated_updates_at_the_same_place_converge_to_it() -> None: ...         # 10回の update で pos が z に 0.05 m 以内
 ```
 
-- [ ] **Step 2: 実行して失敗を確認**
+- [x] **Step 2: 実行して失敗を確認**
 
 Run: `uv run pytest tests/track/test_kalman.py -q`
 Expected: FAIL（`No module named 'tennis_analytics.track.kalman'`）
 
-- [ ] **Step 3: 実装**
+- [x] **Step 3: 実装**
 
 標準的な等速モデル（`F = [[I, dt*I], [0, I]]`、離散時間加速度白過程の Q）。閉形式で4×4を扱う。リポジトリに状態オブジェクトの可変ミュータブル状態を残さない（`frozen`）。
 
-- [ ] **Step 4: 実行して成功を確認 → ruff**
+- [x] **Step 4: 実行して成功を確認 → ruff**
 
 Run: `uv run pytest tests/track/test_kalman.py -q && uv run ruff check src tests scripts`
 Expected: PASS、クリーン
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/tennis_analytics/track/kalman.py tests/track/test_kalman.py

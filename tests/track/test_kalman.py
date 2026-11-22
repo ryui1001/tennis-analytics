@@ -1,0 +1,158 @@
+"""Tests for the court-plane constant-velocity Kalman filter.
+
+The filter is the only place S3 carries motion: association and the slot
+state machine read its predictions, never raw observation history. The
+contracts pinned here are the ones downstream tasks rely on:
+
+* positive ``dt_s`` advances position along velocity, negative ``dt_s``
+  rewinds the same mechanism (the backward scan before the anchor);
+* process noise is built from ``abs(dt_s)`` so the covariance never runs
+  backwards, while the mean does;
+* ``update`` consumes the observation, shrinks the covariance and reports
+  the innovation distance so callers can reject a match after the fact;
+* the covariance stays symmetric and positive semidefinite through every
+  arithmetic step, because the Mahalanobis gate takes its square root.
+"""
+
+import itertools
+
+import numpy as np
+import pytest
+
+from tennis_analytics.track.kalman import (
+    DEFAULT_OBS_NOISE_SD_M,
+    DEFAULT_PROCESS_NOISE_SD_M,
+    KalmanState,
+    init_kalman,
+    mahalanobis_distance,
+    predict,
+    update,
+)
+
+
+def _moving_state(x: float = 1.0, y: float = 2.0, vx: float = 3.0, vy: float = -1.5) -> KalmanState:
+    """A state with explicit non-zero velocity and a sane diagonal covariance."""
+    return KalmanState(
+        mean=np.array([x, y, vx, vy], dtype=np.float64),
+        covariance=np.diag([0.25, 0.25, 1.0, 1.0]).astype(np.float64),
+    )
+
+
+def test_init_kalman_starts_at_the_observed_spot_at_rest() -> None:
+    state = init_kalman(1.5, -8.2)
+
+    np.testing.assert_allclose(state.mean, [1.5, -8.2, 0.0, 0.0])
+    np.testing.assert_allclose(state.covariance, np.diag([0.05, 0.05, 4.0, 4.0]))
+    assert state.mean.dtype == np.float64
+    assert state.covariance.shape == (4, 4)
+
+
+def test_init_kalman_honours_the_variance_arguments() -> None:
+    state = init_kalman(0.0, 0.0, pos_var=1.0, vel_var=9.0)
+
+    np.testing.assert_allclose(state.covariance, np.diag([1.0, 1.0, 9.0, 9.0]))
+
+
+def test_defaults_match_the_agreed_provisional_values() -> None:
+    assert DEFAULT_PROCESS_NOISE_SD_M == pytest.approx(0.5)
+    assert DEFAULT_OBS_NOISE_SD_M == pytest.approx(0.25)
+
+
+def test_predict_moves_position_by_velocity_times_dt() -> None:
+    moved = predict(_moving_state(), 0.5)
+
+    np.testing.assert_allclose(moved.mean[:2], [1.0 + 3.0 * 0.5, 2.0 - 1.5 * 0.5], atol=1e-12)
+    np.testing.assert_allclose(moved.mean[2:], [3.0, -1.5], atol=1e-12)
+
+
+def test_predict_grows_the_covariance_monotonically_with_dt() -> None:
+    state = _moving_state()
+    covariances = [predict(state, dt).covariance[:2, :2] for dt in (0.5, 1.0, 2.0)]
+
+    for earlier, later in itertools.pairwise(covariances):
+        assert np.all(np.diag(later) > np.diag(earlier))
+
+
+def test_negative_dt_runs_the_same_mechanism_backwards() -> None:
+    state = _moving_state()
+
+    rewound = predict(predict(state, 0.8), -0.8)
+    np.testing.assert_allclose(rewound.mean, state.mean, atol=1e-9)
+
+    # A single negative step walks position against the velocity vector.
+    back = predict(state, -0.5)
+    np.testing.assert_allclose(back.mean[:2], [1.0 - 3.0 * 0.5, 2.0 + 1.5 * 0.5], atol=1e-12)
+
+    # Only the mean rewinds: process noise never subtracts uncertainty.
+    assert np.all(np.diag(back.covariance) >= np.diag(state.covariance) - 1e-12)
+
+
+def test_mahalanobis_is_zero_at_the_predicted_position() -> None:
+    state = _moving_state()
+    x_m, y_m = state.mean[0], state.mean[1]
+
+    assert mahalanobis_distance(state, x_m, y_m) == pytest.approx(0.0, abs=1e-12)
+
+
+def test_mahalanobis_grows_with_the_innovation() -> None:
+    state = _moving_state()
+
+    near = mahalanobis_distance(state, state.mean[0] + 1.0, state.mean[1])
+    far = mahalanobis_distance(state, state.mean[0] + 3.0, state.mean[1])
+    assert 0.0 < near < far
+
+
+def test_mahalanobis_scales_by_state_covariance_and_observation_noise() -> None:
+    tight = _moving_state()
+    loose = KalmanState(
+        mean=tight.mean.copy(),
+        covariance=np.diag([4.0, 4.0, 1.0, 1.0]).astype(np.float64),
+    )
+    offset = 1.0
+
+    # More positional uncertainty makes the same offset more plausible.
+    assert mahalanobis_distance(loose, offset, 0.0) < mahalanobis_distance(tight, offset, 0.0)
+    # So does noisier measurement.
+    assert mahalanobis_distance(tight, offset, 0.0, obs_noise_sd=1.0) < mahalanobis_distance(
+        tight, offset, 0.0
+    )
+
+
+def test_update_pulls_state_towards_the_observation_and_cuts_covariance() -> None:
+    state = _moving_state()
+    updated, innovation = update(state, 6.0, -1.0)
+
+    old_dist = np.linalg.norm(state.mean[:2] - [6.0, -1.0])
+    new_dist = np.linalg.norm(updated.mean[:2] - [6.0, -1.0])
+    assert new_dist < old_dist
+    assert np.all(np.diag(updated.covariance[:2, :2]) < np.diag(state.covariance[:2, :2]))
+    assert np.trace(updated.covariance) < np.trace(state.covariance)
+    assert innovation > 0.0
+
+
+def test_update_reports_the_innovation_distance_of_the_input_state() -> None:
+    state = _moving_state()
+
+    _, innovation = update(state, 4.0, 0.5)
+    expected = mahalanobis_distance(state, 4.0, 0.5)
+    assert innovation == pytest.approx(expected)
+
+
+def test_repeated_updates_at_the_same_place_converge_to_it() -> None:
+    state = _moving_state()
+
+    # A consistently trustworthy observation (small obs_noise_sd) must pull
+    # the position onto itself within ten updates.
+    for _ in range(10):
+        state, _ = update(state, 5.0, -4.0, obs_noise_sd=0.05)
+    assert np.linalg.norm(state.mean[:2] - [5.0, -4.0]) < 0.05
+
+
+def test_covariance_stays_symmetric_and_positive_semidefinite() -> None:
+    state = init_kalman(0.0, 0.0)
+
+    for dt in (0.5, -0.8, 3.0, -3.0, 0.0):
+        state = predict(state, dt, process_noise_sd=2.0)
+        state, _ = update(state, float(dt), -float(dt), obs_noise_sd=0.1)
+        assert np.allclose(state.covariance, state.covariance.T, atol=1e-12)
+        assert np.linalg.eigvalsh(state.covariance).min() > -1e-12
