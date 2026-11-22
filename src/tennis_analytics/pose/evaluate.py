@@ -24,7 +24,11 @@ import numpy as np
 from tennis_analytics.court.calibration import Calibration
 from tennis_analytics.court.geometry import HALF_LENGTH_M, HALF_WIDTH_M
 from tennis_analytics.court.project import to_court_meters
-from tennis_analytics.detect.base import ANKLE_KEYS, PersonObservation
+from tennis_analytics.detect.base import (
+    ANKLE_KEYS,
+    PersonObservation,
+    bbox_bottom_center,
+)
 from tennis_analytics.pose.feet_annotation import AnnotatedPlayer, FeetAnnotation
 
 DETECTION_RATE_MIN = 0.95
@@ -310,8 +314,7 @@ def candidate_court_point(obs: PersonObservation, cal: Calibration) -> tuple[flo
     """
     if obs.contact_m is not None:
         return obs.contact_m
-    x0, _, x1, y1 = obs.bbox_px
-    foot_px = np.array([(x0 + x1) / 2.0, y1])
+    foot_px = np.array(bbox_bottom_center(obs.bbox_px))
     try:
         metres = to_court_meters(cal, foot_px)
     except ValueError:  # the bbox bottom sits on or beyond the horizon
@@ -342,8 +345,7 @@ def within_court_zone(point_m: tuple[float, float]) -> bool:
 def _foot_distance(obs: PersonObservation, contact_px: tuple[float, float]) -> float:
     if obs.contact_px is not None:
         return math.dist(obs.contact_px, contact_px)
-    x0, _, x1, y1 = obs.bbox_px
-    return math.dist(((x0 + x1) / 2.0, y1), contact_px)
+    return math.dist(bbox_bottom_center(obs.bbox_px), contact_px)
 
 
 def _bbox_covers(obs: PersonObservation, contact_px: tuple[float, float]) -> bool:

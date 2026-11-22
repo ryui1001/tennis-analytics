@@ -8,6 +8,7 @@ from tennis_analytics.detect import base
 from tennis_analytics.detect.base import (
     ANKLE_KEYS,
     PersonObservation,
+    bbox_bottom_center,
     get_backend,
     register_backend,
     with_court_position,
@@ -91,3 +92,7 @@ def test_available_backends_is_a_tuple_of_names() -> None:
     names = base.available_backends()
     assert isinstance(names, tuple)
     assert "tuple-test" in names
+
+
+def test_bbox_bottom_center() -> None:
+    assert bbox_bottom_center((10.0, 20.0, 30.0, 40.0)) == (20.0, 40.0)

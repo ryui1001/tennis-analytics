@@ -57,6 +57,16 @@ def register_backend(name: str, factory: Callable[[], PersonBackend]) -> None:
     _BACKENDS[name] = factory
 
 
+def bbox_bottom_center(bbox_px: tuple[float, float, float, float]) -> tuple[float, float]:
+    """Return ``((x0 + x1) / 2, y1)``: the middle of a bbox's bottom edge.
+
+    One shared rule for the "no usable ankle keypoints" fallback: every
+    consumer of the fallback foot point must agree with the scorer's.
+    """
+    x0, _, x1, y1 = bbox_px
+    return (x0 + x1) / 2.0, y1
+
+
 def available_backends() -> tuple[str, ...]:
     """Return every registered backend name, sorted."""
     return tuple(sorted(_BACKENDS))

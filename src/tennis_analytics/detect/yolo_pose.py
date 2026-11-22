@@ -17,7 +17,11 @@ from typing import Any
 
 import numpy as np
 
-from tennis_analytics.detect.base import PersonObservation, register_backend
+from tennis_analytics.detect.base import (
+    PersonObservation,
+    bbox_bottom_center,
+    register_backend,
+)
 from tennis_analytics.pose.contact import estimate_contact
 
 COCO_KEY_NAMES = (
@@ -136,6 +140,41 @@ def _crop_box(
     return cx0, cy0, max(cx0 + 1, cx1), max(cy0 + 1, cy1)
 
 
+def _project_keypoints(
+    kps: Any, *, cx0: int, cy0: int
+) -> tuple[dict[str, tuple[float, float]], dict[str, float]]:
+    """Map crop-frame keypoints to full-frame pixels (empty when no pose)."""
+    key_px: dict[str, tuple[float, float]] = {}
+    key_conf: dict[str, float] = {}
+    if kps is not None:
+        for key_idx, key_name in enumerate(COCO_KEY_NAMES):
+            px, py, conf = (float(v) for v in kps[key_idx][:3])
+            key_px[key_name] = (cx0 + px, cy0 + py)
+            key_conf[key_name] = conf
+    return key_px, key_conf
+
+
+def _sole_contact(
+    frame_bgr: np.ndarray,
+    key_px: dict[str, tuple[float, float]],
+    key_conf: dict[str, float],
+    bbox: tuple[float, float, float, float],
+) -> tuple[tuple[float, float], float]:
+    """Ground contact from visible ankles, else the bbox bottom fallback."""
+    x0, y0, x1, y1 = bbox
+    ankles = [
+        key_px[COCO_KEY_NAMES[i]]
+        for i in ANKLE_INDICES
+        if key_conf.get(COCO_KEY_NAMES[i], 0.0) >= ANKLE_PRESENT_CONF
+    ]
+    if ankles:
+        mean_ankle_y = sum(py for _, py in ankles) / len(ankles)
+        sole_y = min(y1, mean_ankle_y + ANKLE_SOLE_OFFSET_RATIO * (y1 - y0))
+        est = estimate_contact(frame_bgr, ankles, sole_y)
+        return est.px, est.conf
+    return bbox_bottom_center(bbox), BBOX_FALLBACK_CONTACT_CONF
+
+
 class YoloPoseBackend:
     """Two-stage YOLO person detector + cropped pose estimator."""
 
@@ -172,32 +211,12 @@ class YoloPoseBackend:
         for det, (cx0, cy0, _, _), kps in zip(
             detections, crop_rects, pose_rows, strict=True
         ):
-            x0, y0, x1, y1 = det["bbox"]
-            key_px: dict[str, tuple[float, float]] = {}
-            key_conf: dict[str, float] = {}
-            if kps is not None:
-                for key_idx, key_name in enumerate(COCO_KEY_NAMES):
-                    px, py, conf = (float(v) for v in kps[key_idx][:3])
-                    key_px[key_name] = (cx0 + px, cy0 + py)
-                    key_conf[key_name] = conf
-
-            ankles = [
-                key_px[COCO_KEY_NAMES[i]]
-                for i in ANKLE_INDICES
-                if key_conf.get(COCO_KEY_NAMES[i], 0.0) >= ANKLE_PRESENT_CONF
-            ]
-            if ankles:
-                mean_ankle_y = sum(py for _, py in ankles) / len(ankles)
-                sole_y = min(y1, mean_ankle_y + ANKLE_SOLE_OFFSET_RATIO * (y1 - y0))
-                est = estimate_contact(frame_bgr, ankles, sole_y)
-                contact_px, contact_conf = est.px, est.conf
-            else:
-                contact_px = ((x0 + x1) / 2.0, y1)
-                contact_conf = BBOX_FALLBACK_CONTACT_CONF
+            key_px, key_conf = _project_keypoints(kps, cx0=cx0, cy0=cy0)
+            contact_px, contact_conf = _sole_contact(frame_bgr, key_px, key_conf, det["bbox"])
 
             observations.append(
                 PersonObservation(
-                    bbox_px=(x0, y0, x1, y1),
+                    bbox_px=det["bbox"],
                     key_px=key_px,
                     key_conf=key_conf,
                     contact_px=contact_px,
