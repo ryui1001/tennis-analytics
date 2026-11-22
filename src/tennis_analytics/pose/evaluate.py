@@ -5,7 +5,7 @@ player counts as detected when a candidate observation's bbox — expanded by
 5 % of its height — contains the truth contact point; the error is the
 metre distance on the court plane; the numerator and denominator count only
 players whose truth contact maps inside the court plus its margins (+2 m at
-the sidelines, +5 m past the baselines — measured revision of 2026-11-22,
+the sidelines, +5.5 m past the baselines — measured revision of 2026-11-22,
 see ``COURT_MARGIN_Y_M`` — and fully in frame for the detection rate);
 people outside those margins are never mistakes, only reported as spurious.
 One observation covering two players counts both as detected and shows up in
@@ -39,13 +39,16 @@ ANKLE_CONF_MIN = 0.3
 BBOX_EXPAND_RATIO = 0.05
 COURT_MARGIN_X_M = 2.0
 """Sideline margin beyond which a person is not a player (yet)."""
-COURT_MARGIN_Y_M = 5.0
-"""Baseline margin. Measured revision of 2026-11-22 (+4 m → +5 m): sample2's
-farthest far-back player detects at y = 16.77 m (truth 16.65 m), which needs
-4.889 m past the 11.885 m half-length; the nearest non-player inside the
-sideline band is at 28.9 m (sample1 t=164) and the spectators at ≥ 37.5 m,
-so +5 m (boundary |y| ≤ 16.885 m) admits every playing position and no one
-else. It replaces the +4 m ruling of the same day and the uniform 2 m before.
+COURT_MARGIN_Y_M = 5.5
+"""Baseline margin. Measured revisions of 2026-11-22 (+2 m uniform → +4 m →
++5 m → +5.5 m, each human-approved). +5 m (|y| ≤ 16.885 m) admitted sample2's
+farthest far-back player at y = 16.77 m with no non-player added, but under
+drift correction that far depth resolves roughly 0.2 m per pixel and the same
+player moved across the boundary (t=82.0 label 4: 16.82 m uncorrected,
+17.03 m corrected). +5.5 m (|y| ≤ 17.385 m) keeps every playing position
+inside; the nearest non-player inside the sideline band is still at 28.9 m
+(sample1 t=164) and the spectators at ≥ 37.5 m, so the margin stays ~11 m
+below the first non-player and admits no one new.
 """
 
 

@@ -294,7 +294,7 @@ def test_thresholds_are_the_agreed_numbers() -> None:
     assert ANKLE_CONF_MIN == 0.3
     assert BBOX_EXPAND_RATIO == 0.05
     assert COURT_MARGIN_X_M == 2.0
-    assert COURT_MARGIN_Y_M == 5.0
+    assert COURT_MARGIN_Y_M == 5.5
 
 
 def test_bbox_padding_is_five_percent_of_height_not_width() -> None:
@@ -402,21 +402,22 @@ def test_truth_outside_the_court_margin_leaves_the_denominator() -> None:
     assert summary.detection_rate == pytest.approx(1.0)
 
 
-def test_player_zone_reaches_five_metres_past_the_baselines_two_at_sides() -> None:
-    """Measured revision of 2026-11-22: +5 m ends, +2 m sides.
+def test_player_zone_reaches_five_and_a_half_metres_past_the_baselines_two_at_sides() -> None:
+    """Measured revision of 2026-11-22 (+5.5 m ends, +2 m sides, human-approved).
 
     sample2's far-back waiting players project at y = 16.35/16.65 m (truth)
-    and their detections at 16.45/16.77 m — inside a +5 m end margin
-    (|y| ≤ 16.885) though outside the older +4 m. The nearest non-player in
-    the sideline band sits at y = 28.9 m (sample1 t=164) and the sample2
-    spectators at y ≥ 37.5 m, so they all stay out. The end-zone observations
-    must also be match candidates, not off-court spurious.
+    and their detections reach 17.03 m once the drift correction is composed
+    on - inside a +5.5 m end margin (|y| ≤ 17.385) though outside the older
+    +5 m. The nearest non-player in the sideline band sits at y = 28.9 m
+    (sample1 t=164) and the sample2 spectators at y ≥ 37.5 m, so they all
+    stay out. The end-zone observations must also be match candidates, not
+    off-court spurious.
     """
     cal = _cal(scale=60.0)
     annotation = _annotation(
         _truth("1", (78.6, 999.0)),  # sample2 t=82 GT (1.31, 16.65) m
         _truth("2", (447.0, 46.0)),  # spectator band (7.45, 0.77): inside x, fine
-        _truth("3", (342.0, 1068.6)),  # (5.7, 17.81) m: beyond +5 m, stays out
+        _truth("3", (342.0, 1068.6)),  # (5.7, 17.81) m: beyond +5.5 m, stays out
     )
     obs_far = _obs((78.6, 1006.4), (1.284, 16.774))  # t=82 detection metres
     obs_spectator = _obs((447.0, 2274.6), (7.45, 37.91))  # y = 37.9 m: out
@@ -433,7 +434,7 @@ def test_player_zone_reaches_five_metres_past_the_baselines_two_at_sides() -> No
 def test_within_court_zone_boundaries_are_inclusive() -> None:
     end_edge = HALF_LENGTH_M + COURT_MARGIN_Y_M
     side_edge = HALF_WIDTH_M + COURT_MARGIN_X_M
-    assert within_court_zone((0.0, end_edge))  # exactly the 5 m end boundary
+    assert within_court_zone((0.0, end_edge))  # exactly the 5.5 m end boundary
     assert within_court_zone((side_edge, 0.0))  # exactly the 2 m side boundary
     assert not within_court_zone((0.0, end_edge + 0.01))
     assert not within_court_zone((side_edge + 0.01, 0.0))
