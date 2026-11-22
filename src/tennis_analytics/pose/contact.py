@@ -31,6 +31,20 @@ _MIN_COMPONENT_ASPECT = 3.0
 
 _PATCH_HALF = 2
 _BODY_EDGE_MARGIN_PX = 10.0
+_BODY_HORIZON_HALF_PX = 120
+"""Half-width of the vertical strip searched for a body-connected dark component."""
+
+_COURT_RING_NEAR_PX = 30
+_COURT_RING_FAR_PX = 60
+_COURT_BAND_HALF_PX = 10
+_COURT_SIDE_NEAR_PX = 60
+_COURT_SIDE_FAR_PX = 100
+"""Distances of the court sample rings around a candidate: two along the
+vertical (above/below), two along the horizontal (left/right)."""
+
+_CONTACT_CONF_TWO_ANKLES = 0.9
+_CONTACT_CONF_ONE_ANKLE = 0.6
+"""Both ankles visible and agreeing is stronger evidence than a single one."""
 
 
 @dataclass(frozen=True)
@@ -62,7 +76,7 @@ def estimate_contact(
     grey = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
     if _in_cast_shadow(grey, u, float(person_bottom_px)):
         return ContactEstimate(None, 0.0, "in_shadow")
-    conf = 0.9 if len(ankles_px) >= 2 else 0.6
+    conf = _CONTACT_CONF_TWO_ANKLES if len(ankles_px) >= 2 else _CONTACT_CONF_ONE_ANKLE
     return ContactEstimate((u, float(person_bottom_px)), conf, "ok")
 
 
@@ -83,11 +97,13 @@ def _in_cast_shadow(grey: np.ndarray, u: float, bottom: float) -> bool:
 
 def _court_brightness(grey: np.ndarray, u: int, v: int) -> float:
     height, width = grey.shape
+    n, f = _COURT_RING_NEAR_PX, _COURT_RING_FAR_PX
+    side, sn, sf = _COURT_BAND_HALF_PX, _COURT_SIDE_NEAR_PX, _COURT_SIDE_FAR_PX
     boxes = [
-        grey[max(v - 60, 0):max(v - 30, 1), max(u - 20, 0):min(u + 20, width)],
-        grey[max(v + 30, 0):min(v + 60, height), max(u - 20, 0):min(u + 20, width)],
-        grey[max(v - 10, 0):min(v + 10, height), max(u - 100, 0):max(u - 60, 1)],
-        grey[max(v - 10, 0):min(v + 10, height), min(u + 60, width - 1):min(u + 100, width)],
+        grey[max(v - f, 0):max(v - n, 1), max(u - 20, 0):min(u + 20, width)],
+        grey[max(v + n, 0):min(v + f, height), max(u - 20, 0):min(u + 20, width)],
+        grey[max(v - side, 0):min(v + side, height), max(u - sf, 0):max(u - sn, 1)],
+        grey[max(v - side, 0):min(v + side, height), min(u + sn, width - 1):min(u + sf, width)],
     ]
     samples = [float(np.median(box)) for box in boxes if box.size > 0]
     if not samples:
@@ -99,23 +115,23 @@ def _strip_touching_body(
     grey: np.ndarray, u: int, v: int, court: float, bottom: float
 ) -> bool:
     height, width = grey.shape
+    region_top = max(int(bottom) - int(_BODY_EDGE_MARGIN_PX), 0)
+    column_left = max(u - _BODY_HORIZON_HALF_PX, 0)
+    row_in_region = int(bottom) - region_top
+    column_in_region = u - column_left
     region = grey[
-        max(int(bottom) - int(_BODY_EDGE_MARGIN_PX), 0):height,
-        max(u - 120, 0):min(u + 120, width),
+        region_top:height,
+        column_left:min(u + _BODY_HORIZON_HALF_PX, width),
     ]
     mask = (region < _COMPONENT_DARK_RATIO * court).astype(np.uint8)
-    if mask[int(bottom) - max(int(bottom) - int(_BODY_EDGE_MARGIN_PX), 0),
-            u - max(u - 120, 0)] == 0:
+    if mask[row_in_region, column_in_region] == 0:
         return False
     n_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
     if n_labels <= 1:
         return False
-    label = labels[
-        int(bottom) - max(int(bottom) - int(_BODY_EDGE_MARGIN_PX), 0),
-        u - max(u - 120, 0),
-    ]
+    label = labels[row_in_region, column_in_region]
     _, _, w, h, _ = stats[label]
     if w <= 0 or h / w < _MIN_COMPONENT_ASPECT:
         return False
-    top_y = max(int(bottom) - int(_BODY_EDGE_MARGIN_PX), 0) + int(stats[label][1])
+    top_y = region_top + int(stats[label][1])
     return top_y <= bottom + _BODY_EDGE_MARGIN_PX
