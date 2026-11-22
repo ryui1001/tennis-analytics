@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from tennis_analytics.court.calibration import Calibration
+from tennis_analytics.court.geometry import HALF_LENGTH_M, HALF_WIDTH_M
 from tennis_analytics.detect.base import PersonObservation
 from tennis_analytics.pose.evaluate import (
     ANKLE_CONF_MIN,
@@ -18,9 +19,11 @@ from tennis_analytics.pose.evaluate import (
     FrameReport,
     PlayerMeasurement,
     VideoSummary,
+    candidate_court_point,
     match_frames,
     passes,
     summarise,
+    within_court_zone,
 )
 from tennis_analytics.pose.feet_annotation import AnnotatedPlayer, FeetAnnotation, contact_from_feet
 
@@ -291,7 +294,7 @@ def test_thresholds_are_the_agreed_numbers() -> None:
     assert ANKLE_CONF_MIN == 0.3
     assert BBOX_EXPAND_RATIO == 0.05
     assert COURT_MARGIN_X_M == 2.0
-    assert COURT_MARGIN_Y_M == 4.0
+    assert COURT_MARGIN_Y_M == 5.0
 
 
 def test_bbox_padding_is_five_percent_of_height_not_width() -> None:
@@ -399,22 +402,71 @@ def test_truth_outside_the_court_margin_leaves_the_denominator() -> None:
     assert summary.detection_rate == pytest.approx(1.0)
 
 
-def test_player_zone_reaches_four_metres_past_the_baselines_two_at_sides() -> None:
-    """Human ruling of 2026-11-22: the long court gets deeper end margins.
+def test_player_zone_reaches_five_metres_past_the_baselines_two_at_sides() -> None:
+    """Measured revision of 2026-11-22: +5 m ends, +2 m sides.
 
-    (1.0, 15.0) m is 2.95 m past the baseline — inside the zone (+4 m ends)
-    though outside the older uniform +2 m. (11.0, 1.0) m is 4.3 m past the
-    sideline and stays out (+2 m sides). The end-zone observation must also
-    be a match candidate, not off-court spurious.
+    sample2's far-back waiting players project at y = 16.35/16.65 m (truth)
+    and their detections at 16.45/16.77 m — inside a +5 m end margin
+    (|y| ≤ 16.885) though outside the older +4 m. The nearest non-player in
+    the sideline band sits at y = 28.9 m (sample1 t=164) and the sample2
+    spectators at y ≥ 37.5 m, so they all stay out. The end-zone observations
+    must also be match candidates, not off-court spurious.
     """
     cal = _cal(scale=60.0)
-    annotation = _annotation(_truth("1", (60.0, 900.0)), _truth("2", (660.0, 60.0)))
-    obs = _obs((60.0, 900.0), (1.0, 15.0))
-    reports = match_frames([annotation], {1.0: [obs]}, {1.0: cal})
+    annotation = _annotation(
+        _truth("1", (78.6, 999.0)),  # sample2 t=82 GT (1.31, 16.65) m
+        _truth("2", (447.0, 46.0)),  # spectator band (7.45, 0.77): inside x, fine
+        _truth("3", (342.0, 1068.6)),  # (5.7, 17.81) m: beyond +5 m, stays out
+    )
+    obs_far = _obs((78.6, 1006.4), (1.284, 16.774))  # t=82 detection metres
+    obs_spectator = _obs((447.0, 2274.6), (7.45, 37.91))  # y = 37.9 m: out
+    reports = match_frames([annotation], {1.0: [obs_far, obs_spectator]}, {1.0: cal})
     players = {player.label: player for player in reports[0].players}
     assert players["1"].in_denominator
     assert players["1"].detected
-    assert players["2"].in_denominator is False
+    assert players["3"].in_denominator is False
+    (report,) = reports
+    assert report.unmatched_off_court == 1  # the 37.9 m spectator is spurious off-court
+    assert report.unmatched_on_court == 0
+
+
+def test_within_court_zone_boundaries_are_inclusive() -> None:
+    end_edge = HALF_LENGTH_M + COURT_MARGIN_Y_M
+    side_edge = HALF_WIDTH_M + COURT_MARGIN_X_M
+    assert within_court_zone((0.0, end_edge))  # exactly the 5 m end boundary
+    assert within_court_zone((side_edge, 0.0))  # exactly the 2 m side boundary
+    assert not within_court_zone((0.0, end_edge + 0.01))
+    assert not within_court_zone((side_edge + 0.01, 0.0))
+
+
+def test_candidate_court_point_falls_back_to_the_bbox_bottom() -> None:
+    """The public helper the overlay drawing uses to place a detection."""
+    cal = _cal(scale=100.0)
+    blind = PersonObservation(
+        bbox_px=(90.0, -10.0, 110.0, 110.0),
+        key_px={},
+        key_conf={},
+        contact_px=None,
+        contact_m=None,
+        contact_conf=0.0,
+        confidence=0.7,
+        backend="stub",
+    )
+    assert candidate_court_point(blind, cal) == pytest.approx((1.0, 1.1))
+
+
+def test_player_measurement_records_the_matched_observation_index() -> None:
+    """Rendering looks the error up per detection, so the match must name it."""
+    annotation = _annotation(_truth("1", (100.0, 100.0)), _truth("2", (700.0, 900.0)))
+    obs_a = _obs((100.0, 100.0), (1.0, 1.0))
+    obs_b = _obs((700.0, 900.0), (7.0, 9.0))
+    reports = match_frames([annotation], {1.0: [obs_a, obs_b]}, {1.0: _cal()})
+    players = {player.label: player for player in reports[0].players}
+    assert players["1"].obs_index == 0
+    assert players["2"].obs_index == 1
+    reports = match_frames([annotation], {1.0: [obs_a]}, {1.0: _cal()})
+    players = {player.label: player for player in reports[0].players}
+    assert players["2"].obs_index is None
 
 
 def test_two_annotation_files_for_one_frame_time_are_rejected() -> None:

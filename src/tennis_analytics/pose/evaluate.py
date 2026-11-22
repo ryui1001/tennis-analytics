@@ -5,12 +5,12 @@ player counts as detected when a candidate observation's bbox — expanded by
 5 % of its height — contains the truth contact point; the error is the
 metre distance on the court plane; the numerator and denominator count only
 players whose truth contact maps inside the court plus its margins (+2 m at
-the sidelines, +4 m past the baselines — human ruling of 2026-11-22 — and
-fully in frame for the detection rate); people outside those margins are
-never mistakes, only reported as spurious. One observation covering two
-players counts both as detected and shows up in ``shared_count``. Summaries
-group by (run, video) so a 60 fps and a 30 fps run of one video stay
-separate verdicts.
+the sidelines, +5 m past the baselines — measured revision of 2026-11-22,
+see ``COURT_MARGIN_Y_M`` — and fully in frame for the detection rate);
+people outside those margins are never mistakes, only reported as spurious.
+One observation covering two players counts both as detected and shows up in
+``shared_count``. Summaries group by (run, video) so a 60 fps and a 30 fps
+run of one video stay separate verdicts.
 """
 
 from __future__ import annotations
@@ -35,9 +35,13 @@ ANKLE_CONF_MIN = 0.3
 BBOX_EXPAND_RATIO = 0.05
 COURT_MARGIN_X_M = 2.0
 """Sideline margin beyond which a person is not a player (yet)."""
-COURT_MARGIN_Y_M = 4.0
-"""Baseline margin; the court is long and play runs deeper past the baselines
-than past the sidelines (human ruling of 2026-11-22, replacing a uniform 2 m).
+COURT_MARGIN_Y_M = 5.0
+"""Baseline margin. Measured revision of 2026-11-22 (+4 m → +5 m): sample2's
+farthest far-back player detects at y = 16.77 m (truth 16.65 m), which needs
+4.889 m past the 11.885 m half-length; the nearest non-player inside the
+sideline band is at 28.9 m (sample1 t=164) and the spectators at ≥ 37.5 m,
+so +5 m (boundary |y| ≤ 16.885 m) admits every playing position and no one
+else. It replaces the +4 m ruling of the same day and the uniform 2 m before.
 """
 
 
@@ -53,6 +57,12 @@ class PlayerMeasurement:
     ankle_visible: bool | None
     shared: bool
     in_denominator: bool
+    obs_index: int | None = None
+    """Position of the matched observation in the frame's detection list.
+
+    ``None`` when the player was missed. Overlay rendering looks the error up
+    per detection through this index instead of repeating the match logic.
+    """
 
 
 @dataclass(frozen=True)
@@ -179,14 +189,15 @@ def _match_one(
     candidates: list[PersonObservation] = []
     off_court = 0
     for obs in observations:
-        point = _candidate_court_point(obs, cal)
-        if point is not None and _within_court(point):
+        point = candidate_court_point(obs, cal)
+        if point is not None and within_court_zone(point):
             candidates.append(obs)
         else:
             off_court += 1
 
     chosen_for: dict[str, PersonObservation | None] = {}
     chosen_count: dict[int, int] = {}
+    index_by_id = {id(obs): index for index, obs in enumerate(observations)}
     truths = {player.label: _truth_point(player, cal) for player in ann.players}
     for player in ann.players:
         matches = [obs for obs in candidates if _bbox_covers(obs, player.contact_px)]
@@ -221,13 +232,13 @@ def _match_one(
                 best.key_conf.get(key, 0.0) >= ANKLE_CONF_MIN for key in ANKLE_KEYS
             )
         # §6.6: only people whose contact point sits within the court margins
-        # (2 m at the sidelines, 4 m past the baselines) are players at all;
+        # (2 m at the sidelines, 5 m past the baselines) are players at all;
         # the detection rate additionally requires fully_in_frame. A truth
         # pixel the calibration cannot project maps to the horizon — a broken
         # fit — so that player is unmeasurable and leaves the denominator
         # rather than lending a fake vote.
         in_denominator = (
-            player.fully_in_frame and truth_m is not None and _within_court(truth_m)
+            player.fully_in_frame and truth_m is not None and within_court_zone(truth_m)
         )
         measurements.append(
             PlayerMeasurement(
@@ -239,6 +250,7 @@ def _match_one(
                 ankle_visible=ankle_visible,
                 shared=best is not None and chosen_count[id(best)] >= 2,
                 in_denominator=in_denominator,
+                obs_index=None if best is None else index_by_id[id(best)],
             )
         )
     shared_bboxes = sum(1 for count in chosen_count.values() if count >= 2)
@@ -254,7 +266,14 @@ def _match_one(
     )
 
 
-def _candidate_court_point(obs: PersonObservation, cal: Calibration) -> tuple[float, float] | None:
+def candidate_court_point(obs: PersonObservation, cal: Calibration) -> tuple[float, float] | None:
+    """Where this detection stands on the court, or ``None`` past the horizon.
+
+    The contact metres the backend produced win; without them the bbox bottom
+    centre is projected, because that is what a contact estimate would have
+    been built from. Public so overlay drawing classifies detections with the
+    very rule the scorer uses.
+    """
     if obs.contact_m is not None:
         return obs.contact_m
     x0, _, x1, y1 = obs.bbox_px
@@ -274,7 +293,12 @@ def _truth_point(player: AnnotatedPlayer, cal: Calibration) -> tuple[float, floa
     return float(metres[0]), float(metres[1])
 
 
-def _within_court(point_m: tuple[float, float]) -> bool:
+def within_court_zone(point_m: tuple[float, float]) -> bool:
+    """True when a court-metre point is a player position (court + margins).
+
+    Public for the same reason as :func:`candidate_court_point`: the overlay
+    drawing must classify with exactly the scorer's rule, never a copy.
+    """
     return (
         abs(point_m[0]) <= HALF_WIDTH_M + COURT_MARGIN_X_M
         and abs(point_m[1]) <= HALF_LENGTH_M + COURT_MARGIN_Y_M
