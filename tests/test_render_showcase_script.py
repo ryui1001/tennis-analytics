@@ -33,10 +33,10 @@ FRAMES = 480  # 8 s at 60 fps
 TIMES = [2.5, 3.5, 4.5]
 
 
-def _cal() -> Calibration:
-    # court metre (x, y) -> pixel (100x, 100y), no distortion
+def _cal(scale: float = 100.0) -> Calibration:
+    # court metre (x, y) -> pixel (scale*x, scale*y), no distortion
     return Calibration(
-        H=np.array([[100.0, 0.0, 0.0], [0.0, 100.0, 0.0], [0.0, 0.0, 1.0]]),
+        H=np.array([[scale, 0.0, 0.0], [0.0, scale, 0.0], [0.0, 0.0, 1.0]]),
         reproj_error_px=1.0,
         inlier_lines=6,
         support=0.99,
@@ -48,7 +48,7 @@ def _cal() -> Calibration:
     )
 
 
-def _prepare(tmp_path: Path) -> tuple[Path, Path, Path]:
+def _prepare(tmp_path: Path, *, cal: Calibration | None = None) -> tuple[Path, Path, Path]:
     """A static video, its high-confidence shot calibration, 3 annotations."""
     video = tmp_path / "clip-60p.mp4"
     write_static_video(video, fps=FPS, frames=FRAMES)
@@ -57,7 +57,7 @@ def _prepare(tmp_path: Path) -> tuple[Path, Path, Path]:
     shot = shot_at(video, TIMES[0])
     assert shot is not None
     save_calibration(
-        _cal(),
+        cal or _cal(),
         cache / f"{video.stem}_shot_{shot.start_s:.1f}_{shot.end_s:.1f}.json",
         video=video.name,
     )
@@ -100,14 +100,17 @@ def _run(
     out: Path,
     cache: Path,
     times: str = "",
+    plan: list | None = None,
+    extra: list[str] | None = None,
 ) -> subprocess.CompletedProcess:
-    plan = [
-        [
-            {"bbox": [90.0, -10.0, 110.0, 110.0], "contact": [100.0, 100.0]},
-            {"bbox": [190.0, 90.0, 210.0, 210.0], "contact": [200.0, 200.0]},
+    if plan is None:
+        plan = [
+            [
+                {"bbox": [90.0, -10.0, 110.0, 110.0], "contact": [100.0, 100.0]},
+                {"bbox": [190.0, 90.0, 210.0, 210.0], "contact": [200.0, 200.0]},
+            ]
+            for _ in TIMES
         ]
-        for _ in TIMES
-    ]
     env = {
         **os.environ,
         "S2_STUB_PLAN": json.dumps(plan),
@@ -131,6 +134,8 @@ def _run(
     ]
     if times:
         argv += ["--times", times]
+    if extra:
+        argv += extra
     return subprocess.run(argv, check=False, capture_output=True, text=True, env=env, timeout=300)
 
 
@@ -163,3 +168,41 @@ def test_times_mode_renders_without_annotations(tmp_path: Path) -> None:
     names = sorted(p.name for p in out.glob("*.png"))
     assert names == ["clip-60p_t1.5.png", "clip-60p_t2.5.png"]
     assert "rendered 2 frame" in proc.stdout
+
+
+def test_margin_options_move_the_player_judgement(tmp_path: Path) -> None:
+    """The judging zone is anisotropic: the court is long, ends get more room.
+
+    A contact projecting to court (2.0, 15.0) m sits outside court + 2 m in
+    the end direction but inside the default + 4 m, so the default run must
+    draw its yellow contact cross while ``--margin-y-m 2.0`` must not.
+    """
+    video, _annotations, cache = _prepare(tmp_path, cal=_cal(scale=30.0))
+    plan = [[{"bbox": [50.0, 340.0, 70.0, 460.0], "contact": [60.0, 450.0]}]]
+
+    wide = tmp_path / "wide"
+    proc = _run(video, tmp_path / "none", wide, cache, times="2.5", plan=plan)
+    assert "Traceback" not in proc.stderr, proc.stderr
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    tight = tmp_path / "tight"
+    proc = _run(
+        video,
+        tmp_path / "none",
+        tight,
+        cache,
+        times="2.5",
+        plan=plan,
+        extra=["--margin-x-m", "2.0", "--margin-y-m", "2.0"],
+    )
+    assert "Traceback" not in proc.stderr, proc.stderr
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    def contact_pixel(out: Path) -> tuple[int, int, int]:
+        path = out / "clip-60p_t2.5.png"
+        img = cv2.imdecode(np.fromfile(str(path), dtype=np.uint8), cv2.IMREAD_COLOR)
+        assert img is not None, path
+        return (int(img[450, 60][0]), int(img[450, 60][1]), int(img[450, 60][2]))
+
+    assert contact_pixel(wide) == (0, 255, 255)  # player: the contact cross is drawn
+    assert contact_pixel(tight) != (0, 255, 255)  # outside: grey box, no cross

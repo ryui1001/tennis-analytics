@@ -117,17 +117,22 @@ def _draw_filled_court(canvas: np.ndarray, cal: Calibration, scale: float) -> No
         cv2.polylines(canvas, [np.round(points).astype(np.int32)], False, colour, thickness, cv2.LINE_AA)
 
 
-def _is_player(obs: PersonObservation) -> bool:
-    """The §6.6 player test: a contact point projected inside court + 2 m.
+def _is_player(obs: PersonObservation, margin_x_m: float, margin_y_m: float) -> bool:
+    """The player test: a contact point projected inside court + margins.
 
     Spectators, referees and ball kids are detections too, but the showcase
-    exists to show *player* extraction, so only on-court contacts get full
-    treatment; the rest stay visible as faint boxes for honesty.
+    exists to show *player* extraction, so only contacts inside the judging
+    zone get full treatment; the rest stay visible as faint boxes for
+    honesty. The court is long (24.1 x 13.31 m) and play runs past the
+    baselines deeper than past the sidelines, so the end margin is allowed
+    to differ from the side one (this tool's default: +2 m sides, +4 m
+    ends; the acceptance criterion in ``pose/evaluate`` stays a uniform 2 m
+    until the human partner approves a change).
     """
     if obs.contact_m is None:
         return False
     x, y = obs.contact_m
-    return abs(x) <= HALF_WIDTH_M + 2.0 and abs(y) <= HALF_LENGTH_M + 2.0
+    return abs(x) <= HALF_WIDTH_M + margin_x_m and abs(y) <= HALF_LENGTH_M + margin_y_m
 
 
 def _draw_person(
@@ -137,7 +142,7 @@ def _draw_person(
     scale: float,
 ) -> None:
     x0, y0, x1, y1 = (round(float(v)) for v in obs.bbox_px)
-    cv2.rectangle(canvas, (x0, y0), (x1, y1), colour, max(2, round(2 * scale)), cv2.LINE_AA)
+    cv2.rectangle(canvas, (x0, y0), (x1, y1), colour, max(1, round(1.0 * scale)), cv2.LINE_AA)
 
     for key_a, key_b in _COCO_SKELETON:
         if (
@@ -148,17 +153,17 @@ def _draw_person(
         ):
             pa = (round(obs.key_px[key_a][0]), round(obs.key_px[key_a][1]))
             pb = (round(obs.key_px[key_b][0]), round(obs.key_px[key_b][1]))
-            cv2.line(canvas, pa, pb, colour, max(2, round(2 * scale)), cv2.LINE_AA)
+            cv2.line(canvas, pa, pb, colour, max(1, round(1.0 * scale)), cv2.LINE_AA)
 
     for name, (u, v) in obs.key_px.items():
         if obs.key_conf.get(name, 0.0) < _KEYPOINT_CONF_MIN:
             continue
-        cv2.circle(canvas, (round(float(u)), round(float(v))), max(3, round(4 * scale)), colour, -1)
+        cv2.circle(canvas, (round(float(u)), round(float(v))), max(2, round(2.0 * scale)), colour, -1)
 
     if obs.contact_px is not None:
         u, v = (round(float(c)) for c in obs.contact_px)
         size = round(10 * scale)
-        cv2.drawMarker(canvas, (u, v), _COLOUR_CONTACT, cv2.MARKER_CROSS, 2 * size, max(2, round(2 * scale)))
+        cv2.drawMarker(canvas, (u, v), _COLOUR_CONTACT, cv2.MARKER_CROSS, 2 * size, max(1, round(1.0 * scale)))
         if obs.contact_m is not None:
             _text(
                 canvas,
@@ -202,6 +207,8 @@ def render_frame(
     *,
     video_name: str,
     t_s: float,
+    margin_x_m: float,
+    margin_y_m: float,
 ) -> np.ndarray:
     """Compose one showcase image (court + people + ground truth + header).
 
@@ -211,8 +218,8 @@ def render_frame(
     canvas = frame.copy()
     scale = max(1.0, canvas.shape[1] / 1600.0)
     _draw_filled_court(canvas, cal, scale)
-    players = [obs for obs in observations if _is_player(obs)]
-    others = [obs for obs in observations if not _is_player(obs)]
+    players = [obs for obs in observations if _is_player(obs, margin_x_m, margin_y_m)]
+    others = [obs for obs in observations if not _is_player(obs, margin_x_m, margin_y_m)]
     for obs in others:
         x0, y0, x1, y1 = (round(float(v)) for v in obs.bbox_px)
         cv2.rectangle(canvas, (x0, y0), (x1, y1), (150, 150, 150), 1, cv2.LINE_AA)
@@ -231,7 +238,8 @@ def render_frame(
         _COLOUR_TEXT,
     )
     legend = (
-        "court fill+lines: calibration  |  colour box & skeleton: player (court + 2 m)"
+        f"court fill+lines: calibration  |  colour box & skeleton: player"
+        f" (court +{margin_x_m:g} m sides / +{margin_y_m:g} m ends)"
         "  |  grey box: other detection"
     )
     if ann is not None:
@@ -291,12 +299,14 @@ def run(args: argparse.Namespace) -> int:
             backend.name,
             video_name=video.name,
             t_s=t_s,
+            margin_x_m=args.margin_x_m,
+            margin_y_m=args.margin_y_m,
         )
         path = args.out / f"{video.stem}_t{t_s:.1f}.png"
         cv2.imwrite(str(path), canvas)
         median = float(np.median(errors)) if errors else float("nan")
         print(
-            f"t={t_s:8.1f}  players={sum(1 for o in observations if _is_player(o))}"
+            f"t={t_s:8.1f}  players={sum(1 for o in observations if _is_player(o, args.margin_x_m, args.margin_y_m))}"
             f"/{len(observations)}  scored={len(errors)}"
             f"  median err={median:.3f} m  -> {path.name}"
         )
@@ -320,6 +330,18 @@ def main() -> None:
         "--times",
         default="",
         help="comma-separated seconds to render instead of the annotated frames (no GT layer)",
+    )
+    parser.add_argument(
+        "--margin-x-m",
+        type=float,
+        default=2.0,
+        help="side (width-direction) margin beyond the court for the player zone (default 2 m)",
+    )
+    parser.add_argument(
+        "--margin-y-m",
+        type=float,
+        default=4.0,
+        help="end (length-direction) margin beyond the court for the player zone (default 4 m)",
     )
     args = parser.parse_args()
     sys.exit(run(args))
