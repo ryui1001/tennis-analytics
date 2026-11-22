@@ -149,19 +149,21 @@ def _homography_from_fit_values(values: np.ndarray) -> np.ndarray:
 def _marking_distance_residuals(
     H: np.ndarray,
     k1: float,
-    pairs: Sequence[tuple[CourtLine, InfiniteLine]],
+    lines: Sequence[CourtLine],
     distance: np.ndarray,
     n_points: int,
     cap: float,
 ) -> list[np.ndarray] | None:
     """Per-marking capped distances to white, or ``None`` at the horizon.
 
-    ``None`` means one marking projected through the horizon and the whole
-    batch of residuals is meaningless; the caller substitutes a fixed cost.
+    Only the projected marking matters here: the residual is the painted
+    pixel's distance, so no detected line is needed to ask it. ``None`` means
+    one marking projected through the horizon and the whole batch of
+    residuals is meaningless; the caller substitutes a fixed cost.
     """
     height, width = distance.shape
     residuals: list[np.ndarray] = []
-    for court_line, _ in pairs:
+    for court_line in lines:
         points = _visible_samples(H, court_line, n_points, k1=k1, image_shape=(height, width))
         if points is None:
             return None
@@ -204,6 +206,29 @@ def _service_t_distance_residuals(
     return on_paint
 
 
+def _mask_stage_lines(pairs: Sequence[tuple[CourtLine, InfiniteLine]]) -> list[CourtLine]:
+    """The markings the mask stage fits against.
+
+    The associated markings, plus the centre service line whether or not a
+    detected line was associated with it. The centre line spans only the
+    service band, which is shorter than the segment floor the detector uses
+    (6% of the frame width), so on a camera behind the baseline it is never
+    associated and used to drop out of the fit entirely: the tournament
+    footage then sat 3.1 px off its own centre line while every outer marking
+    landed within a pixel, and the refinement was blind to it. Adding the two
+    service-T junctions instead does not help - both sit on service lines the
+    outer evidence already fits, so their distance to white stays near zero
+    however the centre line is angled about them. Only the centre marking's
+    own samples turn that angular error into a residual, and the cap keeps
+    the pull bounded where the paint is occluded or absent.
+    """
+    lines = [court_line for court_line, _ in pairs]
+    if not any(line.name == "centre_service" for line in lines):
+        centre = next(line for line in court_markings() if line.name == "centre_service")
+        lines.append(centre)
+    return lines
+
+
 def _distance_residuals(
     values: np.ndarray,
     pairs: Sequence[tuple[CourtLine, InfiniteLine]],
@@ -228,12 +253,11 @@ def _distance_residuals(
     width = distance.shape[1]
     cap = MASK_FIT_CAP_PX * max(1.0, width / 1920.0)
     n_points = n_samples + 1
-    junction_count = 2 if any(line.name == "centre_service" for line, _ in pairs) else 0
-    residuals = _marking_distance_residuals(H, k1, pairs, distance, n_points, cap)
+    lines = _mask_stage_lines(pairs)
+    residuals = _marking_distance_residuals(H, k1, lines, distance, n_points, cap)
     if residuals is None:
-        return np.full(n_points * len(pairs) + junction_count, cap)
-    if junction_count:
-        residuals.append(_service_t_distance_residuals(H, k1, distance, cap))
+        return np.full(n_points * len(lines) + 2, cap)
+    residuals.append(_service_t_distance_residuals(H, k1, distance, cap))
     return np.concatenate(residuals)
 
 

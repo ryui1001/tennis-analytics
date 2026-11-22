@@ -39,7 +39,13 @@ from tennis_analytics.court.solve import (
 )
 from tennis_analytics.court.solve_candidates import _select_best_candidate
 from tennis_analytics.court.solve_measure import _distance_map
-from tennis_analytics.court.solve_refine import _associate, _refine
+from tennis_analytics.court.solve_refine import _associate, _distance_residuals, _refine
+
+# ``calibration._fit_mask`` floors segment length at 6% of the frame width,
+# which is 115.2 px on a 1920px frame - longer than the centre service line
+# ever spans from a camera behind the baseline, so no detected line can be
+# associated with it in production.
+PRODUCTION_MIN_SEGMENT_PX = 115.2
 
 IMAGE_SHAPE = (1080, 1920)
 CORNERS_M = np.array(
@@ -180,3 +186,105 @@ def test_refine_pulls_the_deep_centre_back_onto_its_paint() -> None:
     drift = np.abs(refined @ normal + offset)
     assert drift[0] <= 3.0, f"near service-T sits {drift[0]:.1f} px off its paint"
     assert drift[1] <= 3.0, f"far service-T sits {drift[1]:.1f} px off its paint"
+
+
+def test_mask_stage_pulls_the_centre_marking_even_without_association() -> None:
+    """The centre line's own paint must reach the fit even with no detected
+    line associated with it.
+
+    The real footage sits 3.1 px off its own centre line while every outer
+    marking lands within a pixel, and the refinement never noticed: without
+    an association the centre line took no part at all, and the two
+    service-T junctions on their own cannot see it - both junctions sit on
+    well-fitted service lines, so their distance to white stays ~0 however
+    the centre line is angled about them. The centre marking's own samples
+    are what turn an angular error into a residual.
+    """
+    H = sample_camera_H()
+    mask = _render_mask(H)
+    distance = _distance_map(mask)
+    lines = cluster_collinear(
+        detect_segments(mask, min_length_px=PRODUCTION_MIN_SEGMENT_PX),
+        angle_tol_deg=3.0,
+        offset_tol_px=10.0,
+    )
+    pairs = _associate(H, lines, ASSOCIATION_TOLERANCE_PX)
+    assert "centre_service" not in {line.name for line, _ in pairs}  # 実写と同じ前提
+
+    residuals = _distance_residuals(
+        np.concatenate([court_to_image(H, CORNERS_M).ravel(), [0.0]]),
+        pairs,
+        distance,
+        REFINE_SAMPLES,
+    )
+    rows_per_line = REFINE_SAMPLES + 1
+    assert residuals.size == rows_per_line * (len(pairs) + 1) + 2
+
+
+def _centre_residual(H: np.ndarray, mask: np.ndarray) -> float:
+    """Median distance from the projected centre marking to a white pixel."""
+    from tennis_analytics.court.evaluation import per_marking_median_distance_px
+
+    cal = _as_calibration(H)
+    return per_marking_median_distance_px(cal, mask)["centre_service"]
+
+
+def _as_calibration(H: np.ndarray):
+    from tennis_analytics.court.calibration import Calibration
+
+    return Calibration(
+        H=H,
+        reproj_error_px=0.0,
+        inlier_lines=0,
+        support=0.0,
+        court_coverage=0.0,
+        confidence="high",
+        source_frames=[],
+        image_shape=(IMAGE_SHAPE[0], IMAGE_SHAPE[1]),
+    )
+
+
+def test_fit_puts_the_centre_line_on_its_paint_at_the_production_hough_floor() -> None:
+    """Biased outer paint must not carry the court off a honestly painted centre.
+
+    The far markings are drawn 4 px to the right, which is the outer evidence
+    a real frame can produce through a slightly biased detected line, while
+    the centre line stays where the paint really is. The production segment
+    floor keeps the centre line out of the detected lines, so this is the
+    tournament geometry: without the centre marking's own residuals the fit
+    follows the outer lines and sits 3 px off the centre's paint - the same
+    figure the re-encoded 30fps window measured (3.10 px).
+    """
+    H = sample_camera_H()
+    shift = np.array([4.0, 0.0])
+    mask = np.zeros(IMAGE_SHAPE, np.uint8)
+    shifted_names = ("baseline_far", "service_far", "sideline_left", "sideline_right")
+    for marking in court_markings():
+        ends = court_to_image(H, np.array([marking.p0, marking.p1], dtype=float))
+        if marking.name in shifted_names:
+            ends = ends + shift
+        cv2.line(mask, tuple(np.round(ends[0]).astype(int)), tuple(np.round(ends[1]).astype(int)), 255, 3)
+
+    lines = cluster_collinear(
+        detect_segments(mask, min_length_px=PRODUCTION_MIN_SEGMENT_PX),
+        angle_tol_deg=3.0,
+        offset_tol_px=10.0,
+    )
+    result = fit_court(lines, mask)
+    assert result is not None
+    assert _centre_residual(result.H, mask) <= 1.0
+
+
+def test_the_always_on_centre_residuals_stay_capped_at_four_k() -> None:
+    """The added pull is capped by the same width-scaled distance as every other."""
+    from tennis_analytics.court.solve_refine import MASK_FIT_CAP_PX
+
+    H = np.diag([2.0, 2.0, 1.0]) @ sample_camera_H()  # 同じコートを 4K のピクセルへ
+    distance = np.full((2 * IMAGE_SHAPE[0], 2 * IMAGE_SHAPE[1]), 999.0, dtype=np.float32)
+    residuals = _distance_residuals(
+        np.concatenate([court_to_image(H, CORNERS_M).ravel(), [0.0]]), [], distance, REFINE_SAMPLES
+    )
+    rows_per_line = REFINE_SAMPLES + 1
+    cap_at_4k = MASK_FIT_CAP_PX * 2.0
+    assert residuals.size == rows_per_line + 2  # 常時参加のセンター 1 本 ＋ T 字路 2 点
+    assert np.all(residuals == cap_at_4k)  # 遠い白なしでも 12 px（1080p 基準）以上の引き込みはない

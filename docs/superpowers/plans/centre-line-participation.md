@@ -30,6 +30,25 @@
 
 ---
 
+## テスト実行予算（2026-11-22 実測）
+
+実行は必ず **`PYTHONPATH=src` を付けて**、メインツリーの venv を使う（`PYTHONPATH` 無しだと `tennis_analytics` が `/home/inui/デスクトップ/interests/tennis_yolo/src` を拾い、**この worktree の変更をテストしない**）。測定の基準は `pytest -q`・`testpaths=["tests"]`・345 件。
+
+| 単位 | 実行範囲 | 実測 | 使う頻度 |
+|---|---|---|---|
+| 内側ループ | 変更点に対応する 1 ファイル（`tests/court/test_solve_centerline.py` 6 件／`tests/pose/test_pose_shot_calibration.py` 19 件／`tests/detect` 16 件） | 1.1 s／3.7 s／0.6 s | 失敗を確認する時と、実装の每一往復 |
+| middle | `tests/court`（114 件） | 10.1 s | 実装が通った直後に 1 回 |
+| CLI | `tests/test_evaluate_players_script.py`（15 件） | 22.7 s | `evaluate_players.py` を触った後の 1 回だけ（サブプロセス起動が 1 件 1.5 秒） |
+| 外侧ゲート | 全件（345 件） | 65.4 s | commit 直前に 1 回だけ |
+
+- 内側ループは `-x` を付けて早期失敗させる。全件を往復に混ぜない（1 回 65 秒）
+- 実行の定型: `cd <worktree> && PYTHONPATH=src /home/inui/デスクトップ/interests/tennis_yolo/.venv/bin/python -m pytest -q -x <範囲>`
+- `pytest-xdist` 等の追加依存は入れない（依存追加の原則に従い、削除で得る分だけで速くする）
+- タスク 4 でショーケースのテスト 4 本（実測 10.9 秒）が消えるので、全件は 65 秒 → 約 54 秒になる
+- `ruff check .` は commit 直前に 1 回（実測値は実行時に `acceptance.md` かコミット本文に記録する）
+
+---
+
 ### Task 1: センターラインをマスク段に常時参加させる
 
 **Files:**
