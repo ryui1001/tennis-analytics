@@ -44,6 +44,20 @@ def court_region(
     Filling the outer contour of the largest region recovers the surface under
     the net, the players and the shadows that would otherwise split it.
     """
+    seed = _seed_surface_hue(frame, seed_chroma_min=seed_chroma_min, close_px=close_px)
+    if seed is None:
+        return np.zeros(frame.shape[:2], dtype=np.uint8)
+    return _grow_surface(*seed, chroma_min=chroma_min, hue_tol_deg=hue_tol_deg, grow_px=grow_px)
+
+
+def _seed_surface_hue(
+    frame: np.ndarray, *, seed_chroma_min: float, close_px: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    """Find the seed's chroma direction: ``(a, b, chroma, reference, kernel)``.
+
+    ``reference`` is the average L*a*b* chroma vector of the largest strongly
+    chromatic patch; ``None`` when no such patch exists or it has no direction.
+    """
     lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB).astype(np.float32)
     a = lab[:, :, 1] - 128.0
     b = lab[:, :, 2] - 128.0
@@ -54,12 +68,26 @@ def court_region(
     seed = cv2.morphologyEx(seed, cv2.MORPH_CLOSE, kernel)
     count, labels, stats, _ = cv2.connectedComponentsWithStats(seed, 8)
     if count <= 1:
-        return np.zeros(frame.shape[:2], dtype=np.uint8)
+        return None
     largest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
     reference = np.array([a[labels == largest].mean(), b[labels == largest].mean()])
     if float(np.linalg.norm(reference)) < 1e-6:
-        return np.zeros(frame.shape[:2], dtype=np.uint8)
+        return None
+    return a, b, chroma, reference, kernel
 
+
+def _grow_surface(
+    a: np.ndarray,
+    b: np.ndarray,
+    chroma: np.ndarray,
+    reference: np.ndarray,
+    kernel: np.ndarray,
+    *,
+    chroma_min: float,
+    hue_tol_deg: float,
+    grow_px: int,
+) -> np.ndarray:
+    """Grow every pixel of the seed's colour family and fill its largest blob."""
     # cos of the angle between a pixel's chroma direction and the seed's average.
     cosine = (a * reference[0] + b * reference[1]) / (np.maximum(chroma, 1e-6) * np.linalg.norm(reference))
     surface = np.where((chroma >= chroma_min) & (cosine >= np.cos(np.radians(hue_tol_deg))), 255, 0).astype(
@@ -68,7 +96,7 @@ def court_region(
     surface = cv2.morphologyEx(surface, cv2.MORPH_CLOSE, kernel)
     count, labels, stats, _ = cv2.connectedComponentsWithStats(surface, 8)
     if count <= 1:
-        return np.zeros(frame.shape[:2], dtype=np.uint8)
+        return np.zeros(a.shape, dtype=np.uint8)
     largest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
     blob = np.where(labels == largest, 255, 0).astype(np.uint8)
     contours, _ = cv2.findContours(blob, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -200,6 +228,17 @@ def segment_to_line(segment: Segment) -> InfiniteLine:
     return InfiniteLine(normal, -float(normal @ segment.p0))
 
 
+@dataclass
+class _Group:
+    """Accumulated state of one collinear cluster while segments merge in."""
+
+    weight: float
+    normal_sum: np.ndarray
+    offset_sum: float
+    normal: np.ndarray
+    offset: float
+
+
 def cluster_collinear(
     segments: list[Segment],
     *,
@@ -207,40 +246,40 @@ def cluster_collinear(
     offset_tol_px: float = 4.0,
 ) -> list[InfiniteLine]:
     """Merge segments that share a direction and an offset within tolerance."""
-    groups: list[dict] = []
+    groups: list[_Group] = []
     for segment in segments:
         line = segment_to_line(segment)
         weight = segment.length
         match = None
         for group in groups:
-            cosine = float(group["normal"] @ line.normal)
+            cosine = float(group.normal @ line.normal)
             angle = float(np.degrees(np.arccos(np.clip(abs(cosine), 0.0, 1.0))))
             sign = 1.0 if cosine >= 0.0 else -1.0
             offset = sign * line.offset
-            if angle <= angle_tol_deg and abs(offset - group["offset"]) <= offset_tol_px:
+            if angle <= angle_tol_deg and abs(offset - group.offset) <= offset_tol_px:
                 match = (group, sign, offset)
                 break
         if match is None:
             groups.append(
-                {
-                    "weight": weight,
-                    "normal_sum": line.normal * weight,
-                    "offset_sum": line.offset * weight,
-                    "normal": line.normal,
-                    "offset": line.offset,
-                }
+                _Group(
+                    weight=weight,
+                    normal_sum=line.normal * weight,
+                    offset_sum=line.offset * weight,
+                    normal=line.normal,
+                    offset=line.offset,
+                )
             )
             continue
         group, sign, offset = match
-        group["weight"] += weight
-        group["normal_sum"] = group["normal_sum"] + sign * line.normal * weight
-        group["offset_sum"] += offset * weight
+        group.weight += weight
+        group.normal_sum = group.normal_sum + sign * line.normal * weight
+        group.offset_sum += offset * weight
         normal, canonical_offset = _canonical(
-            group["normal_sum"], group["offset_sum"] / group["weight"]
+            group.normal_sum, group.offset_sum / group.weight
         )
-        group["normal"] = normal
-        group["offset"] = canonical_offset
-    return [InfiniteLine(group["normal"], group["offset"], group["weight"]) for group in groups]
+        group.normal = normal
+        group.offset = canonical_offset
+    return [InfiniteLine(group.normal, group.offset, group.weight) for group in groups]
 
 
 def line_intersection(a: InfiniteLine, b: InfiniteLine) -> np.ndarray | None:
