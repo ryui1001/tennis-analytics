@@ -37,6 +37,7 @@ _BODY_HORIZON_HALF_PX = 120
 _COURT_RING_NEAR_PX = 30
 _COURT_RING_FAR_PX = 60
 _COURT_BAND_HALF_PX = 10
+_COURT_COLUMN_HALF_PX = 20
 _COURT_SIDE_NEAR_PX = 60
 _COURT_SIDE_FAR_PX = 100
 """Distances of the court sample rings around a candidate: two along the
@@ -98,10 +99,11 @@ def _in_cast_shadow(grey: np.ndarray, u: float, bottom: float) -> bool:
 def _court_brightness(grey: np.ndarray, u: int, v: int) -> float:
     height, width = grey.shape
     n, f = _COURT_RING_NEAR_PX, _COURT_RING_FAR_PX
+    col = _COURT_COLUMN_HALF_PX
     side, sn, sf = _COURT_BAND_HALF_PX, _COURT_SIDE_NEAR_PX, _COURT_SIDE_FAR_PX
     boxes = [
-        grey[max(v - f, 0):max(v - n, 1), max(u - 20, 0):min(u + 20, width)],
-        grey[max(v + n, 0):min(v + f, height), max(u - 20, 0):min(u + 20, width)],
+        grey[max(v - f, 0):max(v - n, 1), max(u - col, 0):min(u + col, width)],
+        grey[max(v + n, 0):min(v + f, height), max(u - col, 0):min(u + col, width)],
         grey[max(v - side, 0):min(v + side, height), max(u - sf, 0):max(u - sn, 1)],
         grey[max(v - side, 0):min(v + side, height), min(u + sn, width - 1):min(u + sf, width)],
     ]
