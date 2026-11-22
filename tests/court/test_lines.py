@@ -9,6 +9,7 @@ from tennis_analytics.court.lines import (
     court_region,
     detect_segments,
     line_angle_from_horizontal,
+    line_intersection,
     line_y_intercept,
     segment_to_line,
 )
@@ -169,3 +170,17 @@ def test_cluster_records_total_segment_length() -> None:
     lines = cluster_collinear(segs)
     assert len(lines) == 1
     assert np.isclose(lines[0].weight, 60.0)
+
+
+def test_line_intersection_of_crossing_lines() -> None:
+    horizontal = InfiniteLine(np.array([0.0, 1.0]), -20.0)
+    vertical = InfiniteLine(np.array([1.0, 0.0]), -10.0)
+    intersection = line_intersection(vertical, horizontal)
+    assert intersection is not None
+    assert np.allclose(intersection, (10.0, 20.0))
+
+
+def test_line_intersection_returns_none_for_parallel_lines() -> None:
+    first = InfiniteLine(np.array([0.0, 1.0]), -5.0)
+    second = InfiniteLine(np.array([0.0, 1.0]), -9.0)
+    assert line_intersection(first, second) is None

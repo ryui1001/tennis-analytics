@@ -241,3 +241,17 @@ def cluster_collinear(
         group["normal"] = normal
         group["offset"] = canonical_offset
     return [InfiniteLine(group["normal"], group["offset"], group["weight"]) for group in groups]
+
+
+def line_intersection(a: InfiniteLine, b: InfiniteLine) -> np.ndarray | None:
+    """Return the finite intersection of two lines, or ``None`` if parallel.
+
+    Lives here because the two-family vanishing-point design that once owned it
+    was abandoned; only this helper of plain line geometry remains in use.
+    """
+    line_a = np.array([a.normal[0], a.normal[1], a.offset])
+    line_b = np.array([b.normal[0], b.normal[1], b.offset])
+    point = np.cross(line_a, line_b)
+    if abs(point[2]) <= 1e-9 * np.linalg.norm(point):
+        return None
+    return point[:2] / point[2]

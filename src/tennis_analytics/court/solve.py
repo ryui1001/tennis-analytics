@@ -55,9 +55,9 @@ from tennis_analytics.court.homography import (
 from tennis_analytics.court.lines import (
     InfiniteLine,
     line_angle_from_horizontal,
+    line_intersection,
     line_y_intercept,
 )
-from tennis_analytics.court.vanishing import line_intersection
 
 HORIZONTAL_TOL_DEG = 8.0
 SUPPORT_TOLERANCE_PX = 6.0
