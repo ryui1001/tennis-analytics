@@ -35,12 +35,11 @@ from tennis_analytics.court.solve import (
     FIT_LINE_NAMES,
     REFINE_SAMPLES,
     SUPPORT_TOLERANCE_PX,
-    _associate,
-    _refine,
     fit_court,
 )
 from tennis_analytics.court.solve_candidates import _select_best_candidate
 from tennis_analytics.court.solve_measure import _distance_map
+from tennis_analytics.court.solve_refine import _associate, _refine
 
 IMAGE_SHAPE = (1080, 1920)
 CORNERS_M = np.array(
