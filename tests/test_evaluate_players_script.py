@@ -101,7 +101,9 @@ def _run(
     env = {
         **os.environ,
         "S2_STUB_PLAN": json.dumps(plan),
-        "PYTHONPATH": str(REPO_ROOT / "tests"),
+        # the tree under test first: the subprocess must import THIS tree's
+        # library, not whatever the venv happens to resolve
+        "PYTHONPATH": os.pathsep.join([str(REPO_ROOT / "src"), str(REPO_ROOT / "tests")]),
     }
     argv = [
         sys.executable,
@@ -472,3 +474,39 @@ def test_overlays_render_player_states_a_b_c_and_keep_gt_visible(tmp_path: Path)
     assert _has_colour(img, (325, 355), (245, 275), _MAGENTA)  # GT 1
     assert _has_colour(img, (165, 195), (365, 395), _MAGENTA)  # GT 2
     assert _has_colour(img, (105, 135), (205, 235), _MAGENTA)  # GT 3 (missed)
+
+
+def test_metrics_record_the_drift_mode(tmp_path: Path) -> None:
+    """The default run corrects drift and says so; --no-drift says otherwise."""
+    video, annotations, cache = _prepare(tmp_path)
+    default_out = tmp_path / "out-default"
+    plain_out = tmp_path / "out-plain"
+
+    default_run = _run(video, annotations, default_out, cache, _perfect_plan())
+    plain_run = _run(video, annotations, plain_out, cache, _perfect_plan(), "--no-drift")
+
+    assert default_run.returncode == 0, default_run.stderr
+    assert plain_run.returncode == 0, plain_run.stderr
+    default_metrics = json.loads((default_out / video.stem / "metrics.json").read_text())
+    plain_metrics = json.loads((plain_out / video.stem / "metrics.json").read_text())
+    assert default_metrics["drift"] == {"enabled": True, "step_s": 0.3}
+    assert plain_metrics["drift"] == {"enabled": False, "step_s": 0.3}
+    assert list(cache.glob(f"{video.stem}_shot_*_drift.json"))  # the ON run measured a track
+
+
+def test_the_drift_mode_leaves_the_verdict_numbers_alone(tmp_path: Path) -> None:
+    """ON and OFF judge identically where a synthetic shot has no hand shake."""
+    video, annotations, cache = _prepare(tmp_path)
+    first_out = tmp_path / "out-drift-on"
+    second_out = tmp_path / "out-drift-off"
+
+    on = _run(video, annotations, first_out, cache, _perfect_plan())
+    off = _run(video, annotations, second_out, cache, _perfect_plan(), "--no-drift")
+    assert on.returncode == 0 and off.returncode == 0
+
+    on_metrics = json.loads((first_out / video.stem / "metrics.json").read_text())
+    off_metrics = json.loads((second_out / video.stem / "metrics.json").read_text())
+    for key in ("detection_rate", "error_median_m", "error_p90_m", "ankle_rate", "skipped"):
+        assert on_metrics[key] == pytest.approx(off_metrics[key]) if isinstance(
+            on_metrics[key], (int, float)
+        ) else on_metrics[key] == off_metrics[key]

@@ -226,6 +226,36 @@ def pick_drift_anchor(
     return midpoint if best_t is None else best_t
 
 
+def calibration_for_time(
+    video: Path,
+    t_s: float,
+    *,
+    cache_dir: Path,
+    use_drift: bool = True,
+    scan_step_s: float = 0.5,
+    step_s: float = 0.3,
+) -> Calibration | None:
+    """Return the calibration valid at ``t_s``, with the drift mode chosen.
+
+    ``use_drift`` decides whether the shot's representative matrix passes
+    through the drift track: ``True`` composes the interpolated drift onto
+    it, ``False`` answers with the representative matrix itself. ``None``
+    when ``t_s`` lies in no static shot - the same explicit failure as
+    :func:`shot_at`, never a calibration borrowed from a neighbouring
+    shot. Everything else is cache-backed: the shot scan, the pooled
+    calibration and (for the corrected mode) the drift track are each
+    computed at most once.
+    """
+    shot = shot_at(video, t_s, step_s=scan_step_s, cache_dir=cache_dir)
+    if shot is None:
+        return None
+    cal = cached_shot_calibration(video, shot, cache_dir)
+    if not use_drift:
+        return cal
+    track = cached_shot_drift(video, shot, cache_dir, cal=cal, step_s=step_s)
+    return corrected_calibration(cal, track, t_s)
+
+
 def calibration_at(
     video: Path,
     t_s: float,
@@ -236,17 +266,12 @@ def calibration_at(
 ) -> Calibration | None:
     """Return the calibration valid at ``t_s``, drift correction included.
 
-    ``None`` when ``t_s`` lies in no static shot - the same explicit failure
-    as :func:`shot_at`, never a calibration borrowed from a neighbouring
-    shot. Everything else is cache-backed: the shot scan, the pooled
-    calibration and the drift track are each computed at most once.
+    A thin wrapper over :func:`calibration_for_time` kept for the callers
+    that always want the corrected matrix.
     """
-    shot = shot_at(video, t_s, step_s=scan_step_s, cache_dir=cache_dir)
-    if shot is None:
-        return None
-    cal = cached_shot_calibration(video, shot, cache_dir)
-    track = cached_shot_drift(video, shot, cache_dir, cal=cal, step_s=step_s)
-    return corrected_calibration(cal, track, t_s)
+    return calibration_for_time(
+        video, t_s, cache_dir=cache_dir, scan_step_s=scan_step_s, step_s=step_s
+    )
 
 
 def drift_at(samples: list[DriftSample] | tuple[DriftSample, ...], t_s: float) -> np.ndarray | None:

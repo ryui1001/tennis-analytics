@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Score a person-detection backend against the foot-contact ground truth.
 
-For every annotated frame: find its static shot and that shot's calibration
-(cached), refuse frames whose calibration is not ``high``, run the backend
-once per frame, project contacts to court metres, match and aggregate with
-``tennis_analytics.pose.evaluate``, and write ``detections.csv``,
+For every annotated frame: find its static shot and the calibration valid at
+that time (cached, drift-corrected by default, ``--no-drift`` for the plain
+representative matrix), refuse frames whose calibration is not ``high``, run
+the backend once per frame, project contacts to court metres, match and
+aggregate with ``tennis_analytics.pose.evaluate``, and write ``detections.csv``,
 ``metrics.json`` and one overlay PNG per measured frame under
 ``<out>/<video stem>/``. The overlay speaks the showcase's language: each
 in-zone player takes the next colour of the shared ``PLAYER_COLOURS``
@@ -46,7 +47,7 @@ from tennis_analytics.pose.evaluate import (
     within_court_zone,
 )
 from tennis_analytics.pose.feet_annotation import FeetAnnotation, load_feet_annotation
-from tennis_analytics.pose.shot_calibration import cached_shot_calibration, shot_at
+from tennis_analytics.pose.shot_calibration import calibration_for_time
 from tennis_analytics.viz.overlay import (
     PLAYER_COLOURS,
     draw_court_overlay,
@@ -55,6 +56,10 @@ from tennis_analytics.viz.overlay import (
 )
 
 CSV_HEADER = "t,backend,det_index,x0,y0,x1,y1,contact_u,contact_v,x_m,y_m,confidence,contact_conf"
+
+# Drift grid passed to ``calibration_for_time``; recorded in metrics.json so a
+# reader can tell which grid produced the corrected matrices.
+DRIFT_STEP_S = 0.3
 
 _COLOUR_CONTACT = (0, 255, 255)
 """Yellow: the cross and error of a player whose contact is ankle-keypoint based."""
@@ -224,6 +229,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, default=Path("results/s2/final"))
     parser.add_argument("--cache-dir", type=Path, default=Path("results/s2/shot_calibration"))
     parser.add_argument(
+        "--no-drift",
+        dest="drift",
+        action="store_false",
+        help="use the shot's representative matrix instead of the drift-corrected one "
+        "(the default applies the in-shot drift correction)",
+    )
+    parser.add_argument(
         "--timing",
         type=int,
         default=0,
@@ -278,11 +290,12 @@ def main(argv: list[str] | None = None) -> int:
     for ann in sorted(annotations, key=lambda a: a.frame_time_s):
         t_s = ann.frame_time_s
         file_t_s = t_s - args.time_offset
-        shot = shot_at(video, file_t_s, cache_dir=args.cache_dir)
-        if shot is None:
+        cal = calibration_for_time(
+            video, file_t_s, cache_dir=args.cache_dir, use_drift=args.drift, step_s=DRIFT_STEP_S
+        )
+        if cal is None:
             skipped.append({"t": t_s, "reason": "no static shot"})
             continue
-        cal = cached_shot_calibration(video, shot, args.cache_dir)
         if cal.confidence != "high":
             skipped.append({"t": t_s, "reason": f"confidence={cal.confidence}"})
             continue
@@ -331,6 +344,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     metrics = dataclasses.asdict(summaries[0]) if summaries else _empty_metrics(video.name, run)
     metrics["skipped"] = skipped
+    metrics["drift"] = {"enabled": args.drift, "step_s": DRIFT_STEP_S}
     if args.annotation_video or args.time_offset:
         metrics["derived"] = {
             "annotation_video": annotation_video,

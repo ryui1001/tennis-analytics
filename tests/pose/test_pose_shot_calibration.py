@@ -457,3 +457,67 @@ def test_cached_shot_drift_remeasures_when_the_step_differs(
     import json as _json
 
     assert _json.loads(path.read_text())["step_s"] == 0.3
+
+
+def test_calibration_for_time_can_skip_the_drift_correction(tmp_path: Path) -> None:
+    """``use_drift=False`` answers with the shot's representative matrix itself."""
+    video = tmp_path / "sample.mp4"
+    cache = tmp_path / "cache"
+    _seed_shot_cache(cache, video)
+    shot_calibration.save_drift_track(
+        [DriftSample(t_s=2.0, matrix=_translate(10.0, -3.0), ok=True)],
+        cache / f"{video.stem}_shot_1.0_3.0_drift.json",
+        video="sample.mp4", anchor_t=2.0, step_s=0.3,
+    )
+    representative = load_calibration(cache / f"{video.stem}_shot_1.0_3.0.json")
+
+    plain = shot_calibration.calibration_for_time(video, 2.0, cache_dir=cache, use_drift=False)
+
+    assert plain is not None
+    assert np.array_equal(plain.H, representative.H)
+    # outside every static shot the explicit failure stays, for either mode
+    assert shot_calibration.calibration_for_time(video, 10.0, cache_dir=cache) is None
+    assert shot_calibration.calibration_for_time(video, 10.0, cache_dir=cache, use_drift=False) is None
+
+
+def test_calibration_for_time_applies_a_written_drift_track(tmp_path: Path) -> None:
+    """A known translation in the cache moves the ON answer only."""
+    video = tmp_path / "sample.mp4"
+    cache = tmp_path / "cache"
+    _seed_shot_cache(cache, video)
+    shot_calibration.save_drift_track(
+        [DriftSample(t_s=2.0, matrix=_translate(10.0, -3.0), ok=True)],
+        cache / f"{video.stem}_shot_1.0_3.0_drift.json",
+        video="sample.mp4", anchor_t=2.0, step_s=0.3,
+    )
+    representative = load_calibration(cache / f"{video.stem}_shot_1.0_3.0.json")
+
+    corrected = shot_calibration.calibration_for_time(video, 2.0, cache_dir=cache)
+    plain = shot_calibration.calibration_for_time(video, 2.0, cache_dir=cache, use_drift=False)
+
+    assert corrected is not None and plain is not None
+    assert corrected.H == pytest.approx(_translate(10.0, -3.0) @ representative.H)
+    assert not np.allclose(corrected.H, plain.H)
+
+
+def test_calibration_for_time_falls_back_when_no_drift_is_trusted(tmp_path: Path) -> None:
+    """An all-untrusted track yields the representative coordinates, not an error.
+
+    The result must not hide that the correction failed to apply: the
+    corrected matrix equals the plain one point for point.
+    """
+    video = tmp_path / "sample.mp4"
+    cache = tmp_path / "cache"
+    _seed_shot_cache(cache, video)
+    shot_calibration.save_drift_track(
+        [DriftSample(t_s=1.0, matrix=np.eye(3), ok=False),
+         DriftSample(t_s=3.0, matrix=np.eye(3), ok=False)],
+        cache / f"{video.stem}_shot_1.0_3.0_drift.json",
+        video="sample.mp4", anchor_t=2.0, step_s=0.3,
+    )
+
+    corrected = shot_calibration.calibration_for_time(video, 2.0, cache_dir=cache)
+    plain = shot_calibration.calibration_for_time(video, 2.0, cache_dir=cache, use_drift=False)
+
+    assert corrected is not None and plain is not None
+    assert np.array_equal(corrected.H, plain.H)
