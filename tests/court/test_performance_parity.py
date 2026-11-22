@@ -65,3 +65,7 @@ def test_candidate_scoring_does_not_call_scalar_evidence_per_candidate(
     # Nine calls remain for the final summary of the single winning fit. The
     # thousands of per-candidate measurements must happen in vectorized code.
     assert calls <= 20
+    # The summary path must actually run: a zero here means fit_court stopped
+    # consulting solve._line_evidence at all, which is the contract breaking
+    # silently, not a faster solver.
+    assert calls >= 1

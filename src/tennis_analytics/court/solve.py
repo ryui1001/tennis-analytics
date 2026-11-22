@@ -33,7 +33,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import combinations, permutations
 
-import cv2
 import numpy as np
 from scipy.optimize import least_squares
 
@@ -58,6 +57,11 @@ from tennis_analytics.court.lines import (
     line_angle_from_horizontal,
     line_intersection,
     line_y_intercept,
+)
+from tennis_analytics.court.solve_measure import (
+    _distance_map,
+    _line_distance,
+    _visible_samples,
 )
 
 HORIZONTAL_TOL_DEG = 8.0
@@ -243,26 +247,6 @@ def homography_from_line_pairs(
     return H / H[2, 2]
 
 
-def _distance_map(mask: np.ndarray) -> np.ndarray:
-    """Return, for every pixel, the distance to the nearest set pixel."""
-    inverted = np.where(mask > 0, 0, 255).astype(np.uint8)
-    return cv2.distanceTransform(inverted, cv2.DIST_L2, 5)
-
-
-def _visible_samples(
-    H: np.ndarray,
-    line: CourtLine,
-    n: int,
-    *,
-    k1: float = 0.0,
-    image_shape: tuple[int, int] | None = None,
-) -> np.ndarray | None:
-    """Project ``line`` and return its sample points, or ``None`` at the horizon."""
-    try:
-        points = court_to_image(H, sample_segment(line.p0, line.p1, n), k1=k1, image_shape=image_shape)
-    except ValueError:
-        return None
-    return points
 
 
 def _line_evidence(
@@ -290,17 +274,6 @@ def _line_evidence(
     values = distance[np.round(kept[:, 1]).astype(int), np.round(kept[:, 0]).astype(int)]
     return float(np.mean(values <= tolerance_px)), float(np.median(values)), int(values.size)
 
-
-def _line_distance(H: np.ndarray, line: CourtLine, observed: InfiniteLine) -> float | None:
-    """Return the median pixel distance between a projected marking and a line."""
-    points = _visible_samples(H, line, EVIDENCE_SAMPLES)
-    if points is None:
-        return None
-    finite = np.all(np.isfinite(points), axis=1)
-    if int(finite.sum()) < MIN_SAMPLES_INSIDE:
-        return None
-    coefficients = np.array([observed.normal[0], observed.normal[1], observed.offset])
-    return float(np.median(np.abs(points[finite] @ coefficients[:2] + coefficients[2])))
 
 
 def _corner_order_is_valid(H: np.ndarray) -> bool:
