@@ -6,7 +6,12 @@ import cv2
 import numpy as np
 
 from tennis_analytics.court.annotation import CornerAnnotation
-from tennis_analytics.court.calibration import Calibration, calibrate
+from tennis_analytics.court.calibration import (
+    CONFIDENCE_FAILED,
+    CONFIDENCE_HIGH,
+    Calibration,
+    calibrate,
+)
 from tennis_analytics.court.geometry import (
     HALF_LENGTH_M,
     HALF_WIDTH_M,
@@ -109,11 +114,11 @@ def evaluate_calibration(
         )
         if is_negative:
             negative_frames += 1
-            if cal.confidence != "failed":
+            if cal.confidence != CONFIDENCE_FAILED:
                 false_successes += 1
             continue
         positives += 1
-        if cal.confidence == "high":
+        if cal.confidence == CONFIDENCE_HIGH:
             successes += 1
             annotation = _nearest_annotation(annotations, t_s, video)
             if annotation is not None:
@@ -132,7 +137,7 @@ def high_confidence_rate(cals: Sequence[Calibration]) -> float:
     """Return the fraction of calibrations reported with confidence ``high``."""
     if not cals:
         return 0.0
-    return sum(1 for cal in cals if cal.confidence == "high") / len(cals)
+    return sum(1 for cal in cals if cal.confidence == CONFIDENCE_HIGH) / len(cals)
 
 
 def corner_drift_median_px(cals: Sequence[Calibration]) -> list[float] | None:
@@ -146,7 +151,7 @@ def corner_drift_median_px(cals: Sequence[Calibration]) -> list[float] | None:
     positions = [
         court_to_image(cal.H, _CORNERS_M, k1=cal.k1, image_shape=cal.image_shape)
         for cal in cals
-        if cal.confidence != "failed"
+        if cal.confidence != CONFIDENCE_FAILED
     ]
     if not positions:
         return None
@@ -230,9 +235,9 @@ def video_calibration_summary(
         "visible_keypoints": counts["visible"],
         "occluded_keypoints": counts["occluded"],
         "out_of_frame_keypoints": counts["out_of_frame"],
-        "corner_drift_px": None if cal.confidence == "failed" else [0.0, 0.0, 0.0, 0.0],
+        "corner_drift_px": None if cal.confidence == CONFIDENCE_FAILED else [0.0, 0.0, 0.0, 0.0],
     }
-    if per_marking_median_distance_px is not None and cal.confidence != "failed":
+    if per_marking_median_distance_px is not None and cal.confidence != CONFIDENCE_FAILED:
         summary["per_marking_median_distance_px"] = per_marking_median_distance_px
     return summary
 
@@ -261,7 +266,7 @@ def acceptance_verdict(result: dict) -> dict[str, str]:
         verdict["video_calibration"] = "unmeasured"
     else:
         verdict["video_calibration"] = (
-            "fail" if summary["confidence"] == "failed" else "pass"
+            "fail" if summary["confidence"] == CONFIDENCE_FAILED else "pass"
         )
     marking_errors = summary.get("per_marking_median_distance_px")
     if not marking_errors:

@@ -20,7 +20,9 @@ from tennis_analytics.court.solve import HORIZONTAL_TOL_DEG, FitResult, Keypoint
 from tennis_analytics.io.video import frame_at
 from tennis_analytics.video.shots import Shot
 
-CONFIDENCE_LEVELS = ("high", "low", "failed")
+CONFIDENCE_HIGH = "high"
+CONFIDENCE_LOW = "low"
+CONFIDENCE_FAILED = "failed"
 MAX_REPROJ_ERROR_PX = 20.0
 MIN_INLIER_LINES = 4
 MIN_COURT_COVERAGE = 0.10
@@ -113,14 +115,14 @@ def classify_confidence(
     markings contradict is no calibration at all, however few pixels it claims.
     """
     if inlier_lines < MIN_INLIER_LINES or support < MIN_SUPPORT:
-        return "failed"
+        return CONFIDENCE_FAILED
     if (
         reproj_error_px > MAX_REPROJ_ERROR_PX
         or coverage < MIN_COURT_COVERAGE
         or support < MIN_SUPPORT_FOR_HIGH
     ):
-        return "low"
-    return "high"
+        return CONFIDENCE_LOW
+    return CONFIDENCE_HIGH
 
 
 def court_coverage(H: np.ndarray, image_shape: tuple[int, int], *, k1: float = 0.0) -> float:
@@ -208,7 +210,7 @@ def _failed_calibration(source_frames: list[int], image_shape: tuple[int, int]) 
         0,
         0.0,
         0.0,
-        "failed",
+        CONFIDENCE_FAILED,
         source_frames,
         image_shape=image_shape,
     )

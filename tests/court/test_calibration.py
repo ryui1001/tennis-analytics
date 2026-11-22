@@ -6,6 +6,9 @@ import numpy as np
 import pytest
 
 from tennis_analytics.court.calibration import (
+    CONFIDENCE_FAILED,
+    CONFIDENCE_HIGH,
+    CONFIDENCE_LOW,
     Calibration,
     calibrate,
     calibrate_video,
@@ -362,3 +365,7 @@ def test_temporal_consensus_mask_keeps_a_sideline_path_with_jitter() -> None:
         assert len(rows) >= 1
         assert rows.max() - rows.min() <= 2
         assert abs(round(float(np.median(rows))) - (10 + x // 3)) <= 1
+
+
+def test_confidence_constants_keep_serialized_values() -> None:
+    assert (CONFIDENCE_HIGH, CONFIDENCE_LOW, CONFIDENCE_FAILED) == ("high", "low", "failed")

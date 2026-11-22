@@ -3,7 +3,7 @@
 import cv2
 import numpy as np
 
-from tennis_analytics.court.calibration import Calibration
+from tennis_analytics.court.calibration import CONFIDENCE_FAILED, CONFIDENCE_LOW, Calibration
 from tennis_analytics.court.geometry import (
     HALF_LENGTH_M,
     HALF_WIDTH_M,
@@ -58,7 +58,7 @@ def _draw_marking(
     )
     if not np.isfinite(points).all():
         return
-    if confidence == "low":
+    if confidence == CONFIDENCE_LOW:
         colour = _COLOUR_LOW
     else:
         colour = _COLOUR_OUTER if line.name in _OUTER_MARKING_NAMES else _COLOUR_INNER
@@ -91,14 +91,14 @@ def draw_court_overlay(frame: np.ndarray, cal: Calibration) -> np.ndarray:
     happened draws nothing.
     """
     out = frame.copy()
-    if cal.confidence == "failed":
+    if cal.confidence == CONFIDENCE_FAILED:
         return out
 
     image_shape = (int(frame.shape[0]), int(frame.shape[1]))
     for line in court_markings():
         _draw_marking(out, cal, line, image_shape, confidence=cal.confidence)
 
-    if cal.confidence == "low":
+    if cal.confidence == CONFIDENCE_LOW:
         cv2.putText(
             out,
             _LOW_LABEL,
