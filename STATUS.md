@@ -65,7 +65,7 @@ S0 基盤・S1 コート校正・S2 選手と姿勢は受入完了。S2 は 2026
 - S2 スパイク比較（2026-11-22 人の承認・判断）: A案（Ultralytics YOLO-pose）を本線に採用。
   B案（torch-free）の全検証資源は `docs/reports/s2-spike-b/` に保管
 
-### 静止ショット内ドリフト追従補正（2026-11-22 実装完了・計測、`results/s2/drift/`）
+### 静止ショット内ドリフト追従補正（2026-11-22 実装完了・計測。証跡 PNG は 2026-11-22 の整理で削除、実測値は本節に記録）
 
 `video/drift.py`（アンカー基準の部分アフィンドリフト推定と 0.3 s グリッドトラック）と
 `pose/shot_calibration.py`（トラックキャッシュ・`ok` 点線形補間・`calibration_at` の時刻依存校正）、
@@ -129,5 +129,5 @@ uniform 2 m 版・+4 m 版の結果表は `results/s2/acceptance.md` の「過�
 | `datasets/samples/sample2-wide-2160p30.mp4` | sample2 の 30fps 派生版（窓 78.95–400.5 s・git 管理外） |
 | `results/s0/` | S0 受入証跡 |
 | `results/s1/` | S1 受入記録およびショット校正結果 JSON・オーバーレイ |
-| `results/s2/acceptance.md` | S2 受入記録（3 PASS / 1 FAIL・uniform 2 m / +4 m 版の結果表も「過去の受入履歴」に収録）。results 一式は git 管理外のため他 worktree からの絶対パスは `/home/inui/デスクトップ/interests/tennis_yolo/results/s2/` |
-| `results/s2/`（2026-11-22 整理後の残存） | `acceptance/`（4 ランの metrics・CSV・オーバーレイ PNG）、`acceptance.md`、`shot_calibration/`（校正キャッシュ）、`spike-comparison.md`、`frame-candidates.md` のみ。showcase・drift・spike 実験系・gui/guide-check・yolo 検証系などの証跡ディレクトリは削除済み |
+| `results/s2/acceptance.md` | S2 受入記録（3 PASS / 1 例外承認・人の承認により S2 完了。uniform 2 m / +4 m 版の結果表も「過去の受入履歴」に収録）。results 一式は git 管理外のため他 worktree からの絶対パスは `/home/inui/デスクトップ/interests/tennis_yolo/results/s2/` |
+| `results/s2/` | 残存: `acceptance/`（4 ランの metrics・CSV・オーバーレイ PNG）、`acceptance.md`、`showcase/`（+5 m 基準で 40 枚再生成済み・`sheet.jpg` 一覧、`unannotated/` 含む）、`shot_calibration/`（校正キャッシュ）、`spike-comparison.md`、`frame-candidates.md`。drift・spike 実験系・gui/guide-check・yolo 検証系などの証跡ディレクトリは 2026-11-22 の整理で削除済み |

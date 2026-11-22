@@ -119,7 +119,7 @@ def _is_player(obs: PersonObservation, margin_x_m: float, margin_y_m: float) -> 
     honesty. The defaults match the acceptance rule in ``pose/evaluate``
     (human ruling of 2026-11-22): the court is long (24.1 x 13.31 m) and
     play runs past the baselines deeper than past the sidelines, so the end
-    margin (+4 m) exceeds the side one (+2 m).
+    margin (+5 m) exceeds the side one (+2 m).
     """
     if obs.contact_m is None:
         return False
@@ -332,8 +332,8 @@ def main() -> None:
     parser.add_argument(
         "--margin-y-m",
         type=float,
-        default=4.0,
-        help="end (length-direction) margin beyond the court for the player zone (default 4 m)",
+        default=5.0,
+        help="end (length-direction) margin beyond the court for the player zone (default 5 m)",
     )
     args = parser.parse_args()
     sys.exit(run(args))

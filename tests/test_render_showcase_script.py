@@ -206,3 +206,41 @@ def test_margin_options_move_the_player_judgement(tmp_path: Path) -> None:
 
     assert contact_pixel(wide) == (0, 255, 255)  # player: the contact cross is drawn
     assert contact_pixel(tight) != (0, 255, 255)  # outside: grey box, no cross
+
+
+def test_default_end_margin_reaches_five_metres(tmp_path: Path) -> None:
+    """The acceptance rule moved to +5 m ends (2026-11-22); the showcase follows.
+
+    (2.0, 16.28) m sits outside the older +4 m boundary (15.885) but inside
+    the +5 m one (16.885), so the default must draw its contact cross while
+    ``--margin-y-m 4.0`` must not.
+    """
+    video, _annotations, cache = _prepare(tmp_path, cal=_cal(scale=25.0))
+    plan = [[{"bbox": [40.0, 280.0, 60.0, 420.0], "contact": [50.0, 407.0]}]]
+
+    default = tmp_path / "default"
+    proc = _run(video, tmp_path / "none", default, cache, times="2.5", plan=plan)
+    assert "Traceback" not in proc.stderr, proc.stderr
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    four = tmp_path / "four"
+    proc = _run(
+        video,
+        tmp_path / "none",
+        four,
+        cache,
+        times="2.5",
+        plan=plan,
+        extra=["--margin-y-m", "4.0"],
+    )
+    assert "Traceback" not in proc.stderr, proc.stderr
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    def contact_pixel(out: Path) -> tuple[int, int, int]:
+        path = out / "clip-60p_t2.5.png"
+        img = cv2.imdecode(np.fromfile(str(path), dtype=np.uint8), cv2.IMREAD_COLOR)
+        assert img is not None, path
+        return (int(img[407, 50][0]), int(img[407, 50][1]), int(img[407, 50][2]))
+
+    assert contact_pixel(default) == (0, 255, 255)
+    assert contact_pixel(four) != (0, 255, 255)
