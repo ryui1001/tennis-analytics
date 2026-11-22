@@ -109,6 +109,83 @@ def test_contact_falls_back_to_bbox_bottom_center_when_no_ankles_visible(
     assert obs[0].contact_conf == pytest.approx(yp.BBOX_FALLBACK_CONTACT_CONF)
 
 
+def test_pose_batch_defaults_to_imgsz_320(monkeypatch: pytest.MonkeyPatch) -> None:
+    """30fps re-encodes lose ankle detail at 256; 320 must be the default.
+
+    The one confirmed casualty was sample1 t=151.0 label 3: its detection
+    dropped to the bbox-bottom fallback, costing both contact quality and
+    the ankle-visibility criterion on the 30fps run.
+    """
+    import tennis_analytics.detect.yolo_pose as yp
+
+    monkeypatch.setattr(yp, "_ensure_cuda_cap", lambda: "cpu")
+    monkeypatch.setattr(yp, "_load_models", lambda *args, **kwargs: (None, None))
+    monkeypatch.setattr(
+        yp,
+        "_run_detection",
+        lambda model, frame, imgsz, conf: [
+            {"bbox": (100.0, 200.0, 180.0, 400.0), "conf": 0.9}
+        ],
+    )
+    kps = np.zeros((17, 3), dtype=float)
+    kps[15] = [30.0, 180.0, 0.6]
+    kps[16] = [50.0, 180.0, 0.6]
+    seen_imgsz: list[int] = []
+    monkeypatch.setattr(
+        yp,
+        "_run_crop_pose_batch",
+        lambda model, crops, imgsz: (seen_imgsz.append(imgsz), [kps])[1],
+    )
+
+    backend = yp.YoloPoseBackend()
+    backend.detect(_blank_frame())
+    assert seen_imgsz == [320]
+
+
+def test_ankle_present_conf_is_0_2() -> None:
+    from tennis_analytics.detect.yolo_pose import ANKLE_PRESENT_CONF
+
+    assert ANKLE_PRESENT_CONF == 0.2
+
+
+def test_marginally_confident_ankle_still_avoids_the_bbox_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An ankle at conf 0.25 was discarded at the old 0.3 gate; keep it.
+
+    A weak ankle beats the bbox bottom: on the re-encoded 30fps frames the
+    sole estimate from a 0.2-0.3 ankle is closer to the truth than guessing
+    the bottom edge of the detection box.
+    """
+    import tennis_analytics.detect.yolo_pose as yp
+    from tennis_analytics.pose.contact import ContactEstimate
+
+    monkeypatch.setattr(yp, "_ensure_cuda_cap", lambda: "cpu")
+    monkeypatch.setattr(yp, "_load_models", lambda *args, **kwargs: (None, None))
+    monkeypatch.setattr(
+        yp,
+        "_run_detection",
+        lambda model, frame, imgsz, conf: [
+            {"bbox": (100.0, 200.0, 180.0, 400.0), "conf": 0.9}
+        ],
+    )
+    kps = np.zeros((17, 3), dtype=float)
+    kps[15] = [30.0, 180.0, 0.25]
+    kps[16] = [50.0, 180.0, 0.18]  # below even the new gate: only one ankle counts
+    monkeypatch.setattr(yp, "_run_crop_pose_batch", lambda model, crops, imgsz: [kps])
+    monkeypatch.setattr(
+        yp,
+        "estimate_contact",
+        lambda frame, ankles, sole_y: ContactEstimate((140.0, 391.0), 0.4, "lit"),
+    )
+
+    backend = yp.YoloPoseBackend()
+    obs = backend.detect(_blank_frame())
+    assert len(obs) == 1
+    assert obs[0].contact_px == pytest.approx((140.0, 391.0))
+    assert obs[0].contact_conf == pytest.approx(0.4)
+
+
 def test_contact_is_none_when_estimate_contact_refuses_shadow(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

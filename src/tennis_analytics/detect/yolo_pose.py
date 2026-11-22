@@ -41,7 +41,10 @@ COCO_KEY_NAMES = (
 )
 
 ANKLE_INDICES = (15, 16)
-ANKLE_PRESENT_CONF = 0.3
+# Re-encoded 30fps frames push true ankles below the old 0.3 gate (sample1
+# t=151.0 label 3 fell to the bbox bottom). A 0.2-0.3 ankle still points at
+# the sole; the bbox bottom is a worse guess, so accept them for contact.
+ANKLE_PRESENT_CONF = 0.2
 ANKLE_SOLE_OFFSET_RATIO = 0.06
 BBOX_FALLBACK_CONTACT_CONF = 0.3
 GPU_MEMORY_CAP_BYTES = 3 * 1024**3
@@ -143,7 +146,7 @@ class YoloPoseBackend:
         det_weights: str = "weights/yolo11s.pt",
         pose_weights: str = "weights/yolo11s-pose.pt",
         det_imgsz: int = 1920,
-        pose_imgsz: int = 256,
+        pose_imgsz: int = 320,
         det_conf: float = 0.25,
     ) -> None:
         self._det_imgsz = det_imgsz
