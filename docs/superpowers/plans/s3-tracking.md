@@ -344,7 +344,7 @@ git commit -m "feat(track): add hsv-circle and physique appearance distances"
 
 コスト定義（設計 §5.7、テストで固定）: 分割ごとに「チーム内ペア距離の和 − チーム間ペア距離の和」を最小化する（距離は `appearance_distance(..., weights=TEAM_APPEARANCE_WEIGHTS)`）。`margin` は最良と次善のコスト差で、`margin < margin_min` なら `low_confidence=True`（全4人が完全同一ウェアの稀なケースの正直な出口）。A/B ラベルの付け方は決定的にする: `TEAM_SPLITS` の最良分割でスロット0の所属組に `"A"`、もう一方に `"B"`。
 
-- [ ] **Step 1: 失敗するテストを書く** `tests/track/test_team.py`
+- [x] **Step 1: 失敗するテストを書く** `tests/track/test_team.py`
 
 ```python
 def test_two_red_and_two_blue_split_by_colour() -> None: ...
@@ -354,26 +354,35 @@ def test_four_identical_colours_flag_low_confidence() -> None: ...   # low_confi
 def test_all_empty_appearances_still_return_a_judgement() -> None: ...  # 例外にしない。low_confidence True
 ```
 
-- [ ] **Step 2: 実行して失敗を確認**
+- [x] **Step 2: 実行して失敗を確認**
 
 Run: `uv run pytest tests/track/test_team.py -q`
 Expected: FAIL（`No module named 'tennis_analytics.track.team'`）
 
-- [ ] **Step 3: 実装**
+- [x] **Step 3: 実装**
 
 3分割のループと6ペア距離の事前計算。`len(samples) != 4` は `ValueError`。
 
-- [ ] **Step 4: 実行して成功を確認 → ruff**
+- [x] **Step 4: 実行して成功を確認 → ruff**
 
 Run: `uv run pytest tests/track/test_team.py -q && uv run ruff check src tests scripts`
 Expected: PASS、クリーン
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/tennis_analytics/track/team.py tests/track/test_team.py
 git commit -m "feat(track): judge teams by enumerating the three colour splits"
 ```
+
+> **実装メモ（Task 6 完了時）**: 実装は人手側の指定インターフェースで確定した。
+> 関数は `judge_teams_from_anchor(samples: Sequence[TrackObservation])`（`AppearanceSample` ではなく `TrackObservation` を受け、距離は `team_appearance_distance`）、
+> 閾値は `MIN_TEAM_MARGIN = 0.05`、`TeamJudgement` は `team_a_indices` / `team_b_indices` / `within_team_dist` /
+> `cross_team_dist` / `score` / `runner_up_score` / `margin` / `confidence`（`"high"` / `"low"`）の8フィールド。
+> スコアは分割ごとの「チーム内ペア距離の平均 − チーム間ペア距離の平均」、`margin` は次善スコア − 最良スコア。
+> `team_a` はスロット0を含む組で、この点だけ計画書と同じ決定的ルール。
+> 後続タスクは読み替えが必要: Task 8 の `judge_teams` → `judge_teams_from_anchor`、`low_confidence` → `confidence == "low"`、
+> `TEAM_MARGIN_MIN = 0.15` → `MIN_TEAM_MARGIN = 0.05`。
 
 ---
 
