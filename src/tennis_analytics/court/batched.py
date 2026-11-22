@@ -10,13 +10,15 @@ import numpy as np
 
 from tennis_analytics.court.geometry import (
     COURT_CORNERS_M,
+    MARKING_SAMPLES,
+    MIN_SAMPLES_INSIDE,
     court_markings,
     sample_segment,
 )
 from tennis_analytics.court.homography import line_from_points
 
-EVIDENCE_SAMPLES = 40
-MIN_INSIDE_SAMPLES = 12
+EVIDENCE_SAMPLES = MARKING_SAMPLES
+MIN_INSIDE_SAMPLES = MIN_SAMPLES_INSIDE
 
 
 def _samples_with_w(points: np.ndarray) -> np.ndarray:

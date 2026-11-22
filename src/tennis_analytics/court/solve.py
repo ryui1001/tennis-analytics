@@ -40,6 +40,8 @@ from scipy.optimize import least_squares
 from tennis_analytics.court import batched
 from tennis_analytics.court.geometry import (
     COURT_CORNERS_M,
+    MARKING_SAMPLES,
+    MIN_SAMPLES_INSIDE,
     SERVICE_LINE_Y_M,
     CourtLine,
     court_keypoints,
@@ -69,7 +71,7 @@ MIN_FAR_WIDTH_FRACTION = 0.03
 # larger margin would reject a court that is merely flat rather than mislabelled.
 MIN_NEAR_TO_FAR_RATIO = 1.02
 MIN_AREA_FRACTION = 0.02
-EVIDENCE_SAMPLES = 40
+EVIDENCE_SAMPLES = MARKING_SAMPLES
 REFINE_SAMPLES = 40
 # Longest lines carry the most trustworthy angles, and bounding the pool keeps
 # the candidate search (pairs of pairs of template assignments) fast. At 4K a
@@ -282,7 +284,7 @@ def _line_evidence(
         & (points[:, 1] >= 1)
         & (points[:, 1] < height - 1)
     )
-    if int(inside.sum()) < 12:
+    if int(inside.sum()) < MIN_SAMPLES_INSIDE:
         return None
     kept = points[inside]
     values = distance[np.round(kept[:, 1]).astype(int), np.round(kept[:, 0]).astype(int)]
@@ -295,7 +297,7 @@ def _line_distance(H: np.ndarray, line: CourtLine, observed: InfiniteLine) -> fl
     if points is None:
         return None
     finite = np.all(np.isfinite(points), axis=1)
-    if int(finite.sum()) < 12:
+    if int(finite.sum()) < MIN_SAMPLES_INSIDE:
         return None
     coefficients = np.array([observed.normal[0], observed.normal[1], observed.offset])
     return float(np.median(np.abs(points[finite] @ coefficients[:2] + coefficients[2])))

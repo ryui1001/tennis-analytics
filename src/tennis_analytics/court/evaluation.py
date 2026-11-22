@@ -14,13 +14,15 @@ from tennis_analytics.court.calibration import (
 )
 from tennis_analytics.court.geometry import (
     COURT_CORNERS_M,
+    MARKING_SAMPLES,
+    MIN_SAMPLES_INSIDE,
     court_markings,
     sample_segment,
 )
 from tennis_analytics.court.homography import court_to_image
 
-MARKING_EVIDENCE_SAMPLES = 40
-MIN_MARKING_SAMPLES = 12
+MARKING_EVIDENCE_SAMPLES = MARKING_SAMPLES
+MIN_MARKING_SAMPLES = MIN_SAMPLES_INSIDE
 
 MIN_SUCCESS_RATE = 0.9
 MAX_MEDIAN_CORNER_ERROR_PX = 10.0

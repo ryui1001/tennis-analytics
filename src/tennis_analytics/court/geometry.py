@@ -34,6 +34,13 @@ COURT_CORNERS_M: np.ndarray = np.array(
     dtype=float,
 )
 
+# Sample counts shared by every marking-measuring path (solve, batched and
+# evaluation), so evidence is always gathered and gated under one rule:
+# ``MARKING_SAMPLES`` probes per marking, and a reading needs at least
+# ``MIN_SAMPLES_INSIDE`` probes kept by the frame to count at all.
+MARKING_SAMPLES = 40
+MIN_SAMPLES_INSIDE = 12
+
 
 @dataclass(frozen=True)
 class CourtLine:

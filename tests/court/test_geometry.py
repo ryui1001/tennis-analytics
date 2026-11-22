@@ -1,9 +1,12 @@
 import numpy as np
 
+from tennis_analytics.court import batched, evaluation, solve
 from tennis_analytics.court.geometry import (
     COURT_CORNERS_M,
     HALF_LENGTH_M,
     HALF_WIDTH_M,
+    MARKING_SAMPLES,
+    MIN_SAMPLES_INSIDE,
     CourtKeypoint,
     court_keypoints,
     court_markings,
@@ -43,6 +46,15 @@ def test_court_corners_m_template() -> None:
         [HALF_WIDTH_M, HALF_LENGTH_M],
         [-HALF_WIDTH_M, HALF_LENGTH_M],
     ]
+
+
+def test_sample_constants_have_a_single_source() -> None:
+    assert (MARKING_SAMPLES, MIN_SAMPLES_INSIDE) == (40, 12)
+    assert solve.EVIDENCE_SAMPLES == MARKING_SAMPLES
+    assert batched.EVIDENCE_SAMPLES == MARKING_SAMPLES
+    assert evaluation.MARKING_EVIDENCE_SAMPLES == MARKING_SAMPLES
+    assert batched.MIN_INSIDE_SAMPLES == MIN_SAMPLES_INSIDE
+    assert evaluation.MIN_MARKING_SAMPLES == MIN_SAMPLES_INSIDE
 
 
 def test_markings_name_every_painted_line() -> None:
