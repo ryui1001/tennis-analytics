@@ -186,6 +186,26 @@ def _match_one(
             f"{tuple(cal.image_shape)} does not match the annotation's "
             f"{tuple(ann.image_shape)}"
         )
+    candidates, off_court = _select_court_candidates(observations, cal)
+    chosen_for, chosen_count = _assign_observations(ann, candidates)
+    measurements, shared_bboxes, unmatched_on_court = _frame_measurements(
+        ann, observations, candidates, chosen_for, chosen_count, cal
+    )
+    return FrameReport(
+        video=ann.video,
+        frame_time_s=ann.frame_time_s,
+        players=tuple(measurements),
+        unmatched_on_court=unmatched_on_court,
+        unmatched_off_court=off_court,
+        shared_bboxes=shared_bboxes,
+        run=run,
+    )
+
+
+def _select_court_candidates(
+    observations: Sequence[PersonObservation], cal: Calibration
+) -> tuple[list[PersonObservation], int]:
+    """Keep detections standing in the court zone; count the rest off-court."""
     candidates: list[PersonObservation] = []
     off_court = 0
     for obs in observations:
@@ -194,11 +214,20 @@ def _match_one(
             candidates.append(obs)
         else:
             off_court += 1
+    return candidates, off_court
 
+
+def _assign_observations(
+    ann: FeetAnnotation, candidates: Sequence[PersonObservation]
+) -> tuple[dict[str, PersonObservation | None], dict[int, int]]:
+    """Pick the best candidate per player, keeping per-observation choice counts.
+
+    Choice counts are keyed by ``id(obs)``: two players sharing one bbox must
+    be detected as sharing the very same object, so identity, not equality,
+    is the rule and iteration order decides which detection is preferred.
+    """
     chosen_for: dict[str, PersonObservation | None] = {}
     chosen_count: dict[int, int] = {}
-    index_by_id = {id(obs): index for index, obs in enumerate(observations)}
-    truths = {player.label: _truth_point(player, cal) for player in ann.players}
     for player in ann.players:
         matches = [obs for obs in candidates if _bbox_covers(obs, player.contact_px)]
         # Closest foot/contact wins so a tall near-side bbox cannot steal a
@@ -218,7 +247,20 @@ def _match_one(
         chosen_for[player.label] = best
         if best is not None:
             chosen_count[id(best)] = chosen_count.get(id(best), 0) + 1
+    return chosen_for, chosen_count
 
+
+def _frame_measurements(
+    ann: FeetAnnotation,
+    observations: Sequence[PersonObservation],
+    candidates: Sequence[PersonObservation],
+    chosen_for: dict[str, PersonObservation | None],
+    chosen_count: dict[int, int],
+    cal: Calibration,
+) -> tuple[list[PlayerMeasurement], int, int]:
+    """Build per-player measurements plus the frame's shared/unmatched counts."""
+    index_by_id = {id(obs): index for index, obs in enumerate(observations)}
+    truths = {player.label: _truth_point(player, cal) for player in ann.players}
     measurements = []
     for player in ann.players:
         best = chosen_for[player.label]
@@ -255,15 +297,7 @@ def _match_one(
         )
     shared_bboxes = sum(1 for count in chosen_count.values() if count >= 2)
     unmatched_on_court = sum(1 for obs in candidates if id(obs) not in chosen_count)
-    return FrameReport(
-        video=ann.video,
-        frame_time_s=ann.frame_time_s,
-        players=tuple(measurements),
-        unmatched_on_court=unmatched_on_court,
-        unmatched_off_court=off_court,
-        shared_bboxes=shared_bboxes,
-        run=run,
-    )
+    return measurements, shared_bboxes, unmatched_on_court
 
 
 def candidate_court_point(obs: PersonObservation, cal: Calibration) -> tuple[float, float] | None:
