@@ -189,7 +189,7 @@ git commit -m "feat(scripts): export thinned high-shot observations with appeara
 
 壊れた行（数値列の非数・列数不足・ヘッダ不一致）は `ObservationFileError(f"row {n}: ...")`。接地なし行は `usable` に入れず `no_contact_count` に計上する（キャッシュに残る観測なので失敗にはしない）。
 
-- [ ] **Step 1: 失敗するテストを書く** `tests/track/test_observation.py`
+- [x] **Step 1: 失敗するテストを書く** `tests/track/test_observation.py`
 
 ```python
 def test_round_trip_loads_all_columns(tmp_path: Path) -> None: ...                # Task 2 と同じ列順の CSV を手書き → 全フィールド一致
@@ -202,21 +202,21 @@ def test_zone_check_is_the_imported_pose_function() -> None: ...                
 def test_track_package_never_redefines_the_margin_constants() -> None: ...        # src/tennis_analytics/track 配下の AST 走査で COURT_MARGIN_* への代入が無いこと
 ```
 
-- [ ] **Step 2: 実行して失敗を確認**
+- [x] **Step 2: 実行して失敗を確認**
 
 Run: `uv run pytest tests/track/test_observation.py -q`
 Expected: FAIL（`No module named 'tennis_analytics.track'`）
 
-- [ ] **Step 3: 実装**
+- [x] **Step 3: 実装**
 
 `csv.DictReader` + 1行ずつの `_row_to_observation(n)` で検証しながら読む。モジュール冒頭に `from tennis_analytics.pose.evaluate import within_court_zone` を置き、フィルタはその参照だけを使う。
 
-- [ ] **Step 4: 実行して成功を確認 → ruff と全体**
+- [x] **Step 4: 実行して成功を確認 → ruff と全体**
 
 Run: `uv run pytest tests/track/test_observation.py -q && uv run ruff check src tests scripts && uv run pytest -q`
 Expected: 新規 PASS・既存349件維持・ruff クリーン
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/tennis_analytics/track tests/track
