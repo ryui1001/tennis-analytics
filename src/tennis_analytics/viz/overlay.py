@@ -5,8 +5,7 @@ import numpy as np
 
 from tennis_analytics.court.calibration import CONFIDENCE_FAILED, CONFIDENCE_LOW, Calibration
 from tennis_analytics.court.geometry import (
-    HALF_LENGTH_M,
-    HALF_WIDTH_M,
+    COURT_CORNERS_M,
     court_markings,
     court_template,
     sample_segment,
@@ -14,16 +13,6 @@ from tennis_analytics.court.geometry import (
 from tennis_analytics.court.project import to_image_pixels
 from tennis_analytics.court.solve import Keypoint
 from tennis_analytics.detect.base import PersonObservation
-
-_CORNERS_M = np.array(
-    [
-        [-HALF_WIDTH_M, -HALF_LENGTH_M],
-        [HALF_WIDTH_M, -HALF_LENGTH_M],
-        [HALF_WIDTH_M, HALF_LENGTH_M],
-        [-HALF_WIDTH_M, HALF_LENGTH_M],
-    ],
-    dtype=float,
-)
 
 _OUTER_MARKING_NAMES = frozenset(line.name for line in court_template())
 _COLOUR_OUTER = (0, 0, 255)
@@ -114,7 +103,7 @@ def draw_court_overlay(frame: np.ndarray, cal: Calibration) -> np.ndarray:
             _draw_keypoint(out, keypoint)
     else:
         # Calibrations saved before the keypoints field still show their corners.
-        corners = to_image_pixels(cal, _CORNERS_M, image_shape=image_shape)
+        corners = to_image_pixels(cal, COURT_CORNERS_M, image_shape=image_shape)
         for corner in corners:
             if not np.isfinite(corner).all():
                 continue

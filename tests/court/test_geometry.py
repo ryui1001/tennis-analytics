@@ -1,6 +1,9 @@
 import numpy as np
 
 from tennis_analytics.court.geometry import (
+    COURT_CORNERS_M,
+    HALF_LENGTH_M,
+    HALF_WIDTH_M,
     CourtKeypoint,
     court_keypoints,
     court_markings,
@@ -29,6 +32,17 @@ def test_sample_segment_includes_both_endpoints() -> None:
     assert np.allclose(pts[0], (0.0, 0.0))
     assert np.allclose(pts[-1], (3.0, 4.0))
     assert np.allclose(pts[1], (0.75, 1.0))
+
+
+def test_court_corners_m_template() -> None:
+    assert COURT_CORNERS_M.shape == (4, 2)
+    assert COURT_CORNERS_M.dtype == np.float64
+    assert COURT_CORNERS_M.tolist() == [
+        [-HALF_WIDTH_M, -HALF_LENGTH_M],
+        [HALF_WIDTH_M, -HALF_LENGTH_M],
+        [HALF_WIDTH_M, HALF_LENGTH_M],
+        [-HALF_WIDTH_M, HALF_LENGTH_M],
+    ]
 
 
 def test_markings_name_every_painted_line() -> None:

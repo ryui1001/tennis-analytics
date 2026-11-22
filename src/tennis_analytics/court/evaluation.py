@@ -13,8 +13,7 @@ from tennis_analytics.court.calibration import (
     calibrate,
 )
 from tennis_analytics.court.geometry import (
-    HALF_LENGTH_M,
-    HALF_WIDTH_M,
+    COURT_CORNERS_M,
     court_markings,
     sample_segment,
 )
@@ -29,16 +28,6 @@ MAX_MEDIAN_LINE_REPROJ_PX = 8.0
 MAX_MAX_LINE_REPROJ_PX = 20.0
 MAX_CORNER_DRIFT_PX = 5.0
 ANNOTATION_TOLERANCE_S = 0.5
-
-_CORNERS_M = np.array(
-    [
-        [-HALF_WIDTH_M, -HALF_LENGTH_M],
-        [HALF_WIDTH_M, -HALF_LENGTH_M],
-        [HALF_WIDTH_M, HALF_LENGTH_M],
-        [-HALF_WIDTH_M, HALF_LENGTH_M],
-    ],
-    dtype=float,
-)
 
 
 def _nearest_annotation(
@@ -59,7 +48,7 @@ def _nearest_annotation(
 def _corner_error_px(cal: Calibration, annotation: CornerAnnotation) -> float:
     expected = np.asarray(annotation.corners_px, dtype=float)
     predicted = court_to_image(
-        cal.H, _CORNERS_M, k1=cal.k1, image_shape=cal.image_shape
+        cal.H, COURT_CORNERS_M, k1=cal.k1, image_shape=cal.image_shape
     )
     return float(np.max(np.linalg.norm(predicted - expected, axis=1)))
 
@@ -149,7 +138,7 @@ def corner_drift_median_px(cals: Sequence[Calibration]) -> list[float] | None:
     though the camera never moved. ``None`` when no frame calibrated.
     """
     positions = [
-        court_to_image(cal.H, _CORNERS_M, k1=cal.k1, image_shape=cal.image_shape)
+        court_to_image(cal.H, COURT_CORNERS_M, k1=cal.k1, image_shape=cal.image_shape)
         for cal in cals
         if cal.confidence != CONFIDENCE_FAILED
     ]

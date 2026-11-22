@@ -8,7 +8,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from tennis_analytics.court.geometry import HALF_LENGTH_M, HALF_WIDTH_M
+from tennis_analytics.court.geometry import COURT_CORNERS_M
 from tennis_analytics.court.homography import court_to_image
 from tennis_analytics.court.lines import (
     cluster_collinear,
@@ -49,16 +49,6 @@ POOL_VOTE_TOLERANCE_PX = 3.0
 # fragments - and a fragmented true line loses to phantom lines drawn through
 # static fence and net bands.
 POOL_RIDGE_TOLERANCE = 0.1
-
-_COURT_CORNERS = np.array(
-    [
-        [-HALF_WIDTH_M, -HALF_LENGTH_M],
-        [HALF_WIDTH_M, -HALF_LENGTH_M],
-        [HALF_WIDTH_M, HALF_LENGTH_M],
-        [-HALF_WIDTH_M, HALF_LENGTH_M],
-    ],
-    dtype=float,
-)
 
 
 @dataclass(frozen=True, eq=False)
@@ -128,7 +118,7 @@ def classify_confidence(
 def court_coverage(H: np.ndarray, image_shape: tuple[int, int], *, k1: float = 0.0) -> float:
     """Return the fraction of the image covered by the projected court."""
     height, width = image_shape
-    court = court_to_image(H, _COURT_CORNERS, k1=k1, image_shape=image_shape).astype(np.float32)
+    court = court_to_image(H, COURT_CORNERS_M, k1=k1, image_shape=image_shape).astype(np.float32)
     image = np.array(
         [[0.0, 0.0], [width, 0.0], [width, height], [0.0, height]], dtype=np.float32
     )

@@ -39,8 +39,7 @@ from scipy.optimize import least_squares
 
 from tennis_analytics.court import batched
 from tennis_analytics.court.geometry import (
-    HALF_LENGTH_M,
-    HALF_WIDTH_M,
+    COURT_CORNERS_M,
     SERVICE_LINE_Y_M,
     CourtLine,
     court_keypoints,
@@ -162,15 +161,6 @@ MASK_FIT_CAP_PX = 12.0
 # too tight to let an off-frame corner slide away along lines it cannot see.
 MASK_CORNER_TRUST_PX = 8.0
 
-_COURT_CORNERS = np.array(
-    [
-        [-HALF_WIDTH_M, -HALF_LENGTH_M],
-        [HALF_WIDTH_M, -HALF_LENGTH_M],
-        [HALF_WIDTH_M, HALF_LENGTH_M],
-        [-HALF_WIDTH_M, HALF_LENGTH_M],
-    ],
-    dtype=float,
-)
 # The two service-T junctions: where the centre line meets the service
 # lines. They are the endpoints of the centre marking and the deepest
 # interior points the template holds out against the paint.
@@ -321,7 +311,7 @@ def _corner_order_is_valid(H: np.ndarray) -> bool:
     near-right, far-right, far-left winds the same way as it does in court
     coordinates.
     """
-    near_left, near_right, far_right, far_left = court_to_image(H, _COURT_CORNERS)
+    near_left, near_right, far_right, far_left = court_to_image(H, COURT_CORNERS_M)
     corners = [near_left, near_right, far_right, far_left]
     if not np.all(np.isfinite(corners)):
         return False
@@ -339,7 +329,7 @@ def _corner_order_is_valid(H: np.ndarray) -> bool:
 def _is_plausible(H: np.ndarray, image_shape: tuple[int, int]) -> bool:
     """Reject homographies whose court is not a plausible court in this image."""
     height, width = image_shape
-    corners = court_to_image(H, _COURT_CORNERS)
+    corners = court_to_image(H, COURT_CORNERS_M)
     if not np.all(np.isfinite(corners)):
         return False
     if np.any(corners < -0.5 * max(height, width)) or np.any(corners > 1.5 * max(height, width)):
@@ -437,7 +427,7 @@ def _distance_residuals(
     """
     corners = np.asarray(values[:8], dtype=float).reshape(4, 2)
     k1 = float(values[8])
-    H = quadrilateral_homography(_COURT_CORNERS, corners)
+    H = quadrilateral_homography(COURT_CORNERS_M, corners)
     height, width = distance.shape
     cap = MASK_FIT_CAP_PX * max(1.0, width / 1920.0)
     n_points = n_samples + 1
@@ -561,12 +551,12 @@ def _refine(
     )
 
     def corner_residuals(corners: np.ndarray) -> np.ndarray:
-        candidate = quadrilateral_homography(_COURT_CORNERS, np.asarray(corners, dtype=float).reshape(4, 2))
+        candidate = quadrilateral_homography(COURT_CORNERS_M, np.asarray(corners, dtype=float).reshape(4, 2))
         return _residuals(candidate, strong, n_samples, image_shape=distance.shape)
 
     corner_fit = least_squares(
         corner_residuals,
-        court_to_image(H, _COURT_CORNERS).ravel(),
+        court_to_image(H, COURT_CORNERS_M).ravel(),
         method="trf",
         loss="soft_l1",
         f_scale=2.0,
@@ -582,7 +572,7 @@ def _refine(
         # below is the grid probe, not this fit.
 
         def joint_residuals(values: np.ndarray) -> np.ndarray:
-            candidate = quadrilateral_homography(_COURT_CORNERS, np.asarray(values[:8], dtype=float).reshape(4, 2))
+            candidate = quadrilateral_homography(COURT_CORNERS_M, np.asarray(values[:8], dtype=float).reshape(4, 2))
             return _residuals(
                 candidate, strong, n_samples, k1=float(values[8]), image_shape=distance.shape
             )
@@ -639,10 +629,10 @@ def _refine(
         )
         if float(np.mean(np.abs(polish.fun))) < mask_mean(0.0, corners):
             corners, k1 = np.asarray(polish.x, dtype=float), selected
-        refined = quadrilateral_homography(_COURT_CORNERS, corners.reshape(4, 2))
+        refined = quadrilateral_homography(COURT_CORNERS_M, corners.reshape(4, 2))
         if _is_plausible(refined, distance.shape):
             return refined, k1
-    return quadrilateral_homography(_COURT_CORNERS, np.asarray(corners, dtype=float).reshape(4, 2)), k1
+    return quadrilateral_homography(COURT_CORNERS_M, np.asarray(corners, dtype=float).reshape(4, 2)), k1
 
 
 def extract_keypoints(H: np.ndarray, mask: np.ndarray, *, k1: float = 0.0) -> tuple[Keypoint, ...]:

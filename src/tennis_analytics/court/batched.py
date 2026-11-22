@@ -9,8 +9,7 @@ depend on the court template are built once at import time.
 import numpy as np
 
 from tennis_analytics.court.geometry import (
-    HALF_LENGTH_M,
-    HALF_WIDTH_M,
+    COURT_CORNERS_M,
     court_markings,
     sample_segment,
 )
@@ -18,16 +17,6 @@ from tennis_analytics.court.homography import line_from_points
 
 EVIDENCE_SAMPLES = 40
 MIN_INSIDE_SAMPLES = 12
-
-_COURT_CORNERS = np.array(
-    [
-        [-HALF_WIDTH_M, -HALF_LENGTH_M],
-        [HALF_WIDTH_M, -HALF_LENGTH_M],
-        [HALF_WIDTH_M, HALF_LENGTH_M],
-        [-HALF_WIDTH_M, HALF_LENGTH_M],
-    ],
-    dtype=float,
-)
 
 
 def _samples_with_w(points: np.ndarray) -> np.ndarray:
@@ -40,7 +29,7 @@ MARKING_SAMPLES_H: np.ndarray = np.stack(
         for line in court_markings()
     ]
 )
-COURT_CORNERS_H: np.ndarray = _samples_with_w(_COURT_CORNERS)
+COURT_CORNERS_H: np.ndarray = _samples_with_w(COURT_CORNERS_M)
 SEED_CONSTRAINT_Q: np.ndarray = np.stack(
     [
         np.array(

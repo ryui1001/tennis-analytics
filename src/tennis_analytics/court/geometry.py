@@ -21,6 +21,19 @@ HALF_SINGLES_WIDTH_M = SINGLES_WIDTH_M / 2
 # distance; an earlier revision of this constant mistook it for the y value.
 SERVICE_LINE_Y_M = SERVICE_LINE_FROM_NET_M
 
+# The four court corners as one shared, read-only template, ordered near-left,
+# near-right, far-right, far-left. Solvers, evaluators and drawing code index
+# this order directly, so it must not change.
+COURT_CORNERS_M: np.ndarray = np.array(
+    [
+        [-HALF_WIDTH_M, -HALF_LENGTH_M],
+        [HALF_WIDTH_M, -HALF_LENGTH_M],
+        [HALF_WIDTH_M, HALF_LENGTH_M],
+        [-HALF_WIDTH_M, HALF_LENGTH_M],
+    ],
+    dtype=float,
+)
+
 
 @dataclass(frozen=True)
 class CourtLine:
