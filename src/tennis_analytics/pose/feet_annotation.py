@@ -81,6 +81,14 @@ def load_feet_annotation(path: Path) -> FeetAnnotation:
 
 
 def _validate(ann: FeetAnnotation) -> None:
+    _validate_players(ann)
+    height, width = _validate_frame_header(ann)
+    _validate_shot_window(ann)
+    for player in ann.players:
+        _validate_player(player, height=height, width=width)
+
+
+def _validate_players(ann: FeetAnnotation) -> None:
     if not MIN_PLAYERS <= len(ann.players) <= MAX_PLAYERS:
         raise ValueError(
             f"a feet annotation needs {MIN_PLAYERS} to {MAX_PLAYERS} players, "
@@ -92,50 +100,57 @@ def _validate(ann: FeetAnnotation) -> None:
     if len(set(labels)) != len(labels):
         raise ValueError(f"player labels must be unique, got {labels}")
 
+
+def _validate_frame_header(ann: FeetAnnotation) -> tuple[int, int]:
     shape = ann.image_shape
     height, width = int(shape[0]), int(shape[1])
     if height <= 0 or width <= 0:
         raise ValueError(f"image_shape must be positive, got {tuple(shape)}")
     if ann.frame_index < 0:
         raise ValueError(f"frame_index must not be negative, got {ann.frame_index}")
+    return height, width
+
+
+def _validate_shot_window(ann: FeetAnnotation) -> None:
     if not ann.shot_start_s <= ann.frame_time_s <= ann.shot_end_s:
         raise ValueError(
             f"frame_time_s {ann.frame_time_s} is outside the shot window "
             f"[{ann.shot_start_s}, {ann.shot_end_s}]"
         )
 
-    for player in ann.players:
-        if not 1 <= len(player.feet_px) <= 2:
+
+def _validate_player(player: AnnotatedPlayer, *, height: int, width: int) -> None:
+    if not 1 <= len(player.feet_px) <= 2:
+        raise ValueError(
+            f"player {player.label!r} needs one or two feet_px points, "
+            f"got {len(player.feet_px)}"
+        )
+    if player.both_feet_visible != (len(player.feet_px) == 2):
+        raise ValueError(
+            f"player {player.label!r}: both_feet_visible disagrees with feet_px"
+        )
+    for u, v in player.feet_px:
+        if not 0.0 <= float(u) < width or not 0.0 <= float(v) < height:
             raise ValueError(
-                f"player {player.label!r} needs one or two feet_px points, "
-                f"got {len(player.feet_px)}"
+                f"player {player.label!r} has a foot at ({u}, {v}) outside "
+                f"the {width}x{height} image"
             )
-        if player.both_feet_visible != (len(player.feet_px) == 2):
+    if len(player.feet_px) == 2:
+        (u0, v0), (u1, v1) = player.feet_px
+        gap = math.dist((u0, v0), (u1, v1))
+        if gap < MIN_FOOT_SEPARATION_PX:
             raise ValueError(
-                f"player {player.label!r}: both_feet_visible disagrees with feet_px"
+                f"player {player.label!r}: the two feet are {gap:.1f} px apart; "
+                f"below {MIN_FOOT_SEPARATION_PX} px a single foot must be clicked "
+                "after the human confirms the pair is one contact"
             )
-        for u, v in player.feet_px:
-            if not 0.0 <= float(u) < width or not 0.0 <= float(v) < height:
-                raise ValueError(
-                    f"player {player.label!r} has a foot at ({u}, {v}) outside "
-                    f"the {width}x{height} image"
-                )
-        if len(player.feet_px) == 2:
-            (u0, v0), (u1, v1) = player.feet_px
-            gap = math.dist((u0, v0), (u1, v1))
-            if gap < MIN_FOOT_SEPARATION_PX:
-                raise ValueError(
-                    f"player {player.label!r}: the two feet are {gap:.1f} px apart; "
-                    f"below {MIN_FOOT_SEPARATION_PX} px a single foot must be clicked "
-                    "after the human confirms the pair is one contact"
-                )
-        expected = contact_from_feet(player.feet_px)
-        got = player.contact_px
-        if math.dist(expected, (float(got[0]), float(got[1]))) > _CONTACT_TOLERANCE_PX:
-            raise ValueError(
-                f"player {player.label!r}: contact_px {tuple(got)} is not the midpoint "
-                f"{expected} of feet_px"
-            )
+    expected = contact_from_feet(player.feet_px)
+    got = player.contact_px
+    if math.dist(expected, (float(got[0]), float(got[1]))) > _CONTACT_TOLERANCE_PX:
+        raise ValueError(
+            f"player {player.label!r}: contact_px {tuple(got)} is not the midpoint "
+            f"{expected} of feet_px"
+        )
 
 
 def _to_json(ann: FeetAnnotation) -> dict:
