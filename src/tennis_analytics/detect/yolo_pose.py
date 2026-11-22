@@ -161,7 +161,7 @@ def _sole_contact(
     bbox: tuple[float, float, float, float],
 ) -> tuple[tuple[float, float], float]:
     """Ground contact from visible ankles, else the bbox bottom fallback."""
-    x0, y0, x1, y1 = bbox
+    _, y0, _, y1 = bbox
     ankles = [
         key_px[COCO_KEY_NAMES[i]]
         for i in ANKLE_INDICES
