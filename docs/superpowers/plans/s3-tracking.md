@@ -134,7 +134,7 @@ t,det_index,shot,x0,y0,x1,y1,contact_u,contact_v,x_m,y_m,confidence,contact_conf
 
 同じディレクトリに `export_report.json`（`frames_scanned`、`frames_kept`、`detections`、`no_contact`、`skipped_outside_high_shot`、帯ごとの `None` 件数、`backend.stats()`）。`calibration_for_time` が `None`（静止ショット外）または `confidence != "high"` のフレームは検出せずカウントだけ残す。バッチ推論はバックエンド内部（yolo_pose の姿勢段は crop バッチ済み）に任せ、スクリプト側に新的なバッチ機構は足さない。
 
-- [ ] **Step 1: 失敗するテストを書く** `tests/test_export_observations_script.py`
+- [x] **Step 1: 失敗するテストを書く** `tests/test_export_observations_script.py`
 
 `tests/fixtures/s3_stub_backend.py` に `register_backend("s3_stub", ...)` を実行するモジュールを用意する（観測リストを JSON で受け取る `tests/fixtures/s2_stub_backend.py` の系譜。環境変数 `S3_STUB_PLAN` で時刻順の観測列を返し、GPU 不要）。合成静止動画（`tests/fixtures/synthetic_video.py` 利用）に対し、`cache_dir` に**高信頼 `Calibration` JSON と shots JSON をあらかじめ配置**して、実校正・実検出に依存せず決定論的に走るようにする。
 
@@ -147,21 +147,21 @@ def test_no_contact_observations_keep_the_row_without_metres(tmp_path: Path) -> 
 def test_appearance_columns_follow_the_band_medians(tmp_path: Path) -> None: ...          # Task 1 の extract_appearance と同値
 ```
 
-- [ ] **Step 2: 実行して失敗を確認**
+- [x] **Step 2: 実行して失敗を確認**
 
 Run: `uv run pytest tests/test_export_observations_script.py -q`
 Expected: FAIL（`scripts/export_observations.py` が無い）
 
-- [ ] **Step 3: 実装**
+- [x] **Step 3: 実装**
 
 `probe` で fps・長さを取り、`index % stride == 0` のフレームを通す。フレームごとに `calibration_for_time(..., use_drift=True)` → `None`/非 high ならスキップ計上、`backend.detect` → `with_court_position(obs, cal)` → `extract_appearance(frame, obs, cal)` → 行を書く。`shot` 列は `calibration_for_time` 内部と同じ `shot_at` で得たショット始端秒。`det_index` はフレーム内の観測順（0起点）。
 
-- [ ] **Step 4: 実行して成功を確認 → ruff**
+- [x] **Step 4: 実行して成功を確認 → ruff**
 
 Run: `uv run pytest tests/test_export_observations_script.py -q && uv run ruff check src tests scripts`
 Expected: PASS、クリーン
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add scripts/export_observations.py tests/test_export_observations_script.py tests/fixtures/s3_stub_backend.py
