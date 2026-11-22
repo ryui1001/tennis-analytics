@@ -23,6 +23,7 @@ import cv2
 import numpy as np
 
 from tennis_analytics.io.video import frame_at, iter_frames_window
+from tennis_analytics.video.motion import to_working_gray
 from tennis_analytics.video.shots import Shot
 
 DRIFT_TARGET_HEIGHT = 720
@@ -40,26 +41,6 @@ disagrees with both sides by more than this is a mis-tracking, not motion.
 """
 
 
-def _to_working_gray(frame: np.ndarray, label: str) -> tuple[np.ndarray, float]:
-    """Convert a BGR or grayscale frame to grayscale downscaled to the target.
-
-    Returns the working image and the downscale factor (target height /
-    source height); factors below one are left unscaled.
-    """
-    if frame.ndim == 2:
-        gray = frame
-    elif frame.ndim == 3 and frame.shape[2] == 3:
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    else:
-        raise ValueError(f"{label} must be a grayscale or 3-channel BGR array")
-    if frame.dtype != np.uint8:
-        raise ValueError(f"{label} must be uint8")
-    factor = DRIFT_TARGET_HEIGHT / frame.shape[0] if frame.shape[0] > DRIFT_TARGET_HEIGHT else 1.0
-    if factor != 1.0:
-        width = max(1, round(frame.shape[1] * factor))
-        gray = cv2.resize(gray, (width, DRIFT_TARGET_HEIGHT), interpolation=cv2.INTER_AREA)
-    return gray, factor
-
 
 def estimate_drift(anchor_frame: np.ndarray, frame: np.ndarray) -> np.ndarray:
     """Estimate the camera motion from ``anchor_frame`` to ``frame``.
@@ -75,8 +56,8 @@ def estimate_drift(anchor_frame: np.ndarray, frame: np.ndarray) -> np.ndarray:
     """
     if anchor_frame.shape != frame.shape:
         raise ValueError("frames must have the same shape")
-    anchor, factor = _to_working_gray(anchor_frame, "anchor_frame")
-    current, _ = _to_working_gray(frame, "frame")
+    anchor, factor = to_working_gray(anchor_frame, "anchor_frame", DRIFT_TARGET_HEIGHT)
+    current, _ = to_working_gray(frame, "frame", DRIFT_TARGET_HEIGHT)
 
     corners = cv2.goodFeaturesToTrack(
         anchor, maxCorners=MAX_CORNERS, qualityLevel=0.01, minDistance=15

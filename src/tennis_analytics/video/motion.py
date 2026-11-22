@@ -19,11 +19,12 @@ RANSAC_THRESHOLD_PX = 2.0
 SCALE_WEIGHT = 100.0
 
 
-def _to_working_gray(frame: np.ndarray, label: str) -> tuple[np.ndarray, float]:
-    """Convert a BGR or grayscale frame to grayscale downscaled to TARGET_HEIGHT.
+def to_working_gray(frame: np.ndarray, label: str, target_height: int) -> tuple[np.ndarray, float]:
+    """Convert a BGR or grayscale frame to grayscale downscaled to ``target_height``.
 
     Returns the working image and the downscale factor (target height /
-    source height); factors below one are left unscaled.
+    source height); factors below one are left unscaled. Shared with
+    :mod:`tennis_analytics.video.drift`, which works at its own height.
     """
     if frame.ndim == 2:
         gray = frame
@@ -33,10 +34,10 @@ def _to_working_gray(frame: np.ndarray, label: str) -> tuple[np.ndarray, float]:
         raise ValueError(f"{label} must be a grayscale or 3-channel BGR array")
     if frame.dtype != np.uint8:
         raise ValueError(f"{label} must be uint8")
-    factor = TARGET_HEIGHT / frame.shape[0] if frame.shape[0] > TARGET_HEIGHT else 1.0
+    factor = target_height / frame.shape[0] if frame.shape[0] > target_height else 1.0
     if factor != 1.0:
         width = max(1, round(frame.shape[1] * factor))
-        gray = cv2.resize(gray, (width, TARGET_HEIGHT), interpolation=cv2.INTER_AREA)
+        gray = cv2.resize(gray, (width, target_height), interpolation=cv2.INTER_AREA)
     return gray, factor
 
 
@@ -51,8 +52,8 @@ def estimate_motion(prev_frame: np.ndarray, curr_frame: np.ndarray) -> tuple[flo
     """
     if prev_frame.shape != curr_frame.shape:
         raise ValueError("frames must have the same shape")
-    prev, factor = _to_working_gray(prev_frame, "prev_frame")
-    curr, _ = _to_working_gray(curr_frame, "curr_frame")
+    prev, factor = to_working_gray(prev_frame, "prev_frame", TARGET_HEIGHT)
+    curr, _ = to_working_gray(curr_frame, "curr_frame", TARGET_HEIGHT)
 
     corners = cv2.goodFeaturesToTrack(
         prev, maxCorners=MAX_CORNERS, qualityLevel=QUALITY_LEVEL, minDistance=MIN_DISTANCE
