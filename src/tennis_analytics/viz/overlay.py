@@ -6,6 +6,7 @@ import numpy as np
 from tennis_analytics.court.calibration import CONFIDENCE_FAILED, CONFIDENCE_LOW, Calibration
 from tennis_analytics.court.geometry import (
     COURT_CORNERS_M,
+    CourtLine,
     court_markings,
     court_template,
     sample_segment,
@@ -35,7 +36,7 @@ _KEYPOINT_RADIUS_PX = 5
 def _draw_marking(
     out: np.ndarray,
     cal: Calibration,
-    line,
+    line: CourtLine,
     image_shape: tuple[int, int],
     *,
     confidence: str,
