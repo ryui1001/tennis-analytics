@@ -6,8 +6,13 @@ For every annotated frame: find its static shot and that shot's calibration
 once per frame, project contacts to court metres, match and aggregate with
 ``tennis_analytics.pose.evaluate``, and write ``detections.csv``,
 ``metrics.json`` and one overlay PNG per measured frame under
-``<out>/<video stem>/``. Exit code 1 whenever the acceptance criteria are not
-met, so the shell can gate on it.
+``<out>/<video stem>/``. The overlay speaks the showcase's language: a green
+box with skeleton, contact cross and metre error for an in-zone player whose
+contact comes from ankle keypoints; an orange box with a ``[FB]`` error when
+the contact is the bbox-bottom fallback; a grey box for every detection
+outside the player zone; and a magenta ground-truth marker that names its
+``MISS``. Exit code 1 whenever the acceptance criteria are not met, so the
+shell can gate on it.
 """
 
 import argparse
@@ -15,20 +20,44 @@ import dataclasses
 import importlib
 import json
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
 import cv2
 import numpy as np
 
 from tennis_analytics.court.calibration import Calibration
-from tennis_analytics.detect.base import PersonObservation, get_backend, with_court_position
+from tennis_analytics.detect.base import (
+    ANKLE_KEYS,
+    PersonObservation,
+    get_backend,
+    with_court_position,
+)
 from tennis_analytics.io.video import frame_at, iter_frames, probe
-from tennis_analytics.pose.evaluate import VideoSummary, match_frames, passes, summarise
+from tennis_analytics.pose.evaluate import (
+    ANKLE_CONF_MIN,
+    FrameReport,
+    VideoSummary,
+    candidate_court_point,
+    match_frames,
+    passes,
+    summarise,
+    within_court_zone,
+)
 from tennis_analytics.pose.feet_annotation import FeetAnnotation, load_feet_annotation
 from tennis_analytics.pose.shot_calibration import cached_shot_calibration, shot_at
-from tennis_analytics.viz.overlay import draw_court_overlay
+from tennis_analytics.viz.overlay import draw_court_overlay, draw_pose, draw_text
 
 CSV_HEADER = "t,backend,det_index,x0,y0,x1,y1,contact_u,contact_v,x_m,y_m,confidence,contact_conf"
+
+_COLOUR_A = (0, 255, 0)
+"""In-zone player with ankle-keypoint contact."""
+_COLOUR_B = (0, 165, 255)
+"""In-zone player whose contact fell back to the bbox bottom."""
+_COLOUR_C = (150, 150, 150)
+"""Detection outside the player zone: box only, no claims."""
+_COLOUR_GT = (255, 0, 255)
+_COLOUR_CONTACT = (0, 255, 255)
 
 
 def _fmt(value: float | str | None) -> str:
@@ -41,32 +70,100 @@ def _fmt(value: float | str | None) -> str:
     return f"{float(value):.3f}"
 
 
+def _obs_state(obs: PersonObservation, cal: Calibration) -> str:
+    """Classify one detection as "A" / "B" / "C" with the scorer's own rule."""
+    point = candidate_court_point(obs, cal)
+    if point is None or not within_court_zone(point):
+        return "C"
+    if any(obs.key_conf.get(key, 0.0) >= ANKLE_CONF_MIN for key in ANKLE_KEYS):
+        return "A"
+    return "B"
+
+
+def _error_lines(
+    entries: Sequence[tuple[str, float | None]], *, fallback: bool = False
+) -> list[str]:
+    """Render the matched players' errors under one detection's box.
+
+    ``X.XXm`` for a single player, ``[FB] X.XXm`` for a bbox-bottom contact,
+    and one ``label: ...`` line each when a shared box answers for two.
+    """
+    lines = []
+    named = len(entries) >= 2
+    for label, error_m in entries:
+        if error_m is None:
+            continue
+        body = f"[FB] {error_m:.2f}m" if fallback else f"{error_m:.2f}m"
+        lines.append(f"{label}: {body}" if named else body)
+    return lines
+
+
 def _draw_overlay(
     frame: np.ndarray,
     cal: Calibration,
     observations: list[PersonObservation],
     ann: FeetAnnotation,
+    report: FrameReport,
     out_path: Path,
 ) -> None:
+    """Draw one measured frame in the A/B/C language and write the PNG.
+
+    The per-player errors come from ``report`` — the same ``match_frames``
+    pass the acceptance summary scores — so the numbers under the boxes are
+    the numbers in ``metrics.json``, never a second, drifting opinion.
+    """
     canvas = draw_court_overlay(frame, cal)
-    for obs in observations:
-        x0, y0, x1, y1 = (round(value) for value in obs.bbox_px)
-        cv2.rectangle(canvas, (x0, y0), (x1, y1), (0, 255, 0), 2)
-        if obs.contact_px is not None:
-            u, v = (round(x) for x in obs.contact_px)
-            cv2.drawMarker(canvas, (u, v), (0, 255, 255), cv2.MARKER_CROSS, 12, 2)
+    scale = max(1.0, canvas.shape[1] / 1600.0)
+    errors_by_index: dict[int, list[tuple[str, float | None]]] = {}
+    for player in report.players:
+        if player.obs_index is not None:
+            errors_by_index.setdefault(player.obs_index, []).append(
+                (player.label, player.error_m)
+            )
+    for index, obs in enumerate(observations):
+        x0, y0, x1, y1 = (round(float(value)) for value in obs.bbox_px)
+        state = _obs_state(obs, cal)
+        colour = {"A": _COLOUR_A, "B": _COLOUR_B, "C": _COLOUR_C}[state]
+        cv2.rectangle(canvas, (x0, y0), (x1, y1), colour, 2, cv2.LINE_AA)
+        if state == "C":
+            continue
+        if state == "A":
+            draw_pose(canvas, obs, colour)
+            marker = obs.contact_px
+        else:
+            marker = ((x0 + x1) / 2.0, float(y1))
+        if marker is not None:
+            size = round(10 * scale)
+            cv2.drawMarker(
+                canvas,
+                (round(float(marker[0])), round(float(marker[1]))),
+                _COLOUR_CONTACT,
+                cv2.MARKER_CROSS,
+                2 * size,
+                max(1, round(scale)),
+            )
+        lines = _error_lines(errors_by_index.get(index, []), fallback=state == "B")
+        for offset, line in enumerate(lines):
+            draw_text(
+                canvas,
+                line,
+                (
+                    x0,
+                    min(canvas.shape[0] - 6, y1 + round(24 * scale) + offset * round(22 * scale)),
+                ),
+                0.9 * scale,
+                colour,
+            )
+    by_label = {player.label: player for player in report.players}
     for player in ann.players:
-        u, v = (round(x) for x in player.contact_px)
-        cv2.putText(
-            canvas,
-            player.label,
-            (u + 8, max(0, v - 8)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.7,
-            (255, 0, 255),
-            2,
-            cv2.LINE_AA,
+        u, v = (round(float(c)) for c in player.contact_px)
+        size = round(11 * scale)
+        cv2.drawMarker(
+            canvas, (u, v), _COLOUR_GT, cv2.MARKER_TILTED_CROSS, 2 * size, max(2, round(2 * scale))
         )
+        detected = getattr(by_label.get(player.label), "detected", False)
+        note = player.label if detected else f"{player.label}: MISS"
+        draw_text(canvas, note, (u + size, max(0, v - size)), 1.0 * scale, _COLOUR_GT)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if not cv2.imwrite(str(out_path), canvas):
         raise SystemExit(f"could not write the overlay PNG to {out_path}")
@@ -206,7 +303,12 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 )
             )
-        _draw_overlay(frame, cal, observations, ann, result_dir / f"{video.stem}_t{t_s:.1f}.png")
+        # Score this frame once up front: the overlay then shows exactly the
+        # matches and errors the run summary will report, not a second guess.
+        report = match_frames([ann], {t_s: observations}, {t_s: cal}, run=run)[0]
+        _draw_overlay(
+            frame, cal, observations, ann, report, result_dir / f"{video.stem}_t{t_s:.1f}.png"
+        )
 
     reports = match_frames(kept, observations_by_t, cals_by_t, run=run) if kept else []
     summaries = summarise(reports)

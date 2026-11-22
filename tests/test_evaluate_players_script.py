@@ -1,5 +1,6 @@
 """End-to-end tests for the player-detection acceptance CLI with a stub backend."""
 
+import importlib.util
 import json
 import os
 import shutil
@@ -7,11 +8,13 @@ import subprocess
 import sys
 from pathlib import Path
 
+import cv2
 import numpy as np
 import pytest
 from fixtures.synthetic_video import write_static_video
 
 from tennis_analytics.court.calibration import Calibration, save_calibration
+from tennis_analytics.detect.base import PersonObservation
 from tennis_analytics.io.thinning import write_thinned_video
 from tennis_analytics.pose.feet_annotation import (
     AnnotatedPlayer,
@@ -316,3 +319,145 @@ def test_time_offset_before_the_window_fails_loudly(tmp_path: Path) -> None:
     proc = _run(video, annotations, out, cache, _perfect_plan(), "--time-offset", "5.0")
     assert proc.returncode != 0
     assert "--time-offset" in proc.stdout + proc.stderr
+
+
+# --- overlay states A / B / C -------------------------------------------------
+
+_GREEN = np.array([0, 255, 0])
+_ORANGE = np.array([0, 165, 255])
+_GREY = np.array([150, 150, 150])
+_MAGENTA = np.array([255, 0, 255])
+
+
+def _load_script_module():
+    spec = importlib.util.spec_from_file_location("evaluate_players_script", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _zone_obs(contact_m: tuple[float, float], *, ankle_conf: float) -> PersonObservation:
+    u, v = (320.0 + 20.0 * contact_m[0], 240.0 + 20.0 * contact_m[1])
+    return PersonObservation(
+        bbox_px=(u - 10.0, v - 110.0, u + 10.0, v + 10.0),
+        key_px={"left_ankle": (u, v - 20.0), "right_ankle": (u + 4.0, v - 20.0)},
+        key_conf={"left_ankle": ankle_conf, "right_ankle": ankle_conf},
+        contact_px=(u, v),
+        contact_m=contact_m,
+        contact_conf=0.8,
+        confidence=0.8,
+        backend="stub",
+    )
+
+
+def _zone_cal() -> Calibration:
+    # court metre (x, y) -> pixel (320 + 20x, 240 + 20y): the 640x480 frame
+    # shows the whole court plus margins.
+    return Calibration(
+        H=np.array([[20.0, 0.0, 320.0], [0.0, 20.0, 240.0], [0.0, 0.0, 1.0]]),
+        reproj_error_px=1.0,
+        inlier_lines=6,
+        support=0.99,
+        court_coverage=0.5,
+        confidence="high",
+        source_frames=[1],
+        k1=0.0,
+        image_shape=(480, 640),
+    )
+
+
+def test_obs_state_c_is_every_detection_outside_the_player_zone() -> None:
+    module = _load_script_module()
+    assert module._obs_state(_zone_obs((12.0, 3.0), ankle_conf=0.9), _zone_cal()) == "C"
+    assert module._obs_state(_zone_obs((0.0, -25.0), ankle_conf=0.9), _zone_cal()) == "C"
+
+
+def test_obs_state_splits_ankle_contacts_from_bbox_bottom_fallback() -> None:
+    module = _load_script_module()
+    assert module._obs_state(_zone_obs((3.0, -3.0), ankle_conf=0.9), _zone_cal()) == "A"
+    # exactly the scorer's gate: below ANKLE_CONF_MIN the contact reads as a
+    # bbox-bottom fallback even when the backend still returned a pixel.
+    assert module._obs_state(_zone_obs((3.0, -3.0), ankle_conf=0.29), _zone_cal()) == "B"
+
+
+def test_error_lines_match_the_agreed_formats() -> None:
+    module = _load_script_module()
+    assert module._error_lines([("1", 0.236)]) == ["0.24m"]
+    assert module._error_lines([("1", 0.364)], fallback=True) == ["[FB] 0.36m"]
+    assert module._error_lines([("1", 0.236), ("3", 2.654)]) == ["1: 0.24m", "3: 2.65m"]
+    assert module._error_lines([("1", None)]) == []
+
+
+def _prepare_states(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """One frame's worth of GT: two in-zone players and one guaranteed miss."""
+    video = tmp_path / "clip-60p.mp4"
+    write_static_video(video, fps=FPS, frames=FRAMES)
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    shot = shot_at(video, TIMES[0])
+    assert shot is not None
+    cal_path = cache / f"{video.stem}_shot_{shot.start_s:.1f}_{shot.end_s:.1f}.json"
+    save_calibration(_zone_cal(), cal_path, video=video.name)
+    annotations = tmp_path / "annotations"
+    for t_s in TIMES:
+        ann = FeetAnnotation(
+            video=video.name,
+            frame_time_s=t_s,
+            frame_index=round(t_s * FPS),
+            image_shape=(480, 640),
+            shot_start_s=shot.start_s,
+            shot_end_s=shot.end_s,
+            players=(
+                _player("1", 260.0, 340.0),  # (-3, 5) m: matched by the ankle obs
+                _player("2", 380.0, 180.0),  # (3, -3) m: matched by the fallback obs
+                _player("3", 220.0, 120.0),  # (-5, -6) m: nobody covers it -> MISS
+            ),
+        )
+        save_feet_annotation(ann, annotations / f"{video.stem}_t{t_s:.1f}.json")
+    return video, annotations, cache
+
+
+def _has_colour(img: np.ndarray, rows: tuple[int, int], cols: tuple[int, int], colour: np.ndarray) -> bool:
+    region = img[rows[0] : rows[1], cols[0] : cols[1]].reshape(-1, 3)
+    return bool(np.any((region == colour).all(axis=1)))
+
+
+def test_overlays_render_player_states_a_b_c_and_keep_gt_visible(tmp_path: Path) -> None:
+    video, annotations, cache = _prepare_states(tmp_path)
+    plan = [
+        [
+            # A: in-zone, ankle keypoints, matches GT 1.
+            {"bbox": [250.0, 230.0, 270.0, 450.0], "contact": [260.0, 340.0], "ankle_conf": 0.9},
+            # B: in-zone, ankle below the gate, matches GT 2.
+            {"bbox": [370.0, 70.0, 390.0, 290.0], "contact": [380.0, 180.0], "ankle_conf": 0.1},
+            # C: (12, 3) m outside the zone: a spectator, grey box only.
+            {"bbox": [550.0, 190.0, 570.0, 410.0], "contact": [560.0, 300.0], "ankle_conf": 0.9},
+        ]
+        for _ in TIMES
+    ]
+    out = tmp_path / "out"
+    proc = _run(video, annotations, out, cache, plan)
+    assert proc.returncode == 1  # the missed GT 3 keeps the verdict honest
+    metrics = json.loads((out / video.stem / "metrics.json").read_text())
+    assert metrics["n_scored"] == 9  # three annotated frames, three players each
+    assert metrics["detection_rate"] == pytest.approx(2.0 / 3.0)
+
+    pngs = sorted((out / video.stem).glob("*_t*.png"))
+    assert len(pngs) == 3
+    img = cv2.imread(str(pngs[0]))
+    assert img is not None
+    # State A: green bbox on the left edge of obs 1.
+    assert _has_colour(img, (300, 330), (249, 253), _GREEN)
+    assert not _has_colour(img, (300, 330), (249, 253), _GREY)
+    # State B: orange bbox on the left edge of obs 2.
+    assert _has_colour(img, (140, 170), (369, 373), _ORANGE)
+    assert not _has_colour(img, (140, 170), (369, 373), _GREEN)
+    # State C: grey bbox only on the left edge of obs 3.
+    assert _has_colour(img, (200, 236), (549, 553), _GREY)
+    assert not _has_colour(img, (200, 236), (549, 553), _GREEN)
+    assert not _has_colour(img, (200, 236), (549, 553), _ORANGE)
+    # Ground truth stays visible, including the missed player.
+    assert _has_colour(img, (325, 355), (245, 275), _MAGENTA)  # GT 1
+    assert _has_colour(img, (165, 195), (365, 395), _MAGENTA)  # GT 2
+    assert _has_colour(img, (105, 135), (205, 235), _MAGENTA)  # GT 3 (missed)
