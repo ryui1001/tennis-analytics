@@ -145,6 +145,12 @@ AGENTS.md のルール（1 モジュール 1 責務、ファイルを文脈に�
 部品をインポートリーフに切り出す。**新規リーフを除き、分割モジュール間の import は
 `solve.py` → 各モジュールの一方向のみ**（関数内遅延 import で循環をごまかさない）。
 
+実行結果による補訂（2026-11-22）: 一方向制約に例外が 1 本、`solve_refine` →
+`solve_candidates` のエッジを許容する。`_refine` の妥当性ゲートが `_is_plausible` を呼ぶため、
+このエッジなしには挙動不変を（スカラー門の複製・batched ベクトル版への切替・`_refine` の
+署名変更なしには）維持できない。`solve_candidates` は `solve_refine` を import せず、
+循環は存在しない（実行時 import 実測で確認済み）。全体は依然として一方向非巡回である。
+
 - `court/solve_measure.py`（リーフ。`solve*` と `batched` を import しない） —
   `_distance_map`、`_visible_samples`、`_line_distance`。`_markings_by_name` など
   候補側とリファイン側の両方から使われるヘルパもここに置く（最終判断は実装者）
