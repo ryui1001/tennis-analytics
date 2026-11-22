@@ -631,7 +631,7 @@ git commit -m "feat(track): manage four slots through occlusion, loss and side c
 
 出力グリッド（`output_step_s`）ごとの行は、最も近いメッシュ時刻の各スロット状態をカルマン予測で伸ばして書く: `tracked` は実測更新後状態、`predicted` は予測状態（confidence はメッシュ間隔に比例して減衰させ、実測より必ず低くする）、`lost` は座標空。
 
-- [ ] **Step 1: 失敗するテストを書く** `tests/track/test_output.py`
+- [x] **Step 1: 失敗するテストを書く** `tests/track/test_output.py`
 
 ```python
 def test_players_csv_has_the_seven_column_contract(tmp_path: Path) -> None: ...
@@ -639,12 +639,12 @@ def test_lost_rows_leave_both_coordinates_empty(tmp_path: Path) -> None: ...    
 def test_track_quality_round_trips_as_json(tmp_path: Path) -> None: ...
 ```
 
-- [ ] **Step 2: 実行して失敗を確認 → `output.py` を実装 → 成功を確認**
+- [x] **Step 2: 実行して失敗を確認 → `output.py` を実装 → 成功を確認**
 
 Run: `uv run pytest tests/track/test_output.py -q`
 Expected: 実装前 FAIL、実装後 PASS
 
-- [ ] **Step 3: 失敗するテストを書く** `tests/track/test_tracker.py`
+- [x] **Step 3: 失敗するテストを書く** `tests/track/test_tracker.py`
 
 合成シーケンスの決定論的統合テスト。ヘルパーで「15 Hz メッシュに4人の観測（直線走行・交差・共有観測・欠損・y=0 横断・お揃い外観）を置く」関数を作る。シーケンス生成と `run_tracking` は同じ入力から毎回同じ結果になる。
 
@@ -660,12 +660,12 @@ def test_two_runs_produce_the_identical_csv() -> None: ...                      
 def test_track_package_never_opens_videos_or_calibration_matrices() -> None: ...   # track/ 配下の AST 走査: VideoCapture / io.video / court.calibration / video.shots の import が無い
 ```
 
-- [ ] **Step 4: 実行して失敗を確認 → `tracker.py` を実装 → 成功を確認**
+- [x] **Step 4: 実行して失敗を確認 → `tracker.py` を実装 → 成功を確認**
 
 Run: `uv run pytest tests/track/test_tracker.py -q`
 Expected: 実装前 FAIL、実装後 PASS
 
-- [ ] **Step 5: 失敗するテストを書く** `tests/test_track_players_script.py`
+- [x] **Step 5: 失敗するテストを書く** `tests/test_track_players_script.py`
 
 Task 2 と同じ合成 `observations.csv` を tmp に書き、`subprocess` で CLI を回す。
 
@@ -675,12 +675,12 @@ def test_csv_header_matches_the_contract(tmp_path: Path) -> None: ...
 def test_anchor_missing_exits_nonzero_with_the_reason(tmp_path: Path) -> None: ...
 ```
 
-- [ ] **Step 6: 実行して失敗を確認 → `scripts/track_players.py` を実装 → 成功を確認 → ruff と全体**
+- [x] **Step 6: 実行して失敗を確認 → `scripts/track_players.py` を実装 → 成功を確認 → ruff と全体**
 
 Run: `uv run pytest tests/test_track_players_script.py -q && uv run ruff check src tests scripts && uv run pytest -q`
 Expected: 新規 PASS・既存維持・ruff クリーン
 
-- [ ] **Step 7: Commit**
+- [x] **Step 7: Commit**
 
 ```bash
 git add src/tennis_analytics/track tests/track scripts/track_players.py tests/test_track_players_script.py
