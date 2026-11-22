@@ -323,10 +323,13 @@ def test_time_offset_before_the_window_fails_loudly(tmp_path: Path) -> None:
 
 # --- overlay states A / B / C -------------------------------------------------
 
-_GREEN = np.array([0, 255, 0])
-_ORANGE = np.array([0, 165, 255])
+_PLAYER_1 = np.array([80, 220, 255])  # palette entry 1: the state-A player
+_PLAYER_2 = np.array([255, 160, 80])  # palette entry 2: the state-B player
+_MARKER_A = np.array([0, 255, 255])  # ankle-contact cross
+_MARKER_B = np.array([0, 165, 255])  # bbox-bottom fallback cross
 _GREY = np.array([150, 150, 150])
 _MAGENTA = np.array([255, 0, 255])
+_LEGACY_GREEN = np.array([0, 255, 0])  # the retired uniform box colour
 
 
 def _load_script_module():
@@ -447,16 +450,24 @@ def test_overlays_render_player_states_a_b_c_and_keep_gt_visible(tmp_path: Path)
     assert len(pngs) == 3
     img = cv2.imread(str(pngs[0]))
     assert img is not None
-    # State A: green bbox on the left edge of obs 1.
-    assert _has_colour(img, (300, 330), (249, 253), _GREEN)
+    # State A: first palette colour on obs 1's bbox edge, not the retired
+    # uniform green and not the spectator grey.
+    assert _has_colour(img, (300, 330), (249, 253), _PLAYER_1)
+    assert not _has_colour(img, (300, 330), (249, 253), _LEGACY_GREEN)
     assert not _has_colour(img, (300, 330), (249, 253), _GREY)
-    # State B: orange bbox on the left edge of obs 2.
-    assert _has_colour(img, (140, 170), (369, 373), _ORANGE)
-    assert not _has_colour(img, (140, 170), (369, 373), _GREEN)
-    # State C: grey bbox only on the left edge of obs 3.
+    # State B: a second, distinct palette colour for the second player.
+    assert _has_colour(img, (140, 170), (369, 373), _PLAYER_2)
+    assert not _has_colour(img, (140, 170), (369, 373), _PLAYER_1)
+    assert not _has_colour(img, (140, 170), (369, 373), _LEGACY_GREEN)
+    # The fallback stays obvious: an orange cross at obs 2's bbox bottom,
+    # while obs 1's ankle contact keeps the plain yellow cross.
+    assert _has_colour(img, (282, 298), (372, 388), _MARKER_B)
+    assert not _has_colour(img, (282, 298), (372, 388), _MARKER_A)
+    assert _has_colour(img, (332, 348), (252, 268), _MARKER_A)
+    # State C: grey bbox only — no palette claim on a spectator.
     assert _has_colour(img, (200, 236), (549, 553), _GREY)
-    assert not _has_colour(img, (200, 236), (549, 553), _GREEN)
-    assert not _has_colour(img, (200, 236), (549, 553), _ORANGE)
+    assert not _has_colour(img, (200, 236), (549, 553), _PLAYER_1)
+    assert not _has_colour(img, (200, 236), (549, 553), _PLAYER_2)
     # Ground truth stays visible, including the missed player.
     assert _has_colour(img, (325, 355), (245, 275), _MAGENTA)  # GT 1
     assert _has_colour(img, (165, 195), (365, 395), _MAGENTA)  # GT 2

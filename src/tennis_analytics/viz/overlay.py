@@ -123,6 +123,22 @@ def draw_court_overlay(frame: np.ndarray, cal: Calibration) -> np.ndarray:
     return out
 
 
+PLAYER_COLOURS = [
+    (80, 220, 255),
+    (255, 160, 80),
+    (80, 255, 120),
+    (230, 80, 230),
+    (60, 220, 250),
+    (250, 220, 90),
+]
+"""Per-player box colours, cycled in draw order — the S2 showcase palette.
+
+Both evidence renderers (acceptance CLI and showcase) paint players from this
+one list so a frame from either reads identically; the court background is
+too busy for a single uniform player colour.
+"""
+
+
 _COCO_SKELETON = (
     ("nose", "left_eye"),
     ("left_eye", "left_ear"),

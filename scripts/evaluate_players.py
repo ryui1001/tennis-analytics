@@ -6,11 +6,12 @@ For every annotated frame: find its static shot and that shot's calibration
 once per frame, project contacts to court metres, match and aggregate with
 ``tennis_analytics.pose.evaluate``, and write ``detections.csv``,
 ``metrics.json`` and one overlay PNG per measured frame under
-``<out>/<video stem>/``. The overlay speaks the showcase's language: a green
-box with skeleton, contact cross and metre error for an in-zone player whose
-contact comes from ankle keypoints; an orange box with a ``[FB]`` error when
-the contact is the bbox-bottom fallback; a grey box for every detection
-outside the player zone; and a magenta ground-truth marker that names its
+``<out>/<video stem>/``. The overlay speaks the showcase's language: each
+in-zone player takes the next colour of the shared ``PLAYER_COLOURS``
+palette (box and skeleton together); an ankle-keypoint contact adds a yellow
+cross and its error in metres, a bbox-bottom fallback instead adds an orange
+cross and an ``[FB]``-prefixed error; detections outside the player zone get
+a grey box and nothing else; and a magenta ground-truth marker names its
 ``MISS``. Exit code 1 whenever the acceptance criteria are not met, so the
 shell can gate on it.
 """
@@ -46,18 +47,22 @@ from tennis_analytics.pose.evaluate import (
 )
 from tennis_analytics.pose.feet_annotation import FeetAnnotation, load_feet_annotation
 from tennis_analytics.pose.shot_calibration import cached_shot_calibration, shot_at
-from tennis_analytics.viz.overlay import draw_court_overlay, draw_pose, draw_text
+from tennis_analytics.viz.overlay import (
+    PLAYER_COLOURS,
+    draw_court_overlay,
+    draw_pose,
+    draw_text,
+)
 
 CSV_HEADER = "t,backend,det_index,x0,y0,x1,y1,contact_u,contact_v,x_m,y_m,confidence,contact_conf"
 
-_COLOUR_A = (0, 255, 0)
-"""In-zone player with ankle-keypoint contact."""
-_COLOUR_B = (0, 165, 255)
-"""In-zone player whose contact fell back to the bbox bottom."""
+_COLOUR_CONTACT = (0, 255, 255)
+"""Yellow: the cross and error of a player whose contact is ankle-keypoint based."""
+_COLOUR_FALLBACK = (0, 165, 255)
+"""Orange: the cross and ``[FB]`` error of a bbox-bottom fallback contact."""
 _COLOUR_C = (150, 150, 150)
 """Detection outside the player zone: box only, no claims."""
 _COLOUR_GT = (255, 0, 255)
-_COLOUR_CONTACT = (0, 255, 255)
 
 
 def _fmt(value: float | str | None) -> str:
@@ -108,9 +113,13 @@ def _draw_overlay(
 ) -> None:
     """Draw one measured frame in the A/B/C language and write the PNG.
 
-    The per-player errors come from ``report`` — the same ``match_frames``
-    pass the acceptance summary scores — so the numbers under the boxes are
-    the numbers in ``metrics.json``, never a second, drifting opinion.
+    In-zone players (states A and B) take the next colour of the showcase
+    ``PLAYER_COLOURS`` palette, cycled in detection order; state B stays
+    unmistakable through its orange cross, orange ``[FB]`` error and
+    bbox-bottom marker position. The per-player errors come from ``report`` —
+    the same ``match_frames`` pass the acceptance summary scores — so the
+    numbers under the boxes are the numbers in ``metrics.json``, never a
+    second, drifting opinion.
     """
     canvas = draw_court_overlay(frame, cal)
     scale = max(1.0, canvas.shape[1] / 1600.0)
@@ -120,24 +129,27 @@ def _draw_overlay(
             errors_by_index.setdefault(player.obs_index, []).append(
                 (player.label, player.error_m)
             )
+    palette_slot = 0
     for index, obs in enumerate(observations):
         x0, y0, x1, y1 = (round(float(value)) for value in obs.bbox_px)
         state = _obs_state(obs, cal)
-        colour = {"A": _COLOUR_A, "B": _COLOUR_B, "C": _COLOUR_C}[state]
-        cv2.rectangle(canvas, (x0, y0), (x1, y1), colour, 2, cv2.LINE_AA)
         if state == "C":
+            cv2.rectangle(canvas, (x0, y0), (x1, y1), _COLOUR_C, 2, cv2.LINE_AA)
             continue
+        colour = PLAYER_COLOURS[palette_slot % len(PLAYER_COLOURS)]
+        palette_slot += 1
+        cv2.rectangle(canvas, (x0, y0), (x1, y1), colour, 2, cv2.LINE_AA)
         if state == "A":
             draw_pose(canvas, obs, colour)
-            marker = obs.contact_px
+            marker, marker_colour = obs.contact_px, _COLOUR_CONTACT
         else:
-            marker = ((x0 + x1) / 2.0, float(y1))
+            marker, marker_colour = ((x0 + x1) / 2.0, float(y1)), _COLOUR_FALLBACK
         if marker is not None:
             size = round(10 * scale)
             cv2.drawMarker(
                 canvas,
                 (round(float(marker[0])), round(float(marker[1]))),
-                _COLOUR_CONTACT,
+                marker_colour,
                 cv2.MARKER_CROSS,
                 2 * size,
                 max(1, round(scale)),
@@ -152,7 +164,7 @@ def _draw_overlay(
                     min(canvas.shape[0] - 6, y1 + round(24 * scale) + offset * round(22 * scale)),
                 ),
                 0.9 * scale,
-                colour,
+                marker_colour,
             )
     by_label = {player.label: player for player in report.players}
     for player in ann.players:

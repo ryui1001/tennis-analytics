@@ -3,7 +3,7 @@ import numpy as np
 from tennis_analytics.court.calibration import Calibration
 from tennis_analytics.court.solve import Keypoint
 from tennis_analytics.detect.base import PersonObservation
-from tennis_analytics.viz.overlay import draw_court_overlay, draw_pose, draw_text
+from tennis_analytics.viz.overlay import PLAYER_COLOURS, draw_court_overlay, draw_pose, draw_text
 
 _AFFINE_H = np.array([[18.0, 0.0, 320.0], [0.0, 18.0, 240.0], [0.0, 0.0, 1.0]])
 
@@ -141,3 +141,15 @@ def test_draw_text_draws_readable_text_with_an_outline() -> None:
     draw_text(out, "0.24m", (100, 200), 0.8, (0, 255, 255))
     region = out[180:210, 100:220].reshape(-1, 3)
     assert np.any((region == np.array([0, 255, 255])).all(axis=1))
+
+
+def test_player_palette_is_the_shared_showcase_palette() -> None:
+    """Both evidence renderers colour players from this one palette."""
+    assert PLAYER_COLOURS == [
+        (80, 220, 255),
+        (255, 160, 80),
+        (80, 255, 120),
+        (230, 80, 230),
+        (60, 220, 250),
+        (250, 220, 90),
+    ]

@@ -33,6 +33,7 @@ from tennis_analytics.io.video import frame_at
 from tennis_analytics.pose.evaluate import match_frames
 from tennis_analytics.pose.feet_annotation import FeetAnnotation, load_feet_annotation
 from tennis_analytics.pose.shot_calibration import calibration_at
+from tennis_analytics.viz.overlay import PLAYER_COLOURS
 
 _COURT_CORNERS_M = np.array(
     [
@@ -56,14 +57,6 @@ _COLOUR_FILL = (90, 170, 60)
 _COLOUR_GT = (255, 0, 255)
 _COLOUR_CONTACT = (0, 255, 255)
 _COLOUR_TEXT = (255, 255, 255)
-_PLAYER_COLOURS = [
-    (80, 220, 255),
-    (255, 160, 80),
-    (80, 255, 120),
-    (230, 80, 230),
-    (60, 220, 250),
-    (250, 220, 90),
-]
 _KEYPOINT_CONF_MIN = 0.3
 _SAMPLES_PER_MARKING = 25
 _COCO_SKELETON = (
@@ -223,7 +216,7 @@ def render_frame(
         x0, y0, x1, y1 = (round(float(v)) for v in obs.bbox_px)
         cv2.rectangle(canvas, (x0, y0), (x1, y1), (150, 150, 150), 1, cv2.LINE_AA)
     for index, obs in enumerate(players):
-        _draw_person(canvas, obs, _PLAYER_COLOURS[index % len(_PLAYER_COLOURS)], scale)
+        _draw_person(canvas, obs, PLAYER_COLOURS[index % len(PLAYER_COLOURS)], scale)
     if ann is not None:
         _draw_ground_truth(canvas, ann, measurements_by_label, scale)
     _text(canvas, f"{video_name}  t={t_s:.1f} s", (14, round(46 * scale)), 1.1 * scale, _COLOUR_TEXT)
