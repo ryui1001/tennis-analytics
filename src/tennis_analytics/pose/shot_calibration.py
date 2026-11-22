@@ -60,11 +60,16 @@ def shot_at(
     calls for the same video and scan step.
     """
     video = Path(video)
-    shots = _scan_shots(video, step_s, cache_dir)
+    shots = scan_shots(video, step_s, cache_dir)
     for shot in shots:
         if shot.start_s <= t_s <= shot.end_s:
             return shot
     return None
+
+
+def _shot_cache_stem(video: Path, shot: Shot) -> str:
+    """Base file name every cache artifact of one shot shares."""
+    return f"{Path(video).stem}_shot_{shot.start_s:.1f}_{shot.end_s:.1f}"
 
 
 def cached_shot_calibration(
@@ -77,7 +82,7 @@ def cached_shot_calibration(
     """
     video = Path(video)
     cache_dir = Path(cache_dir)
-    path = cache_dir / f"{video.stem}_shot_{shot.start_s:.1f}_{shot.end_s:.1f}.json"
+    path = cache_dir / f"{_shot_cache_stem(video, shot)}.json"
     if path.is_file():
         return load_calibration(path)
     cal = calibrate_shot(video, shot, num_samples=num_samples)
@@ -126,7 +131,7 @@ def load_drift_track(path: Path) -> list[DriftSample]:
 
 def shot_drift_path(video: Path, shot: Shot, cache_dir: Path) -> Path:
     """The cache file a shot's drift track lives in."""
-    name = f"{Path(video).stem}_shot_{shot.start_s:.1f}_{shot.end_s:.1f}_drift.json"
+    name = f"{_shot_cache_stem(video, shot)}_drift.json"
     return Path(cache_dir) / name
 
 
@@ -289,6 +294,10 @@ def corrected_calibration(
     matrix = drift_at(samples, t_s)
     if matrix is None:
         matrix = np.eye(3)
+    # The affine expansion below is exact: a drift matrix always carries the
+    # bottom row [0, 0, 1], so no homogeneous division is needed, and the
+    # homography helpers carry distortion semantics a pixel-to-pixel drift
+    # must not pick up.
     keypoints = tuple(
         Keypoint(
             keypoint.name,
@@ -308,7 +317,8 @@ def corrected_calibration(
     return replace(cal, H=matrix @ cal.H, keypoints=keypoints)
 
 
-def _scan_shots(video: Path, step_s: float, cache_dir: Path | None) -> list[Shot]:
+def scan_shots(video: Path, step_s: float, cache_dir: Path | None) -> list[Shot]:
+    """Return the static shots of ``video``, cached as a JSON list under ``cache_dir``."""
     if cache_dir is None:
         return detect_static_shots(video, sample_interval_s=step_s)
     cache_dir = Path(cache_dir)

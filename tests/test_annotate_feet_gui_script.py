@@ -261,7 +261,7 @@ def test_main_replenishes_candidates_until_target_count_is_reached(
 
     shots = [SimpleNamespace(start_s=10.0, end_s=20.0)]
     monkeypatch.setattr(gui, "probe", lambda v: SimpleNamespace(fps=60.0))
-    monkeypatch.setattr(gui, "_scan_shots", lambda v, step_s, cache_dir: shots)
+    monkeypatch.setattr(gui, "scan_shots", lambda v, step_s, cache_dir: shots)
     monkeypatch.setattr(gui, "shot_at", lambda v, t_s, cache_dir=None: shots[0] if 10.0 <= t_s <= 20.0 else None)
     monkeypatch.setattr(
         gui,

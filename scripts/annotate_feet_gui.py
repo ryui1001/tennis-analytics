@@ -34,8 +34,8 @@ from tennis_analytics.pose.picking import (
     preview_path,
 )
 from tennis_analytics.pose.shot_calibration import (
-    _scan_shots,
     cached_shot_calibration,
+    scan_shots,
     shot_at,
 )
 
@@ -461,7 +461,7 @@ def _iter_candidate_times(
     if not replenish:
         return
 
-    shots = _scan_shots(video, 0.5, cache_dir)
+    shots = scan_shots(video, 0.5, cache_dir)
     high_shots = [
         shot
         for shot in shots
