@@ -145,6 +145,6 @@ S0 基盤・S1 コート校正は受入完了。S2 は 2026-11-22 に判定エ�
 | `datasets/samples/sample2-wide-2160p30.mp4` | sample2 の 30fps 派生版（窓 78.95–400.5 s・git 管理外） |
 | `results/s0/` | S0 受入証跡 |
 | `results/s1/` | S1 受入記録およびショット校正結果 JSON・オーバーレイ |
-| `results/s2/acceptance.md` | S2 受入記録（4 ランの metrics・オーバーレイは同ディレクトリ） |
+| `results/s2/acceptance.md` | S2 受入記録（3 PASS / 1 FAIL）。results 一式は git 管理外のため他 worktree からの絶対パスは `/home/inui/デスクトップ/interests/tennis_yolo/results/s2/`（acceptance/、acceptance-uniform2m-20261122/、showcase/、drift/、shot_calibration/） |
 | `results/s2/showcase/` | S0-S2 展示用 20 枚（コート線塗り＋選手BOX/キーポイント＋正解誤差、`sheet.jpg` に一覧） |
 | `results/s2/drift/` | ドリフト追従補正の受入証跡（評価 JSON・補正前後オーバーレイ） |
