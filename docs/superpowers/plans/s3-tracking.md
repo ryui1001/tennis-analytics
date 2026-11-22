@@ -69,7 +69,7 @@ git commit -m "docs(s3): add tracking design and implementation plan"
 
 体格の算出（設計 §5.2）: bbox 上下端の中央点を `to_court_meters` でコート平面へ射影し、そのコート平面距離を `height_m`、bbox 左右下端の中点同士の距離を `width_m` とする。射影が画面外・非数で壊れる場合は `None` を返す（例外は投げない）。コート色・影の除外は、校正済みコート面と白線を `court_to_image` で画像側に写したマスクと HSV 輝度差で行い、実装細部は §9 の範囲で実装者が決める。HSV は OpenCV の `BGR2HSV` 基準（H 0〜180 ではなく **0〜180 の値をそのまま CSV に書く**。S3 側の距離関数も同じ基準）。
 
-- [ ] **Step 1: 失敗するテストを書く** `tests/detect/test_appearance.py`
+- [x] **Step 1: 失敗するテストを書く** `tests/detect/test_appearance.py`
 
 合成フレーム（コートを一様な緑、白線を1本引き、人物長方形を shirt=赤・short=青・shoe=白の3帯に塗り分ける）と既知の `Calibration` で検証する。
 
@@ -82,21 +82,21 @@ def test_projections_that_miss_the_frame_return_none_not_a_guess() -> None: ... 
 def test_extract_never_raises_on_a_one_pixel_bbox() -> None: ...                       # None 揃いの AppearanceFeatures を返す
 ```
 
-- [ ] **Step 2: 実行して失敗を確認**
+- [x] **Step 2: 実行して失敗を確認**
 
 Run: `uv run pytest tests/detect/test_appearance.py -q`
 Expected: FAIL（`No module named 'tennis_analytics.detect.appearance'`）
 
-- [ ] **Step 3: 実装**
+- [x] **Step 3: 実装**
 
 bbox→帯スライス→HSV 変換→コート色マスク除外→中央値→面積比判定→`AppearanceFeatures`、の順の純関数。射影は `to_court_meters` を経由する（`image_to_court` を直接呼ばない — S2 Task 4 の集約原則）。
 
-- [ ] **Step 4: 実行して成功を確認 → ruff**
+- [x] **Step 4: 実行して成功を確認 → ruff**
 
 Run: `uv run pytest tests/detect/test_appearance.py -q && uv run ruff check src tests scripts`
 Expected: PASS、クリーン
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/tennis_analytics/detect/appearance.py tests/detect/test_appearance.py
