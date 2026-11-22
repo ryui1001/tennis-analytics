@@ -682,5 +682,5 @@ git commit -m "docs(s2): record stage S2 acceptance results"
 
 - `uv run pytest -q` が全件 PASS、`uv run ruff check .` がクリーン。
 - `results/s2/spike-comparison.md` に A と B（または不能の理由）が並び、勝者が記録されている。
-- `results/s2/final/` に 4 通りの `metrics.json` とオーバーレイ画像があり、`results/s2/acceptance.md` が実測値を報告している。
-- 接地誤差・検出率・足首キーポイントの3基準が 4 通りすべてで満たされている（満たさなければ STATUS.md に実測値と原因が書かれ、段階は閉じない）。
+- `results/s2/acceptance/` に 4 通りの `metrics.json` とオーバーレイ画像があり、`results/s2/acceptance.md` が実測値を報告している。
+- 接地誤差・検出率・足首キーポイントの3基準について、sample1 60fps および sample2 60fps/30fps の 3 ランで完全達成。sample1 30fps の p90 のみ 1.229 m であったが、t=151/152 の完全被り・GTクリック欠陥による例外として人間パートナーの明示承認を受け（2026-11-22）、Stage S2 を正式に完了とした。
