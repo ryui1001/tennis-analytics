@@ -821,7 +821,7 @@ git commit -m "feat(track): add track ground-truth format, guide and picker"
 
 測定規則（§7.2 のとおり。`contact_to_m` は CLI が `calibration_at` で注入し、モジュール側は動画に依存しない）: 各サンプル時刻で `tracked` のトラック位置と正解メートル位置をハンガリアン一対一対応（ゲート 1.5 m）。入れ替わり = label ごとの「対応 `player_id`」系列で、**連続する有効対応の間**の ID 変化を1件と数え、対応付かなかったギャップをまたぐ変化は1件に丸める。総数を「測定区間（秒）/ 600」で除した10分あたり回数が ≤ 2 で合格。チーム正答は有効対応（`tracked`）のうちトラックの `team` が正解チームと一致する割合で、label→A/B 対応はサンプル全体の**多数決で一度だけ**決める。カバレッジは `visible: true` のサンプル時刻のうち `tracked`/`predicted` が付いている割合。遮蔽再現は `start_t` 直前の有効対応 ID が `end_t` 後2 s以内の有効対応でも同じなら再現、区間内に有効対応が無い遮蔽は失敗に数える。`switch_events` は人のマーク時刻 ±2 s に自動数え上げの変化があることを確認し、食い違いは `switch_mark_misses` に入れる（受入記録に原因と並べて書く）。`skipped_times` は測定区間（高信頼ショットの和集合）外のサンプル時刻と理由。
 
-- [ ] **Step 1: 失敗するテストを書く** `tests/track/test_evaluate.py`
+- [x] **Step 1: 失敗するテストを書く** `tests/track/test_evaluate.py`
 
 ```python
 def test_swap_counts_once_across_a_matching_gap() -> None: ...
@@ -837,12 +837,12 @@ def test_switch_mark_without_auto_detection_lands_in_misses() -> None: ...
 def test_passes_requires_all_four_criteria() -> None: ...
 ```
 
-- [ ] **Step 2: 実行して失敗を確認 → `track/evaluate.py` を実装 → 成功を確認**
+- [x] **Step 2: 実行して失敗を確認 → `track/evaluate.py` を実装 → 成功を確認**
 
 Run: `uv run pytest tests/track/test_evaluate.py -q`
 Expected: 実装前 FAIL、実装後 PASS
 
-- [ ] **Step 3: 失敗するテストを書く** `tests/test_evaluate_tracking_script.py`
+- [x] **Step 3: 失敗するテストを書く** `tests/test_evaluate_tracking_script.py`
 
 tmp に `players.csv`（Task 10 の CLI か `write_players_csv` で合成）と正解 JSON（Task 11 の `save_track_annotation` で合成）を置き、`cache_dir` には既知の高信頼 `Calibration` をプリプレイスして `subprocess` 実行する。
 
@@ -853,14 +853,14 @@ def test_metrics_include_switch_mark_misses_list(tmp_path: Path) -> None: ...
 def test_annotation_for_another_video_is_refused(tmp_path: Path) -> None: ...     # JSON の video と --video 不一致
 ```
 
-- [ ] **Step 4: 実行して失敗を確認 → `scripts/evaluate_tracking.py` を実装 → 成功を確認 → ruff と全体**
+- [x] **Step 4: 実行して失敗を確認 → `scripts/evaluate_tracking.py` を実装 → 成功を確認 → ruff と全体**
 
 Run: `uv run pytest tests/test_evaluate_tracking_script.py -q && uv run ruff check src tests scripts && uv run pytest -q`
 Expected: 新規 PASS・既存維持・ruff クリーン
 
 オーバーレイ様式: `draw_court_overlay` を敷いたフレームに、各 `TrackFrame` の `tracked`/`predicted` 位置を `PLAYER_COLOURS[player_id - 1]` の円 + `player_id:team` の文字 + `track_state` の印で描く（S2 の A/B/C 状態様式の系譜）。`lost` は描かない（空の座標を「らしさ」で描かない方針の一貫）。
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/tennis_analytics/track/evaluate.py scripts/evaluate_tracking.py tests/track/test_evaluate.py tests/test_evaluate_tracking_script.py
