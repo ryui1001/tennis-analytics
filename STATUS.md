@@ -2,11 +2,12 @@
 
 ## 現在の段階
 
-S0 基盤・S1 コート校正・S2 選手と姿勢は受入完了。S2 は 2026-11-22 に判定エリア再改訂（サイドライン +2 m /
-ベースライン +5 m）と姿勢パラメータ改訂（pose imgsz 320・足首ゲート 0.2）で再受入し 3 PASS / 1 FAIL
-（sample1 30fps のみ p90 1.229 m）だったが、t=151/152 の被り・GTクリック欠陥による例外と人間パートナーが
-明示承認し S2 完了とした（証跡: `results/s0/`、`results/s1/acceptance.md`、`results/s2/acceptance.md`）。
-現在は **S3 追跡とチーム**（安定した4本のトラック、2チーム）に着手。
+S0 基盤・S1 コート校正は受入完了。S2 選手と姿勢は 2026-11-22 に判定エリア再改訂（+5 m）と
+姿勢パラメータ改訂で再受入・人間承認により完了したが、同日の**センターライン常時参加の修正と
+ドリフト補正の既定 ON 化**（下記）で受入数値が作り直され、**再受入 3 PASS / 1 FAIL の判定は
+人間の承認待ち**（sample1 30fps p90 1.211 m の例外承認の有無と、+5 m マージン対ドリフト分解能の
+扱いが判断事項。証跡: `results/s0/`、`results/s1/acceptance.md`、`results/s2/acceptance.md`）。
+現在は S3 追跡とチーム（安定した4本のトラック、2チーム）に並行着手。
 
 ## 完了
 
@@ -88,7 +89,7 @@ S0 基盤・S1 コート校正・S2 選手と姿勢は受入完了。S2 は 2026
   2026-11-22 の整理で削除（上の表が実測値の記録）。t=80.0 で実測 10.8 px 浮いていた
   左サイドラインが補正後一致する目視確認済み。受入合否の統計定義は人の承認待ち
 
-### センターライン常時参加の修正（2026-11-22・ブランチ `fix-centre-line-junction`・進行中）
+### センターライン常時参加の修正と受入再実行（2026-11-22・ブランチ `fix-centre-line-junction`・人間の承認待ち）
 
 `centre_service` の可視長（約 84 px）が検出の線分下限（1080p で 115.2 px）に届かず関連付けされ
 ないため、マスク段の fit がセンターラインの白を一切見ず、外周 8 本だけで従属推定になっていた
@@ -98,19 +99,32 @@ S0 基盤・S1 コート校正・S2 選手と姿勢は受入完了。S2 は 2026
 
 - 実写再測定（修正後 solver）: sample1-1080p30 t=6.0 で centre **3.10 → 0.00 px**・support
   **0.942 → 0.992**（他の 8 本は 1.00 px 維持）。sample1-1080p60 t=156.0 は centre 0.00 を維持し
-  他の 8 本の最大が **4.50 → 3.30 px** に改善
+  他の 8 本の最大が **4.50 → 3.30 px** に改善。sample2 の 4 ショットは残差・k1 とも従来値と同一
 - テスト 3 本追加（機構の行数固定・実写相当リグレッション 4 px 偏りで 3.00→0.00 px・4K cap）。
   3 本とも修正を外すと落ちることを実測で確認
 - golden 再記録（人の承認 2026-11-22）: `performance_golden.json` の `distorted` のみ再記録。
   差分はキーポイント最大 **0.105 px**（中央値 0.061 px・最動点 `baseline_far_left`）、
-  support・inlier・k1・reproj は不変。他の 3 シナリオ（normal/net/missing_service）は修正後
-  solver でも golden と一致し不変であることを再計算で確認
-- 全 348 テストパス（65.7 s）。ruff は `src tests scripts` クリーン（`notebooks/` と
-  `docs/reports/` の 19 件は HEAD 時点からの既存で本変更と無関係）
-- 未実施: 校正キャッシュの退避と再計算、S1 受入再実行、ドリフト補正 ON 化、受入 4 ラン再実行
-  （計画タスク 2-5。タスク 5 の判定は人間の承認待ちで停止する）
+  support・inlier・k1・reproj は不変。他の 3 シナリオは修正後 solver でも一致を確認
+- 校正キャッシュ退避と再生成（タスク 2）: 修正前的一式は `results/s2/shot_calibration_pre_centre_fix/`。
+  代表行列 6 ショットとドリフトトラック 6 本（sample2 30fps 派生は新規）を新行列で再生成し、
+  S1 受入を再実行して**両動画 passed・high 成功率 1.00・再投影 0.0 px**（従来記録と同一数値）を
+  確認（証跡 `results/s1/centre-fix/markings.md`）
+- ドリフト補正 ON 化（タスク 3・コミット `cf76607`）: `calibration_for_time(..., use_drift=True)` を
+  新設し `evaluate_players.py` は既定 ON・`--no-drift` で診断的 OFF。`metrics.json` に
+  `drift: {enabled, step_s}` を記録。受入 4 ランも既定 ON で再実行
+- 出力一本化（タスク 4・コミット `663ad2c`）: `scripts/render_showcase.py` とテスト 4 本を削除し、
+  S2 の結果画像出力は `evaluate_players.py` のみに
+- 受入 4 ラン再実行（タスク 5・ドリフト ON・新行列。`results/s2/acceptance.md` 冒頭の新しい表）:
+  sample1 60fps PASS（p90 0.892 m）、sample1 30fps **FAIL**（p90 **1.211 m**・従来 1.229 m の
+  しり尾は同一の被り＋GT 欠陥ケース）、sample2 60fps **PASS**（検出率 **0.975**＝39/40。唯一の
+  MISS は t=82.0 label 4 がドリフト補正後の y=17.029 m で +5 m 境界 16.885 m を 0.14 m 跨いだ
+  ため。検出率のしきい値 0.95 は満たす）、sample2 30fps PASS（同じ選手が今度は**正解側**が圏外に
+  再投影され分母 39）。**S2 完了の再宣言はせず、判定（例外承認の有無・+5 m マージンとドリフト
+  分解能の衝突の扱い）は人間パートナーの判断待ち**
+- コミット: `7a363aa`（solver 修正）・`cf76607`（ドリフト既定 ON）・`663ad2c`（出力一本化）。
+  全 349 テストパス（65.6 s）、`ruff` は `src tests scripts` クリーン
 
-### S2 受入検査（2026-11-22 再受入・判定エリア +5 m、人の明示承認により S2 完了）
+### S2 受入検査（2026-11-22 再受入・判定エリア +5 m、人の明示承認により S2 完了）※ドリフト OFF・修正前行列での測定。新行列・ドリフト ON での再受入表は `results/s2/acceptance.md` 冒頭と上の節
 
 人の承認依頼により §6.6 判定エリアを +4 m から **サイドライン +2 m / ベースライン +5 m**、
 姿勢パラメータを **pose imgsz 320・足首ゲート 0.2** に改め 4 ラン再実施（3 PASS / 1 FAIL）。
@@ -152,5 +166,5 @@ uniform 2 m 版・+4 m 版の結果表は `results/s2/acceptance.md` の「過�
 | `datasets/samples/sample2-wide-2160p30.mp4` | sample2 の 30fps 派生版（窓 78.95–400.5 s・git 管理外） |
 | `results/s0/` | S0 受入証跡 |
 | `results/s1/` | S1 受入記録およびショット校正結果 JSON・オーバーレイ |
-| `results/s2/acceptance.md` | S2 受入記録（3 PASS / 1 例外承認・人の承認により S2 完了。uniform 2 m / +4 m 版の結果表も「過去の受入履歴」に収録）。results 一式は git 管理外のため他 worktree からの絶対パスは `/home/inui/デスクトップ/interests/tennis_yolo/results/s2/` |
+| `results/s2/acceptance.md` | S2 受入記録。冒頭が最新版（2026-11-22 センターライン修正・ドリフト補正 ON・新行列。3 PASS / 1 FAIL、判定は人間承認待ち）、以下に過去の履歴（+5 m・ドリフト OFF 版の人間承認表、uniform 2 m / +4 m 版）。results 一式は git 管理外のため他 worktree からの絶対パスは `/home/inui/デスクトップ/interests/tennis_yolo/results/s2/` |
 | `results/s2/` | 残存: `acceptance/`（4 ランの metrics・CSV・オーバーレイ PNG）、`acceptance.md`、`showcase/`（+5 m 基準で再生成済み 40 枚・`sheet.jpg` 一覧・`unannotated/` 含む。生成元 `render_showcase.py` は 2026-11-22 廃止、結果画像の出力は `scripts/evaluate_players.py` に一本化）、`shot_calibration/`（校正・ドリフトキャッシュ。修正前的一式は `shot_calibration_pre_centre_fix/`）、`spike-comparison.md`、`frame-candidates.md`。drift・spike 実験系・gui/guide-check・yolo 検証系などの証跡ディレクトリは 2026-11-22 の整理で削除済み |
