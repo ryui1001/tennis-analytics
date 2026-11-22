@@ -165,7 +165,7 @@ def _normalise_line(line: np.ndarray) -> np.ndarray:
     return line
 
 
-def line_from_points(p0, p1) -> np.ndarray:
+def line_from_points(p0: tuple[float, float], p1: tuple[float, float]) -> np.ndarray:
     """Return homogeneous line coefficients ``(a, b, c)`` with a unit normal."""
     p0 = np.asarray(p0, dtype=float)
     p1 = np.asarray(p1, dtype=float)

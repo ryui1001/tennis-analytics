@@ -121,7 +121,7 @@ def court_keypoints() -> tuple[CourtKeypoint, ...]:
     )
 
 
-def sample_segment(p0, p1, n: int) -> np.ndarray:
+def sample_segment(p0: tuple[float, float], p1: tuple[float, float], n: int) -> np.ndarray:
     """Return ``n`` points evenly spaced from ``p0`` to ``p1``, endpoints included."""
     if n < 2:
         raise ValueError("n must be at least 2")
