@@ -173,14 +173,4 @@ def line_from_points(p0, p1) -> np.ndarray:
     return _normalise_line(line)
 
 
-def transfer_line(H: np.ndarray, line: np.ndarray) -> np.ndarray:
-    """Map a court-plane line to the image: ``l' ~ inv(H).T @ l``."""
-    mapped = np.linalg.inv(np.asarray(H, dtype=float)).T @ np.asarray(line, dtype=float)
-    return _normalise_line(mapped)
 
-
-def point_line_distance(pts: np.ndarray, line: np.ndarray) -> np.ndarray:
-    """Signed-free perpendicular distance from points to a unit-normal line."""
-    pts = np.asarray(pts, dtype=float)
-    line = np.asarray(line, dtype=float)
-    return np.abs(pts @ line[:2] + line[2])

@@ -358,47 +358,6 @@ def _is_plausible(H: np.ndarray, image_shape: tuple[int, int]) -> bool:
     return area >= MIN_AREA_FRACTION * width * height
 
 
-def _score_candidate(
-    H: np.ndarray,
-    distance: np.ndarray,
-    tolerance_px: float,
-) -> tuple[float, int] | None:
-    """Score a seed homography against every painted marking of the court.
-
-    The three held-out interior lines gate the candidate: they were not part of
-    the seed, so they catch a fit that lands its own four lines on white
-    pixels yet misplaces everything else. The centre service line gates on its
-    own: a painted rectangle whose template position has no central cross is
-    not a court, however well its rails land on white. The score then sums the
-    support of all nine markings, counting the four horizontal markings once
-    more, and a marking that leaves the frame supports nothing - a candidate
-    cannot win by hiding its contradictions off-frame. A full-length court
-    whose horizontals sit on paint therefore outscores a shortened one, and
-    white lines the court does not own - a stadium fence, the net band
-    hanging above the ground - take no part in the score at all.
-
-    Returns ``(score, horizontal_markings_on_white_pixels)``, the latter being
-    a lower bound on the final ``inlier_lines``.
-    """
-    supports: dict[str, float] = {}
-    interior: list[float] = []
-    for marking in court_markings():
-        evidence = _line_evidence(H, marking, distance, tolerance_px)
-        if evidence is not None and marking.name in EVIDENCE_NAMES:
-            interior.append(evidence[0])
-        supports[marking.name] = 0.0 if evidence is None else evidence[0]
-    if not interior or float(np.mean(interior)) < EVIDENCE_MIN_SUPPORT:
-        return None
-    if supports["centre_service"] < CENTRE_SERVICE_MIN_SUPPORT:
-        return None
-    horizontal_supports = [supports[name] for name in HORIZONTAL_MARKING_NAMES]
-    supported_horizontals = sum(
-        1 for fraction in horizontal_supports if fraction >= SUPPORTED_LINE_SUPPORT
-    )
-    score = float(sum(supports.values())) + 0.5 * float(sum(horizontal_supports))
-    return score, supported_horizontals
-
-
 def _sides(near: InfiniteLine, first: InfiniteLine, second: InfiniteLine):
     """Order two side lines as (left, right) where they cross the near baseline."""
     first_hit = line_intersection(near, first)
