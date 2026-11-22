@@ -2,6 +2,9 @@
 
 足元の接地点の正解を付ける場合は `docs/annotation-guide-feet.md` を参照。
 
+トラック（4人の接地位置サンプル・遮蔽区間・入れ替わり事象）の正解を付ける場合は
+`docs/annotation-guide-tracks.md` を参照。
+
 この手順書は、動画のフレームに映るコートの4つの角のピクセル座標を、
 人が目視で正解データとして記録するための手順を定める。作成品は
 `datasets/annotations/corners/` に JSON で置き、S1 以降の受入検査

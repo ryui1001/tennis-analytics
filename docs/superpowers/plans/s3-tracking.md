@@ -723,7 +723,7 @@ git commit -m "feat(track): orchestrate four-track tracking into players.csv"
 
 検証は save / load 両方の `_validate` に集約し、壊れたファイルは書き出し時点で弾く（S2 §6.4 の方針）: 1サンプルに4人ぶんの label・重複なし・team は A/B・`visible` な人は `contact_px` が画像内・`visible: false` はクリック不要・`start_t < end_t`・サンプル時刻は重複なし昇順・`kind` は許可値のいずれか。`image_shape` は設計 §7.1 のキーに加えなかった**書式拡張**で、「画像内」検査を可能にするためのもの（feet 正解 `image_shape` の前例に従い、CLI が `probe` から埋める）。`--time` が静止ショット外・非高信頼のときは **警告を出して続行**する（`annotate_feet.py` と同じ。測定区間への混入は Task 12 の測定側で除外する）。GUI版 `annotate_tracks_gui.py` は `annotate_feet_gui.py` と同じ使い捨てスニペット様式（自動テストなし。手順書に埋める使い方も S2 に倣い、リポジトリに置くのは既存 `annotate_feet_gui.py` と同じ扱いで可）。
 
-- [ ] **Step 1: 失敗するテストを書く** `tests/track/test_annotation.py`
+- [x] **Step 1: 失敗するテストを書く** `tests/track/test_annotation.py`
 
 ```python
 def test_round_trip_keeps_samples_occlusions_and_switches(tmp_path: Path) -> None: ...
@@ -737,16 +737,16 @@ def test_unknown_kind_is_rejected(tmp_path: Path) -> None: ...
 def test_duplicate_sample_times_are_rejected(tmp_path: Path) -> None: ...
 ```
 
-- [ ] **Step 2: 実行して失敗を確認 → `annotation.py` を実装 → 成功を確認**
+- [x] **Step 2: 実行して失敗を確認 → `annotation.py` を実装 → 成功を確認**
 
 Run: `uv run pytest tests/track/test_annotation.py -q`
 Expected: 実装前 FAIL、実装後 PASS
 
-- [ ] **Step 3: 手順書を書く** `docs/annotation-guide-tracks.md`
+- [x] **Step 3: 手順書を書く** `docs/annotation-guide-tracks.md`
 
 `docs/annotation-guide.md` と同じ体裁で次を含む（日本語）: label 1〜4 は**アンカーフレーム（4人が手前2・奥2に揃った時刻）で手前→奥・x 昇順の順に人が決め、動画全体で動かさない**／接地位置の定義は feet 正解と同じ（2足の靴底の接地点の中点）／サンプルは静止ショット内を既定15秒間隔 + 遮蔽・交代事象の前後に追加（`sample1` 全編で約100件×4人、人が1〜2時間/本で付く量）／遮蔽印は「1人の接地位置が人・前景で視認不能になった区間」で `kind` 2種の使い分け／`switch_events` はオーバーレイ目視の疑い印で**相互チェック専用**（主計測にしない理由 = モデル出力を見る正解は循環になる）／GUI ピック → `annotate_tracks.py` のコマンド例／`load_track_annotation` で読み戻して確認する締めの文。`docs/annotation-guide.md` 冒頭に導線1行。
 
-- [ ] **Step 4: 失敗するテストを書く** `tests/test_annotate_tracks_script.py`
+- [x] **Step 4: 失敗するテストを書く** `tests/test_annotate_tracks_script.py`
 
 Task 2 と同じ合成静止動画 + `cache_dir` プリプレイス様式で `subprocess` 実行する。
 
@@ -758,7 +758,7 @@ def test_occlusion_and_switch_flags_append(tmp_path: Path) -> None: ...
 def test_broken_points_string_is_refused(tmp_path: Path) -> None: ...
 ```
 
-- [ ] **Step 5: 実行して失敗を確認 → `scripts/annotate_tracks.py`（と GUI）を実装 → 成功を確認 → ruff**
+- [x] **Step 5: 実行して失敗を確認 → `scripts/annotate_tracks.py`（と GUI）を実装 → 成功を確認 → ruff**
 
 Run: `uv run pytest tests/test_annotate_tracks_script.py -q && uv run ruff check src tests scripts`
 Expected: PASS、クリーン
@@ -767,13 +767,30 @@ Expected: PASS、クリーン
 
 手順書どおり人が正解を `datasets/annotations/tracks/` に置くまで、Task 13 の Step 5 以降は動けない。**ここで一度人に報告し、ラベル付けを待つ**（`sample2` の25.5 s に遮蔽20件が物理的に載らない見込み。載るだけ付けて判定単位を人に明示承認してもらう段取りもこのときに伝える — 設計 §8）。
 
-- [ ] **Step 7: ruff と全体 → Commit**
+- [x] **Step 7: ruff と全体 → Commit**
 
 ```bash
 uv run pytest -q && uv run ruff check src tests scripts
 git add src/tennis_analytics/track/annotation.py scripts/annotate_tracks.py scripts/annotate_tracks_gui.py docs/annotation-guide.md docs/annotation-guide-tracks.md tests/
 git commit -m "feat(track): add track ground-truth format, guide and picker"
 ```
+
+> **実装メモ（Task 11 完了時）**: dataclass 名・JSON キーは本文のインターフェースどおり
+> （`TrackSamplePlayer` / `TrackSample` / `OcclusionMark` / `SwitchMark` / `TrackAnnotation`、
+> `t` / `start_t` / `end_t` / `player_label` / `labels`）で、`image_shape` だけが書式拡張。
+> 検証失敗は `AnnotationFileError(ValueError)` に集約した（`observation.py` の
+> `ObservationFileError` に倣い、CLI はこれを `SystemExit` に変換する）。
+> ラベル固定の担保として、①サンプルどうしの label 集合一致、②遮蔽・入れ替わり印のラベルは
+> サンプルに現れるものだけ、を検証に入れる（サンプル未作成＝印のみのファイルでは②を照合しない）。
+> CLI の追加挙動: 同じ `--time` の再実行はそのサンプルを**置き換え**（stdout に `replaced`）、
+> 印は同一内容の再実行で重複しない。既存ファイルの `video` / `image_shape` が引数と違えば拒否。
+> `--points` は `|` 区切り（手打ちに配慮し `;` も許容）、ファイルの note は `--note` で書く。
+> 静止ショット外・非高信頼の `--time` は警告のみで継続（`calibration_for_time(..., use_drift=False)`）。
+> `tests/track/__init__.py` を追加（`tests/court/test_annotation.py` とモジュール名が衝突するため。
+> Task 12 の `tests/track/test_evaluate.py` も `tests/pose/test_evaluate.py` と衝突するので、これで救われる）。
+> **未実装**: `scripts/annotate_tracks_gui.py`（Step 5 の「と GUI」）。手順書は使い捨てスニペット
+> （手順2の `/tmp/pick_tracks.py`）でピックする構成にしてあり、GUI スクリプトへの参照はない。
+> 人が常設 GUI を望むなら別途コミットで足す。
 
 ---
 
