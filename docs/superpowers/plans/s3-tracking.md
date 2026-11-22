@@ -404,7 +404,7 @@ git commit -m "feat(track): judge teams by enumerating the three colour splits"
 
 コスト = `position_weight × min(mahalanobis / gate, 1) + appearance_weight × appearance_distance`。`slot_sides[i]` はスロットの予測 y の符号（+1 奥 / −1 手前、未定なら 0）で、観測の y 符号と食い違うペアに `cross_side_penalty` を加える。`mahalanobis > gate` のセルはコスト `1e6`（BIG-M）で行列に入れ、`linear_sum_assignment` 後に対応ペアから除外して `unassigned_obs` / `unassigned_slots` へ落とす。スロット4本固定なので 5人目の観測は必ず unassigned になる。
 
-- [ ] **Step 1: 失敗するテストを書く** `tests/track/test_assoc.py`
+- [x] **Step 1: 失敗するテストを書く** `tests/track/test_assoc.py`
 
 ```python
 def test_crossing_targets_keep_their_own_tracks() -> None: ...      # 交差直後で入れ替わり状の観測でも、予測 velocity 込みのマハラノビスで元の ID に付く
@@ -416,21 +416,21 @@ def test_cross_side_moves_pay_a_soft_penalty() -> None: ...         # 反対側�
 def test_pair_margin_reports_the_second_best_cost() -> None: ...
 ```
 
-- [ ] **Step 2: 実行して失敗を確認**
+- [x] **Step 2: 実行して失敗を確認**
 
 Run: `uv run pytest tests/track/test_assoc.py -q`
 Expected: FAIL（`No module named 'tennis_analytics.track.assoc'`）
 
-- [ ] **Step 3: 実装**
+- [x] **Step 3: 実装**
 
 `scipy.optimize.linear_sum_assignment` は長方形行列も扱えるが、ここでは 4×N。`margin` は行列の行から BIG-M 抜きの生コストで再計算する。
 
-- [ ] **Step 4: 実行して成功を確認 → ruff**
+- [x] **Step 4: 実行して成功を確認 → ruff**
 
 Run: `uv run pytest tests/track/test_assoc.py -q && uv run ruff check src tests scripts`
 Expected: PASS、クリーン
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/tennis_analytics/track/assoc.py tests/track/test_assoc.py
