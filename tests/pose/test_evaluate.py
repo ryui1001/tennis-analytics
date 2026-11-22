@@ -10,7 +10,8 @@ from tennis_analytics.pose.evaluate import (
     ANKLE_CONF_MIN,
     ANKLE_RATE_MIN,
     BBOX_EXPAND_RATIO,
-    COURT_MARGIN_M,
+    COURT_MARGIN_X_M,
+    COURT_MARGIN_Y_M,
     DETECTION_RATE_MIN,
     ERROR_MEDIAN_MAX_M,
     ERROR_P90_MAX_M,
@@ -26,10 +27,10 @@ from tennis_analytics.pose.feet_annotation import AnnotatedPlayer, FeetAnnotatio
 VIDEO = "clip-60p.mp4"
 
 
-def _cal() -> Calibration:
-    # court metre (x, y) -> pixel (100x, 100y), no distortion
+def _cal(scale: float = 100.0) -> Calibration:
+    # court metre (x, y) -> pixel (scale*x, scale*y), no distortion
     return Calibration(
-        H=np.array([[100.0, 0.0, 0.0], [0.0, 100.0, 0.0], [0.0, 0.0, 1.0]]),
+        H=np.array([[scale, 0.0, 0.0], [0.0, scale, 0.0], [0.0, 0.0, 1.0]]),
         reproj_error_px=1.0,
         inlier_lines=6,
         support=0.99,
@@ -289,7 +290,8 @@ def test_thresholds_are_the_agreed_numbers() -> None:
     assert ANKLE_RATE_MIN == 0.9
     assert ANKLE_CONF_MIN == 0.3
     assert BBOX_EXPAND_RATIO == 0.05
-    assert COURT_MARGIN_M == 2.0
+    assert COURT_MARGIN_X_M == 2.0
+    assert COURT_MARGIN_Y_M == 4.0
 
 
 def test_bbox_padding_is_five_percent_of_height_not_width() -> None:
@@ -395,6 +397,24 @@ def test_truth_outside_the_court_margin_leaves_the_denominator() -> None:
     assert summary.n_annotated == 2
     assert summary.n_scored == 1
     assert summary.detection_rate == pytest.approx(1.0)
+
+
+def test_player_zone_reaches_four_metres_past_the_baselines_two_at_sides() -> None:
+    """Human ruling of 2026-11-22: the long court gets deeper end margins.
+
+    (1.0, 15.0) m is 2.95 m past the baseline — inside the zone (+4 m ends)
+    though outside the older uniform +2 m. (11.0, 1.0) m is 4.3 m past the
+    sideline and stays out (+2 m sides). The end-zone observation must also
+    be a match candidate, not off-court spurious.
+    """
+    cal = _cal(scale=60.0)
+    annotation = _annotation(_truth("1", (60.0, 900.0)), _truth("2", (660.0, 60.0)))
+    obs = _obs((60.0, 900.0), (1.0, 15.0))
+    reports = match_frames([annotation], {1.0: [obs]}, {1.0: cal})
+    players = {player.label: player for player in reports[0].players}
+    assert players["1"].in_denominator
+    assert players["1"].detected
+    assert players["2"].in_denominator is False
 
 
 def test_two_annotation_files_for_one_frame_time_are_rejected() -> None:

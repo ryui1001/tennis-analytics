@@ -4,11 +4,13 @@ The rules are fixed by ``docs/designs/s2-player-pose-design.md`` §6.6: a
 player counts as detected when a candidate observation's bbox — expanded by
 5 % of its height — contains the truth contact point; the error is the
 metre distance on the court plane; the numerator and denominator count only
-players whose truth contact maps inside the court plus its 2 m margin (and
-fully in frame for the detection rate); people outside that margin are never
-mistakes, only reported as spurious. One observation covering two players
-counts both as detected and shows up in ``shared_count``. Summaries group by
-(run, video) so a 60 fps and a 30 fps run of one video stay separate verdicts.
+players whose truth contact maps inside the court plus its margins (+2 m at
+the sidelines, +4 m past the baselines — human ruling of 2026-11-22 — and
+fully in frame for the detection rate); people outside those margins are
+never mistakes, only reported as spurious. One observation covering two
+players counts both as detected and shows up in ``shared_count``. Summaries
+group by (run, video) so a 60 fps and a 30 fps run of one video stay
+separate verdicts.
 """
 
 from __future__ import annotations
@@ -31,8 +33,12 @@ ERROR_P90_MAX_M = 1.0
 ANKLE_RATE_MIN = 0.9
 ANKLE_CONF_MIN = 0.3
 BBOX_EXPAND_RATIO = 0.05
-COURT_MARGIN_M = 2.0
-"""People further than this outside the court lines are not players (yet)."""
+COURT_MARGIN_X_M = 2.0
+"""Sideline margin beyond which a person is not a player (yet)."""
+COURT_MARGIN_Y_M = 4.0
+"""Baseline margin; the court is long and play runs deeper past the baselines
+than past the sidelines (human ruling of 2026-11-22, replacing a uniform 2 m).
+"""
 
 
 @dataclass(frozen=True)
@@ -214,11 +220,12 @@ def _match_one(
             ankle_visible = any(
                 best.key_conf.get(key, 0.0) >= ANKLE_CONF_MIN for key in ANKLE_KEYS
             )
-        # §6.6: only people whose contact point sits within 2 m of the court
-        # lines are players at all; the detection rate additionally requires
-        # fully_in_frame. A truth pixel the calibration cannot project maps
-        # to the horizon — a broken fit — so that player is unmeasurable and
-        # leaves the denominator rather than lending a fake vote.
+        # §6.6: only people whose contact point sits within the court margins
+        # (2 m at the sidelines, 4 m past the baselines) are players at all;
+        # the detection rate additionally requires fully_in_frame. A truth
+        # pixel the calibration cannot project maps to the horizon — a broken
+        # fit — so that player is unmeasurable and leaves the denominator
+        # rather than lending a fake vote.
         in_denominator = (
             player.fully_in_frame and truth_m is not None and _within_court(truth_m)
         )
@@ -269,8 +276,8 @@ def _truth_point(player: AnnotatedPlayer, cal: Calibration) -> tuple[float, floa
 
 def _within_court(point_m: tuple[float, float]) -> bool:
     return (
-        abs(point_m[0]) <= HALF_WIDTH_M + COURT_MARGIN_M
-        and abs(point_m[1]) <= HALF_LENGTH_M + COURT_MARGIN_M
+        abs(point_m[0]) <= HALF_WIDTH_M + COURT_MARGIN_X_M
+        and abs(point_m[1]) <= HALF_LENGTH_M + COURT_MARGIN_Y_M
     )
 
 

@@ -123,11 +123,10 @@ def _is_player(obs: PersonObservation, margin_x_m: float, margin_y_m: float) -> 
     Spectators, referees and ball kids are detections too, but the showcase
     exists to show *player* extraction, so only contacts inside the judging
     zone get full treatment; the rest stay visible as faint boxes for
-    honesty. The court is long (24.1 x 13.31 m) and play runs past the
-    baselines deeper than past the sidelines, so the end margin is allowed
-    to differ from the side one (this tool's default: +2 m sides, +4 m
-    ends; the acceptance criterion in ``pose/evaluate`` stays a uniform 2 m
-    until the human partner approves a change).
+    honesty. The defaults match the acceptance rule in ``pose/evaluate``
+    (human ruling of 2026-11-22): the court is long (24.1 x 13.31 m) and
+    play runs past the baselines deeper than past the sidelines, so the end
+    margin (+4 m) exceeds the side one (+2 m).
     """
     if obs.contact_m is None:
         return False
@@ -142,7 +141,7 @@ def _draw_person(
     scale: float,
 ) -> None:
     x0, y0, x1, y1 = (round(float(v)) for v in obs.bbox_px)
-    cv2.rectangle(canvas, (x0, y0), (x1, y1), colour, max(1, round(1.0 * scale)), cv2.LINE_AA)
+    cv2.rectangle(canvas, (x0, y0), (x1, y1), colour, 2, cv2.LINE_AA)
 
     for key_a, key_b in _COCO_SKELETON:
         if (
@@ -153,12 +152,12 @@ def _draw_person(
         ):
             pa = (round(obs.key_px[key_a][0]), round(obs.key_px[key_a][1]))
             pb = (round(obs.key_px[key_b][0]), round(obs.key_px[key_b][1]))
-            cv2.line(canvas, pa, pb, colour, max(1, round(1.0 * scale)), cv2.LINE_AA)
+            cv2.line(canvas, pa, pb, colour, 2, cv2.LINE_AA)
 
     for name, (u, v) in obs.key_px.items():
         if obs.key_conf.get(name, 0.0) < _KEYPOINT_CONF_MIN:
             continue
-        cv2.circle(canvas, (round(float(u)), round(float(v))), max(2, round(2.0 * scale)), colour, -1)
+        cv2.circle(canvas, (round(float(u)), round(float(v))), 3, colour, -1)
 
     if obs.contact_px is not None:
         u, v = (round(float(c)) for c in obs.contact_px)
