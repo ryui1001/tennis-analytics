@@ -153,4 +153,4 @@ uniform 2 m 版・+4 m 版の結果表は `results/s2/acceptance.md` の「過�
 | `results/s0/` | S0 受入証跡 |
 | `results/s1/` | S1 受入記録およびショット校正結果 JSON・オーバーレイ |
 | `results/s2/acceptance.md` | S2 受入記録（3 PASS / 1 例外承認・人の承認により S2 完了。uniform 2 m / +4 m 版の結果表も「過去の受入履歴」に収録）。results 一式は git 管理外のため他 worktree からの絶対パスは `/home/inui/デスクトップ/interests/tennis_yolo/results/s2/` |
-| `results/s2/` | 残存: `acceptance/`（4 ランの metrics・CSV・オーバーレイ PNG）、`acceptance.md`、`showcase/`（+5 m 基準で 40 枚再生成済み・`sheet.jpg` 一覧、`unannotated/` 含む）、`shot_calibration/`（校正キャッシュ）、`spike-comparison.md`、`frame-candidates.md`。drift・spike 実験系・gui/guide-check・yolo 検証系などの証跡ディレクトリは 2026-11-22 の整理で削除済み |
+| `results/s2/` | 残存: `acceptance/`（4 ランの metrics・CSV・オーバーレイ PNG）、`acceptance.md`、`showcase/`（+5 m 基準で再生成済み 40 枚・`sheet.jpg` 一覧・`unannotated/` 含む。生成元 `render_showcase.py` は 2026-11-22 廃止、結果画像の出力は `scripts/evaluate_players.py` に一本化）、`shot_calibration/`（校正・ドリフトキャッシュ。修正前的一式は `shot_calibration_pre_centre_fix/`）、`spike-comparison.md`、`frame-candidates.md`。drift・spike 実験系・gui/guide-check・yolo 検証系などの証跡ディレクトリは 2026-11-22 の整理で削除済み |

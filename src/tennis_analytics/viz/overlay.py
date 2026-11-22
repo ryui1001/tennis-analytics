@@ -121,11 +121,12 @@ PLAYER_COLOURS = [
     (60, 220, 250),
     (250, 220, 90),
 ]
-"""Per-player box colours, cycled in draw order — the S2 showcase palette.
+"""Per-player box colours, cycled in draw order — the S2 evidence palette.
 
-Both evidence renderers (acceptance CLI and showcase) paint players from this
-one list so a frame from either reads identically; the court background is
-too busy for a single uniform player colour.
+The acceptance CLI is the one renderer of S2 result images (the showcase
+script was retired 2026-11-22), and every overlay it writes paints players
+from this one list; the court background is too busy for a single uniform
+player colour.
 """
 
 
@@ -156,8 +157,8 @@ def draw_pose(out: np.ndarray, obs: PersonObservation, colour: tuple[int, int, i
     """Draw one detection's COCO skeleton and keypoints in ``colour``.
 
     Keypoints under the confidence gate stay invisible: a limb the model is
-    not sure about must not look like a measurement. Same rendering the S2
-    showcase established, so acceptance PNGs and showcase sheets read alike.
+    not sure about must not look like a measurement. Same rendering the
+    acceptance overlays use everywhere, so result sheets read alike.
     """
     for key_a, key_b in _COCO_SKELETON:
         if (

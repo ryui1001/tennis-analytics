@@ -144,7 +144,7 @@ def test_draw_text_draws_readable_text_with_an_outline() -> None:
 
 
 def test_player_palette_is_the_shared_showcase_palette() -> None:
-    """Both evidence renderers colour players from this one palette."""
+    """Every S2 evidence overlay colours players from this one palette."""
     assert PLAYER_COLOURS == [
         (80, 220, 255),
         (255, 160, 80),

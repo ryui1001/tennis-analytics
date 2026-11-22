@@ -7,7 +7,7 @@ representative matrix), refuse frames whose calibration is not ``high``, run
 the backend once per frame, project contacts to court metres, match and
 aggregate with ``tennis_analytics.pose.evaluate``, and write ``detections.csv``,
 ``metrics.json`` and one overlay PNG per measured frame under
-``<out>/<video stem>/``. The overlay speaks the showcase's language: each
+``<out>/<video stem>/``. The overlay speaks the established S2 language: each
 in-zone player takes the next colour of the shared ``PLAYER_COLOURS``
 palette (box and skeleton together); an ankle-keypoint contact adds a yellow
 cross and its error in metres, a bbox-bottom fallback instead adds an orange
@@ -118,7 +118,7 @@ def _draw_overlay(
 ) -> None:
     """Draw one measured frame in the A/B/C language and write the PNG.
 
-    In-zone players (states A and B) take the next colour of the showcase
+    In-zone players (states A and B) take the next colour of the shared
     ``PLAYER_COLOURS`` palette, cycled in detection order; state B stays
     unmistakable through its orange cross, orange ``[FB]`` error and
     bbox-bottom marker position. The per-player errors come from ``report`` —
