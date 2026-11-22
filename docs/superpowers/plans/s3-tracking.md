@@ -292,7 +292,7 @@ git commit -m "feat(track): add court-plane constant-velocity kalman in seconds"
   - `physique_distance(a: AppearanceSample, b: AppearanceSample) -> float | None`（`|Δheight_m| / 0.4` と `|Δwidth_m| / 0.25` をそれぞれ [0,1] に clip した比較可能成分の平均。スケールは暫定定数 `PHYSIQUE_HEIGHT_SCALE_M = 0.4` / `PHYSIQUE_WIDTH_SCALE_M = 0.25`）
   - `appearance_distance(a: AppearanceSample, b: AppearanceSample, *, weights: Mapping[str, float] = DEFAULT_APPEARANCE_WEIGHTS) -> float`（比較可能成分の加重平均を [0,1] に正規化。全部 `None` なら `NEUTRAL_APPEARANCE_DISTANCE`）
 
-- [ ] **Step 1: 失敗するテストを書く** `tests/track/test_features.py`
+- [x] **Step 1: 失敗するテストを書く** `tests/track/test_features.py`
 
 ```python
 def test_hue_350_and_10_are_close_on_the_circle() -> None: ...      # 0.06 以下（直線差 340/180 = 1.89 にならない）
@@ -305,21 +305,21 @@ def test_same_heights_score_zero_physique_distance() -> None: ...
 def test_height_one_metre_apart_saturates_to_one() -> None: ...
 ```
 
-- [ ] **Step 2: 実行して失敗を確認**
+- [x] **Step 2: 実行して失敗を確認**
 
 Run: `uv run pytest tests/track/test_features.py -q`
 Expected: FAIL（`No module named 'tennis_analytics.track.features'`）
 
-- [ ] **Step 3: 実装**
+- [x] **Step 3: 実装**
 
 NaN・None 耐性は「その成分を重みから外して再正規化」で実装し、埋めることだけはしない。
 
-- [ ] **Step 4: 実行して成功を確認 → ruff**
+- [x] **Step 4: 実行して成功を確認 → ruff**
 
 Run: `uv run pytest tests/track/test_features.py -q && uv run ruff check src tests scripts`
 Expected: PASS、クリーン
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/tennis_analytics/track/features.py tests/track/test_features.py
