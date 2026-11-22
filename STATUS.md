@@ -30,8 +30,9 @@ S0 基盤・S1 コート校正は受入完了。S2 は 2026-11-22 に判定エ�
     `yolo11s-pose.pt` クロップ姿勢 `imgsz=320`、足首存在ゲート 0.2）を `src/` へ昇格
   - 接地位置推定 `pose/`（足首キーポイント基準）と評価器 `pose/evaluate.py`（§6.6 マッチング、
     判定エリアはサイド +2 m / ベースライン +5 m。`PlayerMeasurement.obs_index` で描画と集計を統合）
-  - 検査 CLI `scripts/evaluate_players.py`（オーバーレイは A/B/C 状態様式: 緑=足首接触+誤差 m、
-    オレンジ=bbox フォールバック+`[FB]`、灰=判定圏外、GT マーカーは MISS 明示）、30fps 派生 `scripts/make_30fps.py`
+  - 検査 CLI `scripts/evaluate_players.py`（オーバーレイは A/B/C 状態様式: 圏内選手は共有パレット
+    `PLAYER_COLOURS` で選手別色分け＋誤差 m、bbox フォールバックはオレンジの下端接点と `[FB]`、
+    判定圏外は灰色 bbox のみ、GT マーカーは MISS 明示）、30fps 派生 `scripts/make_30fps.py`
   - 静止ショット内ドリフト追従補正（下記 2026-11-22 計測）
 
 ## 測定
@@ -82,14 +83,16 @@ S0 基盤・S1 コート校正は受入完了。S2 は 2026-11-22 に判定エ�
 - sample2: 補正後残差は定数床のみ（アンカー自身の代表校正ズレ 3〜4 px）。トラック 62/62 信頼
 - sample1（固定カメラ回帰）: トラック 4,647/4,647 信頼・ドリフト中央値 **0.27 px**、補正前後の
   統計が完全一致し精度低下なし。worst 69.5 px は補正前後同一の間欠的白線検出外れ
-- 補正前後オーバーレイ PNG は `results/s2/drift/sample2/`。受入合否の統計定義は人の承認待ち
+- 補正前後オーバーレイ PNG（sample2: t=73/75/80/85/90）は `results/s2/drift/` にあったが
+  2026-11-22 の整理で削除（上の表が実測値の記録）。t=80.0 で実測 10.8 px 浮いていた
+  左サイドラインが補正後一致する目視確認済み。受入合否の統計定義は人の承認待ち
 
 ### S2 受入検査（2026-11-22 再受入・判定エリア +5 m、`results/s2/acceptance.md`）
 
 人の承認依頼により §6.6 判定エリアを +4 m から **サイドライン +2 m / ベースライン +5 m**、
 姿勢パラメータを **pose imgsz 320・足首ゲート 0.2** に改め 4 ラン再実施（3 PASS / 1 FAIL）。
-+4 m 版の証跡は `results/s2/acceptance-margin4m-20261122/`、uniform 2 m 版は
-`results/s2/acceptance-uniform2m-20261122/`。オーバーレイは A/B/C 状態様式へ統一済み。
+uniform 2 m 版・+4 m 版の結果表は `results/s2/acceptance.md` の「過去の受入履歴」に保存
+（証跡ディレクトリは 2026-11-22 の整理で削除済み）。オーバーレイは A/B/C 状態＋選手別カラー様式。
 
 | ラン | 測定/正解 | 検出率 | 誤差中央値 | 誤差 p90 | 足首取得率 | 判定 |
 |---|---|---|---|---|---|---|
@@ -126,6 +129,5 @@ S0 基盤・S1 コート校正は受入完了。S2 は 2026-11-22 に判定エ�
 | `datasets/samples/sample2-wide-2160p30.mp4` | sample2 の 30fps 派生版（窓 78.95–400.5 s・git 管理外） |
 | `results/s0/` | S0 受入証跡 |
 | `results/s1/` | S1 受入記録およびショット校正結果 JSON・オーバーレイ |
-| `results/s2/acceptance.md` | S2 受入記録（3 PASS / 1 FAIL）。results 一式は git 管理外のため他 worktree からの絶対パスは `/home/inui/デスクトップ/interests/tennis_yolo/results/s2/`（acceptance/、acceptance-margin4m-20261122/、acceptance-uniform2m-20261122/、showcase/、drift/、shot_calibration/） |
-| `results/s2/showcase/` | S0-S2 展示用 20 枚（+4 m 基準のまま・`sheet.jpg` に一覧）。+5 m 基準へは未再生成 |
-| `results/s2/drift/` | ドリフト追従補正の受入証跡（評価 JSON・補正前後オーバーレイ） |
+| `results/s2/acceptance.md` | S2 受入記録（3 PASS / 1 FAIL・uniform 2 m / +4 m 版の結果表も「過去の受入履歴」に収録）。results 一式は git 管理外のため他 worktree からの絶対パスは `/home/inui/デスクトップ/interests/tennis_yolo/results/s2/` |
+| `results/s2/`（2026-11-22 整理後の残存） | `acceptance/`（4 ランの metrics・CSV・オーバーレイ PNG）、`acceptance.md`、`shot_calibration/`（校正キャッシュ）、`spike-comparison.md`、`frame-candidates.md` のみ。showcase・drift・spike 実験系・gui/guide-check・yolo 検証系などの証跡ディレクトリは削除済み |
