@@ -1,6 +1,7 @@
 """Acceptance measurement for S1 court calibration."""
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
 
 import cv2
 import numpy as np
@@ -90,10 +91,46 @@ def evaluate_calibration(
     if calibrations is not None and len(calibrations) != len(frames):
         raise ValueError("calibrations must hold one result per frame")
 
+    evidence = _collect_frame_evidence(
+        frames, annotations, video=video, negative_times=negative_times,
+        calibrations=calibrations,
+    )
+    positives = evidence.positives
+    return {
+        "frames": len(frames),
+        "success_rate": evidence.successes / positives if positives else 0.0,
+        "median_corner_error_px": (
+            float(np.median(evidence.corner_errors)) if evidence.corner_errors else None
+        ),
+        "false_success_on_negative": evidence.false_successes,
+        "negative_frames": evidence.negative_frames,
+    }
+
+
+@dataclass(frozen=True)
+class _FrameEvidence:
+    """Counters gathered by walking the sampled frames once."""
+
+    successes: int
+    positives: int
+    negative_frames: int
+    corner_errors: list[float]
+    false_successes: int
+
+
+def _collect_frame_evidence(
+    frames: Sequence[tuple[float, np.ndarray]],
+    annotations: list[CornerAnnotation],
+    *,
+    video: str | None,
+    negative_times: list[float],
+    calibrations: Sequence[Calibration] | None,
+) -> _FrameEvidence:
+    """Calibrate (or reuse) every frame and tally successes and corner errors."""
     successes = 0
     positives = 0
     negative_frames = 0
-    corner_errors = []
+    corner_errors: list[float] = []
     false_successes = 0
     for index, (t_s, frame) in enumerate(frames):
         if calibrations is None:
@@ -114,14 +151,13 @@ def evaluate_calibration(
             annotation = _nearest_annotation(annotations, t_s, video)
             if annotation is not None:
                 corner_errors.append(_corner_error_px(cal, annotation))
-
-    return {
-        "frames": len(frames),
-        "success_rate": successes / positives if positives else 0.0,
-        "median_corner_error_px": float(np.median(corner_errors)) if corner_errors else None,
-        "false_success_on_negative": false_successes,
-        "negative_frames": negative_frames,
-    }
+    return _FrameEvidence(
+        successes=successes,
+        positives=positives,
+        negative_frames=negative_frames,
+        corner_errors=corner_errors,
+        false_successes=false_successes,
+    )
 
 
 def high_confidence_rate(cals: Sequence[Calibration]) -> float:
@@ -241,51 +277,64 @@ def acceptance_verdict(result: dict) -> dict[str, str]:
     calibration - and it is deliberately not a pass, so a run that measured
     nothing cannot look like a run that passed everything.
     """
-    verdict: dict[str, str] = {}
-    verdict["success_rate"] = (
-        "pass" if result["success_rate"] >= MIN_SUCCESS_RATE else "fail"
-    )
+    return {name: judge(result) for name, judge in _VERDICT_CHECKS}
+
+
+def _success_rate_verdict(result: dict) -> str:
+    return "pass" if result["success_rate"] >= MIN_SUCCESS_RATE else "fail"
+
+
+def _corner_accuracy_verdict(result: dict) -> str:
     corner_error = result["median_corner_error_px"]
     if corner_error is None:
-        verdict["corner_accuracy"] = "unmeasured"
-    else:
-        verdict["corner_accuracy"] = (
-            "pass" if corner_error <= MAX_MEDIAN_CORNER_ERROR_PX else "fail"
-        )
+        return "unmeasured"
+    return "pass" if corner_error <= MAX_MEDIAN_CORNER_ERROR_PX else "fail"
+
+
+def _video_calibration_verdict(result: dict) -> str:
     summary = result.get("video_calibration") or {}
     if "confidence" not in summary:
-        verdict["video_calibration"] = "unmeasured"
-    else:
-        verdict["video_calibration"] = (
-            "fail" if summary["confidence"] == CONFIDENCE_FAILED else "pass"
-        )
+        return "unmeasured"
+    return "fail" if summary["confidence"] == CONFIDENCE_FAILED else "pass"
+
+
+def _line_reprojection_verdict(result: dict) -> str:
+    summary = result.get("video_calibration") or {}
     marking_errors = summary.get("per_marking_median_distance_px")
     if not marking_errors:
-        verdict["line_reprojection"] = "unmeasured"
-    else:
-        medians = list(marking_errors.values())
-        # Each value is already a median over its marking's samples, so this
-        # checks the roadmap's 8 px median line error and 20 px worst line;
-        # the true per-sample maximum is hidden inside the medians.
-        median_of_medians = float(np.median(medians))
-        worst_marking = float(max(medians))
-        verdict["line_reprojection"] = (
-            "pass"
-            if median_of_medians <= MAX_MEDIAN_LINE_REPROJ_PX
-            and worst_marking <= MAX_MAX_LINE_REPROJ_PX
-            else "fail"
-        )
+        return "unmeasured"
+    medians = list(marking_errors.values())
+    # Each value is already a median over its marking's samples, so this
+    # checks the roadmap's 8 px median line error and 20 px worst line;
+    # the true per-sample maximum is hidden inside the medians.
+    median_of_medians = float(np.median(medians))
+    worst_marking = float(max(medians))
+    return (
+        "pass"
+        if median_of_medians <= MAX_MEDIAN_LINE_REPROJ_PX
+        and worst_marking <= MAX_MAX_LINE_REPROJ_PX
+        else "fail"
+    )
+
+
+def _negative_false_successes_verdict(result: dict) -> str:
     if result["negative_frames"] == 0:
-        verdict["negative_false_successes"] = "unmeasured"
-    else:
-        verdict["negative_false_successes"] = (
-            "pass" if result["false_success_on_negative"] == 0 else "fail"
-        )
+        return "unmeasured"
+    return "pass" if result["false_success_on_negative"] == 0 else "fail"
+
+
+def _corner_drift_verdict(result: dict) -> str:
     drift = result["per_frame_corner_drift_median_px"]
     if drift is None:
-        verdict["corner_drift"] = "unmeasured"
-    else:
-        verdict["corner_drift"] = (
-            "pass" if float(max(drift)) <= MAX_CORNER_DRIFT_PX else "fail"
-        )
-    return verdict
+        return "unmeasured"
+    return "pass" if float(max(drift)) <= MAX_CORNER_DRIFT_PX else "fail"
+
+
+_VERDICT_CHECKS: tuple[tuple[str, Callable[[dict], str]], ...] = (
+    ("success_rate", _success_rate_verdict),
+    ("corner_accuracy", _corner_accuracy_verdict),
+    ("video_calibration", _video_calibration_verdict),
+    ("line_reprojection", _line_reprojection_verdict),
+    ("negative_false_successes", _negative_false_successes_verdict),
+    ("corner_drift", _corner_drift_verdict),
+)
