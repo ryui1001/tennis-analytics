@@ -107,3 +107,35 @@ def test_script_writes_the_thinned_video(tmp_path: Path) -> None:
     assert proc.returncode == 0, proc.stderr
     assert "30 frames" in proc.stdout
     assert len(_read_frames(out)) == 30
+
+
+def test_full_length_derivation_needs_no_window(tmp_path: Path) -> None:
+    source = tmp_path / "source.mp4"
+    write_static_video(source, fps=60.0, frames=120, marker_speed_px=16.0)
+    out = tmp_path / "full_thin.mp4"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--input",
+            str(source),
+            "--out",
+            str(out),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "60 frames" in proc.stdout
+    thinned = _read_frames(out)
+    assert len(thinned) == 60
+    source_frames = _read_frames(source)
+    # verify even-frame correspondence across full length
+    assert _mean_abs_diff(thinned[15], source_frames[30]) < _mean_abs_diff(
+        thinned[15], source_frames[29]
+    )
+    assert _mean_abs_diff(thinned[45], source_frames[90]) < _mean_abs_diff(
+        thinned[45], source_frames[91]
+    )
+
