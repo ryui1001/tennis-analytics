@@ -9,11 +9,10 @@ from tennis_analytics.court.homography import court_to_image, line_from_points
 from tennis_analytics.court.lines import InfiniteLine
 from tennis_analytics.court.solve import (
     EVIDENCE_SAMPLES,
-    _corner_order_is_valid,
-    _is_plausible,
     _line_evidence,
     homography_from_line_pairs,
 )
+from tennis_analytics.court.solve_candidates import _corner_order_is_valid, _is_plausible
 
 IMAGE_SHAPE = (2160, 3840)
 

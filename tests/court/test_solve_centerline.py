@@ -37,9 +37,9 @@ from tennis_analytics.court.solve import (
     SUPPORT_TOLERANCE_PX,
     _associate,
     _refine,
-    _select_best_candidate,
     fit_court,
 )
+from tennis_analytics.court.solve_candidates import _select_best_candidate
 from tennis_analytics.court.solve_measure import _distance_map
 
 IMAGE_SHAPE = (1080, 1920)

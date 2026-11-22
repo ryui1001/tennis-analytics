@@ -188,8 +188,12 @@ def corners_in_valid_order(H_batch: np.ndarray) -> np.ndarray:
 
 
 def plausible_courts(H_batch: np.ndarray, image_shape: tuple[int, int]) -> np.ndarray:
-    """Vectorized equivalent of ``_is_plausible``."""
-    from tennis_analytics.court.solve import (
+    """Vectorized equivalent of ``_is_plausible``.
+
+    The constants are imported lazily because solve_candidates imports this
+    module at load time, and the direct reference would make the pair cyclic.
+    """
+    from tennis_analytics.court.solve_candidates import (
         MIN_AREA_FRACTION,
         MIN_FAR_WIDTH_FRACTION,
         MIN_NEAR_TO_FAR_RATIO,
