@@ -461,7 +461,7 @@ git commit -m "feat(track): assign slots to observations with hungarian costs an
 
 後方紐付け（アンカーより前の逆向き走査）は機構を Task 10 の tracker が負の `dt` で担い、このモジュールは窓検出と初期状態だけを作る。
 
-- [ ] **Step 1: 失敗するテストを書く** `tests/track/test_anchor.py`
+- [x] **Step 1: 失敗するテストを書く** `tests/track/test_anchor.py`
 
 ヘルパーで「t 秒に4人が (x, ∓y) に揃う観測列」を生成する合成観測で検証する。
 
@@ -475,26 +475,39 @@ def test_mismatched_near_pair_colours_flag_without_rejecting() -> None: ...  # c
 def test_none_when_no_window_ever_aligns() -> None: ...
 ```
 
-- [ ] **Step 2: 実行して失敗を確認**
+- [x] **Step 2: 実行して失敗を確認**
 
 Run: `uv run pytest tests/track/test_anchor.py -q`
 Expected: FAIL（`No module named 'tennis_analytics.track.anchor'`）
 
-- [ ] **Step 3: 実装**
+- [x] **Step 3: 実装**
 
 窓内は観測時刻で groupby してから条件評価。候補窓が複数あっても**最初の**安定窓を採用する（決定論）。
 
-- [ ] **Step 4: 実行して成功を確認 → ruff**
+- [x] **Step 4: 実行して成功を確認 → ruff**
 
 Run: `uv run pytest tests/track/test_anchor.py -q && uv run ruff check src tests scripts`
 Expected: PASS、クリーン
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/tennis_analytics/track/anchor.py tests/track/test_anchor.py
 git commit -m "feat(track): find the consensus anchor for delayed initialisation"
 ```
+
+> **実装メモ（Task 8 完了時）**: 実装は人手側の指定インターフェースで確定した。定数は `ANCHOR_STABILITY_WINDOW_S = 1.2` /
+> `ANCHOR_MIN_SEPARATION_Y_M = 1.0`（`ANCHOR_STEP_S` は廃止し、候補窓の始端は観測時刻のみ）。
+> `SlotInit` は `slot_id` / `player_id` / `team` / `initial_state`（`KalmanState`。窓末端メッシュの実測位置 +
+> 窓先端から末端の変位/経過秒の速度）/ `initial_observation`（`TrackObservation`）の5フィールド。
+> `find_anchor` は常に `AnchorResult`（`start_t` / `end_t` / `slots` 4本 / `team_judgement`（`TeamJudgement`）/
+> `team_color_match`）を返し、適窓が無い場合は `None` ではなく `AnchorNotFoundError`（`RuntimeError` 派生）を送出する。
+> `team_color_match` は窓中央closestのメッシュの4人（スロット順）を `judge_teams_from_anchor` にかけて、
+> 分割組が手前/奥の `{0,1}`/`{2,3}` と一致するかを見た結果で、不一致でも初期化は撤回しない。コミットメッセージは
+> `feat(track): add consensus window anchor initialization`。
+> 後続タスクの読み替えが必要: Task 9 の `slots_from_anchor` は上記形の `SlotInit` を受け `initial_state` をそのまま採用、
+> Task 10 の `run_tracking` は `AnchorNotFound(ValueError)` 新設ではなく `anchor.AnchorNotFoundError` の再利用を推奨
+> （採用可否は Task 10 着手時に人間側が決める）。
 
 ---
 
