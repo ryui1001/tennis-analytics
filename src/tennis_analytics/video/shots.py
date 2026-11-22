@@ -179,7 +179,31 @@ def detect_static_shots(
     sample_count = int(math.floor((info.duration_s - 1e-9) / sample_interval_s)) + 1  # noqa: RUF046
     if sample_count < 2:
         return []
-    pairs = sample_count - 1
+    timestamps, magnitudes = _measure_series(
+        Path(video_path), sample_interval_s=sample_interval_s,
+        pairs=sample_count - 1, workers=workers,
+    )
+    return _build_shots(
+        timestamps,
+        magnitudes,
+        min_duration_s=min_duration_s,
+        max_shots=max_shots,
+        motion_threshold=motion_threshold,
+    )
+
+
+def _measure_series(
+    video_path: Path,
+    *,
+    sample_interval_s: float,
+    pairs: int,
+    workers: int | None,
+) -> tuple[list[float], list[float]]:
+    """Measure the motion-magnitude series of ``pairs`` sample pairs.
+
+    Plans the worker windows, runs each window (forked unless only one is
+    needed) and stitches the windows into one timestamp/magnitude series.
+    """
     effective_workers = workers if workers is not None else min(16, os.cpu_count() or 1)
     window_count = max(1, min(effective_workers, math.ceil(pairs / MIN_PAIRS_PER_WINDOW)))
     if window_count == 1:
@@ -216,7 +240,18 @@ def detect_static_shots(
             magnitudes.extend(window_magnitudes)
     if len(magnitudes) != pairs:
         raise RuntimeError("incomplete magnitude series")
+    return timestamps, magnitudes
 
+
+def _build_shots(
+    timestamps: list[float],
+    magnitudes: list[float],
+    *,
+    min_duration_s: float,
+    max_shots: int,
+    motion_threshold: float,
+) -> list[Shot]:
+    """Turn a measured series into the best ``max_shots`` static shots."""
     # A cut stays a break even when smoothing would hide it: only measured
     # intervals can be stationary, and merging never bridges an unmeasured one.
     trusted = [math.isfinite(value) for value in magnitudes]
