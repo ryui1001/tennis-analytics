@@ -1,4 +1,4 @@
-"""Draw the calibrated court over a frame."""
+"""Draw the calibrated court and detected people over a frame."""
 
 import cv2
 import numpy as np
@@ -13,6 +13,7 @@ from tennis_analytics.court.geometry import (
 )
 from tennis_analytics.court.project import to_image_pixels
 from tennis_analytics.court.solve import Keypoint
+from tennis_analytics.detect.base import PersonObservation
 
 _CORNERS_M = np.array(
     [
@@ -120,3 +121,58 @@ def draw_court_overlay(frame: np.ndarray, cal: Calibration) -> np.ndarray:
             centre = (round(float(corner[0])), round(float(corner[1])))
             cv2.circle(out, centre, _KEYPOINT_RADIUS_PX, _COLOUR_VISIBLE, -1)
     return out
+
+
+_COCO_SKELETON = (
+    ("nose", "left_eye"),
+    ("left_eye", "left_ear"),
+    ("nose", "right_eye"),
+    ("right_eye", "right_ear"),
+    ("left_shoulder", "left_elbow"),
+    ("left_elbow", "left_wrist"),
+    ("right_shoulder", "right_elbow"),
+    ("right_elbow", "right_wrist"),
+    ("left_shoulder", "right_shoulder"),
+    ("left_shoulder", "left_hip"),
+    ("right_shoulder", "right_hip"),
+    ("left_hip", "right_hip"),
+    ("left_hip", "left_knee"),
+    ("left_knee", "left_ankle"),
+    ("right_hip", "right_knee"),
+    ("right_knee", "right_ankle"),
+)
+_POSE_LINE_PX = 2
+_POSE_KEYPOINT_RADIUS_PX = 3
+_POSE_KEYPOINT_CONF_MIN = 0.3
+
+
+def draw_pose(out: np.ndarray, obs: PersonObservation, colour: tuple[int, int, int]) -> None:
+    """Draw one detection's COCO skeleton and keypoints in ``colour``.
+
+    Keypoints under the confidence gate stay invisible: a limb the model is
+    not sure about must not look like a measurement. Same rendering the S2
+    showcase established, so acceptance PNGs and showcase sheets read alike.
+    """
+    for key_a, key_b in _COCO_SKELETON:
+        if (
+            key_a in obs.key_px
+            and key_b in obs.key_px
+            and obs.key_conf.get(key_a, 0.0) >= _POSE_KEYPOINT_CONF_MIN
+            and obs.key_conf.get(key_b, 0.0) >= _POSE_KEYPOINT_CONF_MIN
+        ):
+            pa = (round(float(obs.key_px[key_a][0])), round(float(obs.key_px[key_a][1])))
+            pb = (round(float(obs.key_px[key_b][0])), round(float(obs.key_px[key_b][1])))
+            cv2.line(out, pa, pb, colour, _POSE_LINE_PX, cv2.LINE_AA)
+
+    for name, (u, v) in obs.key_px.items():
+        if obs.key_conf.get(name, 0.0) < _POSE_KEYPOINT_CONF_MIN:
+            continue
+        cv2.circle(out, (round(float(u)), round(float(v))), _POSE_KEYPOINT_RADIUS_PX, colour, -1)
+
+
+def draw_text(
+    out: np.ndarray, label: str, org: tuple[int, int], scale: float, colour: tuple[int, int, int]
+) -> None:
+    """Draw readable text on arbitrary footage: black outline, then colour."""
+    cv2.putText(out, label, org, cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), 4, cv2.LINE_AA)
+    cv2.putText(out, label, org, cv2.FONT_HERSHEY_SIMPLEX, scale, colour, 2, cv2.LINE_AA)

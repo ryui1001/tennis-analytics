@@ -2,7 +2,8 @@ import numpy as np
 
 from tennis_analytics.court.calibration import Calibration
 from tennis_analytics.court.solve import Keypoint
-from tennis_analytics.viz.overlay import draw_court_overlay
+from tennis_analytics.detect.base import PersonObservation
+from tennis_analytics.viz.overlay import draw_court_overlay, draw_pose, draw_text
 
 _AFFINE_H = np.array([[18.0, 0.0, 320.0], [0.0, 18.0, 240.0], [0.0, 0.0, 1.0]])
 
@@ -92,3 +93,51 @@ def test_overlay_skips_a_failed_calibration() -> None:
     cal = Calibration(_AFFINE_H, 0.0, 0, 0.0, 0.0, "failed", [0])
     out = draw_court_overlay(frame, cal)
     assert np.array_equal(out, frame)
+
+
+def _obs_pose() -> PersonObservation:
+    return PersonObservation(
+        bbox_px=(280.0, 260.0, 320.0, 390.0),
+        key_px={
+            "left_hip": (300.0, 300.0),
+            "left_knee": (300.0, 340.0),
+            "left_ankle": (300.0, 380.0),
+            "right_wrist": (100.0, 100.0),
+        },
+        key_conf={
+            "left_hip": 0.9,
+            "left_knee": 0.9,
+            "left_ankle": 0.9,
+            "right_wrist": 0.1,
+        },
+        contact_px=(300.0, 380.0),
+        contact_m=None,
+        contact_conf=0.9,
+        confidence=0.9,
+        backend="stub",
+    )
+
+
+def test_draw_pose_renders_skeleton_and_keypoints_above_the_confidence_gate() -> None:
+    out = np.zeros((480, 640, 3), np.uint8)
+    draw_pose(out, _obs_pose(), (0, 255, 0))
+    # hip -> knee and knee -> ankle segments of the vertical leg chain.
+    assert _pixel(out, 320, 300) == [0, 255, 0]
+    assert _pixel(out, 360, 300) == [0, 255, 0]
+    # the ankle keypoint is a filled dot, not only its line ends.
+    dot = out[377:384, 297:304].reshape(-1, 3)
+    assert np.any((dot == np.array([0, 255, 0])).all(axis=1))
+
+
+def test_draw_pose_skips_keypoints_below_the_gate() -> None:
+    out = np.zeros((480, 640, 3), np.uint8)
+    draw_pose(out, _obs_pose(), (0, 255, 0))
+    around_wrist = out[92:109, 92:109].reshape(-1, 3)
+    assert not np.any((around_wrist == np.array([0, 255, 0])).all(axis=1))
+
+
+def test_draw_text_draws_readable_text_with_an_outline() -> None:
+    out = np.zeros((480, 640, 3), np.uint8)
+    draw_text(out, "0.24m", (100, 200), 0.8, (0, 255, 255))
+    region = out[180:210, 100:220].reshape(-1, 3)
+    assert np.any((region == np.array([0, 255, 255])).all(axis=1))
