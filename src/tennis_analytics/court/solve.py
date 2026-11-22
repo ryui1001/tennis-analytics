@@ -44,6 +44,11 @@ from tennis_analytics.court.geometry import (
 )
 from tennis_analytics.court.homography import court_to_image
 from tennis_analytics.court.lines import InfiniteLine, line_angle_from_horizontal
+
+# The solver's public face is this module. The candidate search, the
+# refinement and the scalar measuring parts live in ``solve_candidates``,
+# ``solve_refine`` and ``solve_measure``; the names below stay importable
+# from ``solve`` so callers of the public face never see the split.
 from tennis_analytics.court.solve_candidates import (
     EVIDENCE_NAMES,
     MAX_CANDIDATE_LINES_PER_FAMILY,
@@ -215,46 +220,20 @@ def fit_court(
     if not lines or mask is None or not np.any(mask):
         return None
 
+    families = _split_line_families(lines)
+    if families is None:
+        return None
+    horizontal, slanted = families
+
     scale = max(1.0, mask.shape[1] / 1920.0)
     tol_px = tolerance_px * scale
-    assoc_tol_px = ASSOCIATION_TOLERANCE_PX * scale
-
-    horizontal = [line for line in lines if line_angle_from_horizontal(line) <= HORIZONTAL_TOL_DEG]
-    slanted = [line for line in lines if line_angle_from_horizontal(line) > HORIZONTAL_TOL_DEG]
-    if len(horizontal) < 2 or len(slanted) < 2:
-        return None
-    horizontal = sorted(horizontal, key=lambda line: line.weight, reverse=True)[:MAX_CANDIDATE_LINES_PER_FAMILY]
-    slanted = sorted(slanted, key=lambda line: line.weight, reverse=True)[:MAX_CANDIDATE_LINES_PER_FAMILY]
-
     distance = _distance_map(mask)
-    template = court_markings()
-    marking_index = {line.name: index for index, line in enumerate(template)}
-    descriptors, name_indices, coefficients = _build_candidates(
-        horizontal, slanted, marking_index
-    )
-    if not len(descriptors):
+    seeded = _search_seed(horizontal, slanted, distance, mask.shape, tol_px)
+    if seeded is None:
         return None
+    H, seed, supported_horizontals = seeded
 
-    H_batch, valid = batched.homographies_from_constraints(
-        _candidate_constraints(name_indices, coefficients)
-    )
-    valid &= batched.corners_in_valid_order(H_batch)
-    valid &= batched.plausible_courts(H_batch, mask.shape)
-    best_index, supported_horizontals = _select_best_candidate(
-        H_batch, valid, distance, tol_px, marking_index
-    )
-    if best_index is None:
-        return None
-
-    H = H_batch[best_index]
-    near_i, upper_i, left_i, right_i = descriptors[best_index]
-    seed = [
-        (template[name_indices[best_index, 0]], horizontal[near_i]),
-        (template[name_indices[best_index, 1]], horizontal[upper_i]),
-        (template[name_indices[best_index, 2]], slanted[left_i]),
-        (template[name_indices[best_index, 3]], slanted[right_i]),
-    ]
-    associated = _associate(H, lines, assoc_tol_px)
+    associated = _associate(H, lines, ASSOCIATION_TOLERANCE_PX * scale)
     strong = [pair for pair in associated if pair[0].name in STRONG_LINE_NAMES]
     k1 = 0.0
     if len(strong) > len(seed):
@@ -268,3 +247,65 @@ def fit_court(
         inlier_floor = max(inlier_floor, len(associated))
     keypoints = extract_keypoints(H, mask, k1=k1)
     return _summarise(H, distance, tol_px, inlier_floor=inlier_floor, k1=k1, keypoints=keypoints)
+
+
+def _split_line_families(
+    lines: Sequence[InfiniteLine],
+) -> tuple[list[InfiniteLine], list[InfiniteLine]] | None:
+    """Split into (horizontal, slanted) and keep only the fittest pool of each.
+
+    ``None`` when either family cannot even seed one candidate. Only the
+    heaviest lines enter the candidate pool, so the search stays fast on
+    frames crowded with bright edges.
+    """
+    horizontal = [line for line in lines if line_angle_from_horizontal(line) <= HORIZONTAL_TOL_DEG]
+    slanted = [line for line in lines if line_angle_from_horizontal(line) > HORIZONTAL_TOL_DEG]
+    if len(horizontal) < 2 or len(slanted) < 2:
+        return None
+    horizontal = sorted(horizontal, key=lambda line: line.weight, reverse=True)[:MAX_CANDIDATE_LINES_PER_FAMILY]
+    slanted = sorted(slanted, key=lambda line: line.weight, reverse=True)[:MAX_CANDIDATE_LINES_PER_FAMILY]
+    return horizontal, slanted
+
+
+def _search_seed(
+    horizontal: Sequence[InfiniteLine],
+    slanted: Sequence[InfiniteLine],
+    distance: np.ndarray,
+    image_shape: tuple[int, int],
+    tol_px: float,
+) -> tuple[np.ndarray, list[tuple[CourtLine, InfiniteLine]], int] | None:
+    """Build, solve and score the candidate batch; return the winner's seed.
+
+    ``seed`` pairs the four template markings of the winning assignment with
+    the four detected lines it was fitted from; the caller weighs the
+    refinement's consensus against its size. The third value is how many
+    horizontal markings the winner puts on white pixels. ``None`` means no
+    candidate survived the evidence gates.
+    """
+    template = court_markings()
+    marking_index = {line.name: index for index, line in enumerate(template)}
+    descriptors, name_indices, coefficients = _build_candidates(
+        horizontal, slanted, marking_index
+    )
+    if not len(descriptors):
+        return None
+
+    H_batch, valid = batched.homographies_from_constraints(
+        _candidate_constraints(name_indices, coefficients)
+    )
+    valid &= batched.corners_in_valid_order(H_batch)
+    valid &= batched.plausible_courts(H_batch, image_shape)
+    best_index, supported_horizontals = _select_best_candidate(
+        H_batch, valid, distance, tol_px, marking_index
+    )
+    if best_index is None:
+        return None
+
+    near_i, upper_i, left_i, right_i = descriptors[best_index]
+    seed = [
+        (template[name_indices[best_index, 0]], horizontal[near_i]),
+        (template[name_indices[best_index, 1]], horizontal[upper_i]),
+        (template[name_indices[best_index, 2]], slanted[left_i]),
+        (template[name_indices[best_index, 3]], slanted[right_i]),
+    ]
+    return H_batch[best_index], seed, supported_horizontals
