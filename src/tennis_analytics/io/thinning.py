@@ -52,25 +52,50 @@ def write_thinned_video(
         capture.release()
         raise ValueError(f"cannot open a video writer for {out_path}")
 
-    written = 0
-    seen = 0
-    index = 0
     try:
-        while True:
-            ok, frame = capture.read()
-            if not ok:
-                break
-            timestamp = index / info.fps
-            index += 1
-            if start_s is not None and timestamp < start_s:
-                continue
-            if end_s is not None and timestamp >= end_s:
-                break
-            if seen % keep_every == 0:
-                writer.write(frame)
-                written += 1
-            seen += 1
+        written = _copy_kept_frames(
+            capture,
+            writer,
+            fps=info.fps,
+            start_s=start_s,
+            end_s=end_s,
+            keep_every=keep_every,
+        )
     finally:
         capture.release()
         writer.release()
     return written, out_fps
+
+
+def _copy_kept_frames(
+    capture: cv2.VideoCapture,
+    writer: cv2.VideoWriter,
+    *,
+    fps: float,
+    start_s: float | None,
+    end_s: float | None,
+    keep_every: int,
+) -> int:
+    """Copy kept frames from capture to writer; return the frames written.
+
+    ``seen`` restarts counting inside the window, so the first frame in is
+    always kept, and ``index`` counts source frames to rebuild timestamps.
+    """
+    written = 0
+    seen = 0
+    index = 0
+    while True:
+        ok, frame = capture.read()
+        if not ok:
+            break
+        timestamp = index / fps
+        index += 1
+        if start_s is not None and timestamp < start_s:
+            continue
+        if end_s is not None and timestamp >= end_s:
+            break
+        if seen % keep_every == 0:
+            writer.write(frame)
+            written += 1
+        seen += 1
+    return written
