@@ -19,8 +19,19 @@ from pathlib import Path
 
 import pytest
 
+from tennis_analytics.track.assoc import AssignmentResult
+from tennis_analytics.track.kalman import init_kalman
 from tennis_analytics.track.observation import AppearanceSample, TrackObservation
-from tennis_analytics.track.tracker import AnchorNotFound, run_tracking
+from tennis_analytics.track.slots import STATE_TRACKED, PlayerSlot
+from tennis_analytics.track.tracker import (
+    _MAX_ASSIGN_STEP_M,
+    _SWALLOW_MARGIN_M,
+    _SWALLOW_STEP_M,
+    _TRACKER_MAHALANOBIS_GATE,
+    _filter_swallowed_matches,
+    AnchorNotFound,
+    run_tracking,
+)
 
 MESH_S = 0.0625  # 16 Hz: exact in binary floats, close to the 15 Hz thinning
 CONFIDENCE = 0.9
@@ -497,3 +508,123 @@ def test_track_package_never_opens_videos_or_calibration_matrices() -> None:
                 )
         source = module.read_text(encoding="utf-8")
         assert "VideoCapture" not in source, f"{module.name} touches VideoCapture"
+
+
+# --------------------------------------------------------------------------
+# anti-swallowing assignment filter
+# --------------------------------------------------------------------------
+
+
+def _slot_at(slot_id: int, x_m: float, y_m: float, *, pos_var: float = 0.05) -> PlayerSlot:
+    return PlayerSlot(
+        slot_id=slot_id,
+        player_id=slot_id + 1,
+        team="A" if slot_id < 2 else "B",
+        state=init_kalman(x_m, y_m, pos_var=pos_var),
+        track_state=STATE_TRACKED,
+        time_since_update_s=0.0,
+        last_observation=None,
+        confidence=1.0,
+    )
+
+
+def _box_at(x_m: float, y_m: float, det_index: int = 0) -> TrackObservation:
+    return TrackObservation(
+        t_s=1.0,
+        det_index=det_index,
+        shot_start_s=0.0,
+        contact_m=(x_m, y_m),
+        confidence=CONFIDENCE,
+        contact_conf=CONTACT_CONF,
+        appearance=AppearanceSample(
+            height_m=1.70,
+            width_m=0.45,
+            shirt_hsv=RED_SHIRT,
+            short_hsv=BLACK_SHORTS,
+            shoe_hsv=SHOE_A,
+        ),
+    )
+
+
+def test_the_continuous_scan_gates_are_the_planned_values() -> None:
+    assert _TRACKER_MAHALANOBIS_GATE == 5.5
+    assert _MAX_ASSIGN_STEP_M == 4.0
+    assert _SWALLOW_STEP_M == 2.5
+    assert _SWALLOW_MARGIN_M == 0.5
+
+
+def test_a_wide_slot_cannot_swallow_a_box_a_nearer_slot_is_waiting_for() -> None:
+    # The wide slot's spread covariance wins the Hungarian pairing, but the
+    # box sits on the tight slot: that box is the tight slot's measurement.
+    wide = _slot_at(0, 0.0, 0.0, pos_var=25.0)
+    tight = _slot_at(1, 3.0, 0.0)
+    box = _box_at(3.2, 0.0)
+    assignment = AssignmentResult(
+        matches=((0, 0),),
+        unmatched_slots=(1,),
+        unmatched_observations=(),
+        costs={(0, 0): 1.0, (1, 0): 0.5},
+    )
+
+    filtered = _filter_swallowed_matches([wide, tight], [box], assignment)
+
+    assert filtered.matches == ()
+    assert filtered.unmatched_slots == (0, 1)
+    assert filtered.unmatched_observations == (0,)
+
+
+def test_a_box_more_than_the_max_step_away_is_never_a_match() -> None:
+    # No player crosses 4 m between two meshes: whatever the Hungarian
+    # pairing says, a step that long is not the same person.
+    slot = _slot_at(0, 0.0, 0.0, pos_var=25.0)
+    box = _box_at(4.5, 0.0)
+    assignment = AssignmentResult(
+        matches=((0, 0),),
+        unmatched_slots=(),
+        unmatched_observations=(),
+        costs={(0, 0): 2.0},
+    )
+
+    filtered = _filter_swallowed_matches([slot], [box], assignment)
+
+    assert filtered.matches == ()
+    assert filtered.unmatched_slots == (0,)
+    assert filtered.unmatched_observations == (0,)
+
+
+def test_a_normal_step_is_kept_even_when_another_slot_is_closer() -> None:
+    # 2.0 m is a legal step: the swallow guard only questions long steps.
+    first = _slot_at(0, 0.0, 0.0)
+    second = _slot_at(1, 0.5, 0.0)
+    box = _box_at(2.0, 0.0)
+    assignment = AssignmentResult(
+        matches=((0, 0),),
+        unmatched_slots=(1,),
+        unmatched_observations=(),
+        costs={(0, 0): 1.0, (1, 0): 0.8},
+    )
+
+    filtered = _filter_swallowed_matches([first, second], [box], assignment)
+
+    assert filtered.matches == ((0, 0),)
+    assert filtered.unmatched_slots == (1,)
+    assert filtered.unmatched_observations == ()
+
+
+def test_a_long_step_is_kept_when_no_unmatched_slot_is_much_closer() -> None:
+    # 3.0 m is a long step, but the unmatched slot is barely nearer (2.8 m):
+    # the margin does not condemn the match.
+    first = _slot_at(0, 0.0, 0.0, pos_var=9.0)
+    second = _slot_at(1, 0.2, 0.0)
+    box = _box_at(3.0, 0.0)
+    assignment = AssignmentResult(
+        matches=((0, 0),),
+        unmatched_slots=(1,),
+        unmatched_observations=(),
+        costs={(0, 0): 1.5, (1, 0): 1.4},
+    )
+
+    filtered = _filter_swallowed_matches([first, second], [box], assignment)
+
+    assert filtered.matches == ((0, 0),)
+    assert filtered.unmatched_slots == (1,)

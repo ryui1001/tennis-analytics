@@ -28,7 +28,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from tennis_analytics.track.anchor import AnchorNotFoundError, SlotInit, find_anchor
-from tennis_analytics.track.assoc import assign_slots
+from tennis_analytics.track.assoc import AssignmentResult, assign_slots
 from tennis_analytics.track.kalman import DEFAULT_PROCESS_NOISE_SD_M, predict
 from tennis_analytics.track.observation import TrackObservation, filter_court_zone
 from tennis_analytics.track.output import (
@@ -56,6 +56,17 @@ TRACKER_PROCESS_NOISE_SD_M = 4.0 * DEFAULT_PROCESS_NOISE_SD_M
 # A changeover doubles the process noise while the switch window is detected
 # (§9 provisional: how far to doubt the prediction is the implementer's call).
 _SWITCH_PROCESS_NOISE_FACTOR = 2.0
+# Mahalanobis gate for the continuous-scan assignment: wider than the assoc
+# default so a turning or briefly occluded player is not dropped — the step
+# guards below replace what the tighter gate used to catch.
+_TRACKER_MAHALANOBIS_GATE = 5.5
+# Euclidean step above which a match is rejected outright: no player moves
+# that far between two meshes.
+_MAX_ASSIGN_STEP_M = 4.0
+# A step longer than this may not take a box that an unmatched slot stands
+# closer to — that box is the unmatched player's evidence, not a swallow.
+_SWALLOW_STEP_M = 2.5
+_SWALLOW_MARGIN_M = 0.5
 # Guards so a grid point exactly at a mesh time, or a window exactly at its
 # limit, reads as inside rather than outside on float round-off.
 _TIME_TOLERANCE_S = 1e-9
@@ -172,6 +183,59 @@ def _scan_both_ways(
     return events, unassigned
 
 
+def _filter_swallowed_matches(
+    live: Sequence[PlayerSlot],
+    mesh: Sequence[TrackObservation],
+    assignment: AssignmentResult,
+) -> AssignmentResult:
+    """Reject matches where a wide slot takes a box a nearer slot waits for.
+
+    A slot whose covariance has spread can win the Hungarian pairing for a
+    box that sits on an unmatched slot: the wide slot swallows the tighter
+    one's measurement and both players end up wrong. Any match that steps
+    further than a player can move between meshes, or further than an
+    unmatched slot by more than the margin, is unmade — the slot and the
+    box both go back to the unmatched side for reacquisition to judge.
+    """
+    by_slot_id = {slot.slot_id: slot for slot in live}
+    rejected_slots: set[int] = set()
+    rejected_obs: set[int] = set()
+    for slot_id, obs_index in assignment.matches:
+        obs = mesh[obs_index]
+        if obs.contact_m is None:
+            continue
+        slot = by_slot_id[slot_id]
+        d_self = math.hypot(
+            obs.contact_m[0] - float(slot.state.mean[0]),
+            obs.contact_m[1] - float(slot.state.mean[1]),
+        )
+        if d_self > _MAX_ASSIGN_STEP_M:
+            rejected_slots.add(slot_id)
+            rejected_obs.add(obs_index)
+            continue
+        if d_self > _SWALLOW_STEP_M:
+            for other_id in assignment.unmatched_slots:
+                other = by_slot_id[other_id]
+                d_other = math.hypot(
+                    obs.contact_m[0] - float(other.state.mean[0]),
+                    obs.contact_m[1] - float(other.state.mean[1]),
+                )
+                if d_other + _SWALLOW_MARGIN_M < d_self:
+                    rejected_slots.add(slot_id)
+                    rejected_obs.add(obs_index)
+                    break
+    if not rejected_slots:
+        return assignment
+    return AssignmentResult(
+        matches=tuple(m for m in assignment.matches if m[0] not in rejected_slots),
+        unmatched_slots=tuple(sorted(set(assignment.unmatched_slots) | rejected_slots)),
+        unmatched_observations=tuple(
+            sorted(set(assignment.unmatched_observations) | rejected_obs)
+        ),
+        costs=assignment.costs,
+    )
+
+
 def _scan(
     slots: list[PlayerSlot],
     start_t: float,
@@ -202,7 +266,8 @@ def _scan(
         )
         mesh = meshes[t_s]
         live = [slot for slot in slots if slot.track_state != STATE_LOST]
-        assignment = assign_slots(live, mesh)
+        assignment = assign_slots(live, mesh, gate=_TRACKER_MAHALANOBIS_GATE)
+        assignment = _filter_swallowed_matches(live, mesh, assignment)
         unassigned_count += len(assignment.unmatched_observations)
         slots = apply_assignment(slots, mesh, assignment)
         if assignment.unmatched_observations:
