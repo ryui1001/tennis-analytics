@@ -559,6 +559,68 @@ def test_reacquire_does_not_modify_the_slots_it_is_given() -> None:
     assert reacquired[0] is not slots[0]
 
 
+def test_a_lost_slot_that_walked_off_its_gate_on_its_own_half_comes_back() -> None:
+    # Player 1 was lost at (0,-8) with a frozen (small) covariance, so its
+    # Mahalanobis gate is tiny. The box at (0,-3) is ~5 m away — outside that
+    # gate — but on the team's own half, so the same-side fallback still
+    # brings the player back, reset cleanly at the box.
+    slots = [_lost_slot(0, 0.0, -8.0), _slot(1, 2.0, -6.0), _slot(2, -2.0, 6.0), _slot(3, 2.0, 6.0)]
+    candidate = _observation(0.0, -3.0, det_index=9)
+    mesh = [
+        _observation(2.0, -6.0, det_index=1),
+        _observation(-2.0, 6.0, det_index=2),
+        _observation(2.0, 6.0, det_index=3),
+        candidate,
+    ]
+
+    returned = reacquire_lost_slots(slots, [candidate], mesh)
+
+    assert returned[0].track_state == STATE_TRACKED
+    # The jump is too far to fuse: the state restarts at the box, at rest.
+    assert float(returned[0].state.mean[0]) == pytest.approx(0.0)
+    assert float(returned[0].state.mean[1]) == pytest.approx(-3.0)
+    assert float(returned[0].state.mean[2]) == pytest.approx(0.0)
+    assert float(returned[0].state.mean[3]) == pytest.approx(0.0)
+    assert returned[0].last_observation is candidate
+
+
+def test_a_box_on_the_opponents_half_never_returns_a_lost_slot() -> None:
+    # Same frozen slot, but the box is on the far side of the net: whatever
+    # the fallback can do for its own half, a cross-net return is not a
+    # player coming back — it is somebody else.
+    slots = [_lost_slot(0, 0.0, -8.0), _slot(1, 2.0, -6.0), _slot(2, -2.0, 6.0), _slot(3, 2.0, 6.0)]
+    candidate = _observation(0.0, 4.0, det_index=9)
+    mesh = [
+        _observation(2.0, -6.0, det_index=1),
+        _observation(-2.0, 6.0, det_index=2),
+        _observation(2.0, 6.0, det_index=3),
+        candidate,
+    ]
+
+    held = reacquire_lost_slots(slots, [candidate], mesh)
+
+    assert held[0].track_state == STATE_LOST
+
+
+def test_a_box_inside_a_live_teammates_territory_does_not_resurrect_a_slot() -> None:
+    # The box at (2.6,-6.4) sits right next to the tracked pair-mate and far
+    # from the lost slot: it is the pair-mate's measurement, not the missing
+    # player's return — even though the same-side fallback alone would score
+    # it positively for the lost slot.
+    slots = [_lost_slot(0, 0.0, -8.0), _slot(1, 2.0, -6.0), _slot(2, -2.0, 6.0), _slot(3, 2.0, 6.0)]
+    candidate = _observation(2.6, -6.4, det_index=9)
+    mesh = [
+        _observation(2.0, -6.0, det_index=1),  # the pair-mate's own better box
+        _observation(-2.0, 6.0, det_index=2),
+        _observation(2.0, 6.0, det_index=3),
+        candidate,
+    ]
+
+    held = reacquire_lost_slots(slots, [candidate], mesh)
+
+    assert held[0].track_state == STATE_LOST
+
+
 # --------------------------------------------------------------------------
 # detect_end_switch
 # --------------------------------------------------------------------------

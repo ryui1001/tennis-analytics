@@ -33,7 +33,7 @@ from dataclasses import dataclass, replace
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
-from tennis_analytics.court.geometry import HALF_WIDTH_M
+from tennis_analytics.court.geometry import HALF_LENGTH_M, HALF_WIDTH_M
 from tennis_analytics.track.anchor import SlotInit
 from tennis_analytics.track.assoc import DEFAULT_MAHALANOBIS_GATE, AssignmentResult
 from tennis_analytics.track.features import (
@@ -94,9 +94,11 @@ _SCORE_APPEARANCE_WEIGHT = 0.5
 _LONG_GAP_S = 2.0 * PREDICT_MAX_S
 #: Sideline margin [m] inside which a candidate counts as an in-play player.
 _IN_PLAY_MARGIN_M = 1.5
-#: Position variance above which a reacquired slot restarts at the box: the
-#: old cross-covariances would otherwise inject a bogus velocity.
-_REACQUIRE_RESET_COV_M2 = 10.0
+#: Distance beyond which a reacquired slot restarts at the box: fusing a
+#: jump that wide through the old cross-covariances would invent a velocity.
+_REACQUIRE_RESET_DIST_M = 2.0
+#: Position variance a reacquired slot restarts with at the box.
+_REACQUIRE_RESET_INIT_VAR_M2 = 0.5
 # Full-court reacquisition after a gap: position carries no signal under the
 # huge covariance, so the kit decides the team, shoes and physique the player
 # inside the pair, and the distance from the net the near/far role.
@@ -315,9 +317,18 @@ def reacquire_lost_slots(
     # ordinary position term is noise: score on kit, pair and role instead,
     # and keep each team together on one side of the net (design §5.6-2).
     full_court = len(lost) == 4
-    score = _full_reacquire_score if full_court else _fit_score
-    scores = {(slot.slot_id, index): score(slot, obs) for slot in lost for index, obs in
-              enumerate(candidates)}
+    if full_court:
+        scores = {
+            (slot.slot_id, index): _full_reacquire_score(slot, obs)
+            for slot in lost
+            for index, obs in enumerate(candidates)
+        }
+    else:
+        scores = {
+            (slot.slot_id, index): _continuous_reacquire_score(slot, obs, slots)
+            for slot in lost
+            for index, obs in enumerate(candidates)
+        }
     taken = (
         _best_team_paired_one_to_one(lost, candidates, scores)
         if full_court and len(candidates) >= 4
@@ -340,10 +351,17 @@ def reacquire_lost_slots(
         ambiguous = rival_id is not None and rival_score >= ours - margin - _MARGIN_TOLERANCE
         doubtful = ambiguous or _appearance_distance(slot, obs) > REAPPEAR_APPEARANCE_MAX
 
-        if float(slot.state.covariance[0, 0]) > _REACQUIRE_RESET_COV_M2:
-            # The belief is spread over the whole court: fusing through the
-            # old cross-covariances would invent a velocity from the jump.
-            state = init_kalman(obs.contact_m[0], obs.contact_m[1])
+        d_reacq = math.hypot(
+            obs.contact_m[0] - float(slot.state.mean[0]),
+            obs.contact_m[1] - float(slot.state.mean[1]),
+        )
+        if float(slot.state.covariance[0, 0]) > 0.1 or d_reacq > _REACQUIRE_RESET_DIST_M:
+            # The belief is spread wide, or the box is a jump across the
+            # court: fusing through the old cross-covariances would invent a
+            # velocity from the discontinuity.
+            state = init_kalman(
+                obs.contact_m[0], obs.contact_m[1], pos_var=_REACQUIRE_RESET_INIT_VAR_M2
+            )
         else:
             state, _ = update(slot.state, obs.contact_m[0], obs.contact_m[1])
         confidence = obs.confidence * obs.contact_conf
@@ -480,6 +498,91 @@ def _fit_score(slot: PlayerSlot, obs: TrackObservation) -> float:
     position = 1.0 - distance / DEFAULT_MAHALANOBIS_GATE
     appearance = 1.0 - min(_appearance_distance(slot, obs), 1.0)
     return _SCORE_POSITION_WEIGHT * position + _SCORE_APPEARANCE_WEIGHT * appearance
+
+
+def _team_side(team: str, slots: Sequence[PlayerSlot]) -> int | None:
+    """Which side of the net (the sign of y) this team is on, or None.
+
+    The team's own live players decide first; when they all hug the net the
+    opposing team's live players pin the side from the other direction; as a
+    last resort the team's own lost slots — holding the last trusted
+    positions — still say where the team was.
+    """
+
+    def side_of(candidates: Sequence[PlayerSlot]) -> int | None:
+        ys = [
+            float(s.state.mean[1]) for s in candidates if abs(float(s.state.mean[1])) > 1.0
+        ]
+        if ys and all(y > 0.0 for y in ys):
+            return 1
+        if ys and all(y < 0.0 for y in ys):
+            return -1
+        return None
+
+    side = side_of([s for s in slots if s.team == team and s.track_state != STATE_LOST])
+    if side is not None:
+        return side
+    side = side_of([s for s in slots if s.team != team and s.track_state != STATE_LOST])
+    if side is not None:
+        return -side
+    return side_of([s for s in slots if s.team == team])
+
+
+def _continuous_reacquire_score(
+    slot: PlayerSlot,
+    obs: TrackObservation,
+    slots: Sequence[PlayerSlot],
+) -> float:
+    """How well one observation returns one lost slot during continuous play.
+
+    Inside a shot the court sides are known, so two guards come before the
+    fit: a box on the opponents' half is never this player's return, and a
+    box a live pair-mate is standing on — or plainly owns — is that player's
+    measurement, not a resurrection. When both guards pass the ordinary fit
+    score decides; and when a frozen covariance has shrunk the gate around a
+    stale prediction, a same-side fallback on kit and distance still lets
+    the player come back.
+    """
+    if obs.contact_m is None:
+        return 0.0
+    side = _team_side(slot.team, slots)
+    if side is not None and side * obs.contact_m[1] < -1.0:
+        return 0.0
+    d_self = math.hypot(
+        obs.contact_m[0] - float(slot.state.mean[0]),
+        obs.contact_m[1] - float(slot.state.mean[1]),
+    )
+    for other in slots:
+        if (
+            other.slot_id == slot.slot_id
+            or other.team != slot.team
+            or other.track_state == STATE_LOST
+        ):
+            continue
+        d_other = math.hypot(
+            obs.contact_m[0] - float(other.state.mean[0]),
+            obs.contact_m[1] - float(other.state.mean[1]),
+        )
+        if d_self > 1.5 and (d_other < 0.85 or (d_self > 3.5 and d_other * 2.0 < d_self)):
+            return 0.0
+    base = _fit_score(slot, obs)
+    if base > 0.0:
+        return base
+    if (
+        side is not None
+        and side * obs.contact_m[1] >= -0.5
+        and abs(obs.contact_m[0]) <= HALF_WIDTH_M + _IN_PLAY_MARGIN_M
+        and abs(obs.contact_m[1]) <= HALF_LENGTH_M + 3.0
+    ):
+        pos_s = 1.0 - min(d_self / 25.0, 0.9)
+        if slot.last_observation is None:
+            team_d = NEUTRAL_APPEARANCE_DISTANCE
+        else:
+            team_d = team_appearance_distance(slot.last_observation, obs)
+        pair_d = _appearance_distance(slot, obs)
+        app_s = 0.5 * (1.0 - min(team_d, 1.0)) + 0.5 * (1.0 - min(pair_d, 1.0))
+        return 0.2 * pos_s + 0.4 * app_s
+    return 0.0
 
 
 def _full_reacquire_score(slot: PlayerSlot, obs: TrackObservation) -> float:
