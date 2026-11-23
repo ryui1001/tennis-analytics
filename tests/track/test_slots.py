@@ -441,6 +441,18 @@ def test_a_slot_unmatched_only_this_mesh_keeps_its_coasting_velocity() -> None:
     assert float(updated[0].state.mean[2]) == pytest.approx(4.0)
 
 
+def test_the_coasting_window_constant_is_what_starts_the_damping(monkeypatch) -> None:
+    # The named constant — not a hard-coded copy of it — decides when the
+    # damping starts, so tuning it actually tunes the tracker.
+    monkeypatch.setattr("tennis_analytics.track.slots._DAMP_AFTER_UNMATCHED_S", 0.0)
+    slots = [_slot(0, 0.0, 0.0, vx_m_s=4.0, time_since_update_s=0.1), _slot(1, 5.0, 5.0)]
+    observations = [_observation(5.0, 5.0, det_index=0)]
+
+    updated = apply_assignment(slots, observations, assign_slots(slots, observations))
+
+    assert float(updated[0].state.mean[2]) == pytest.approx(4.0 * 0.65)
+
+
 def test_a_matched_slots_velocity_is_clamped_to_the_human_speed_limit() -> None:
     # A bogus association can leave the filter believing 6 m/s; no soft
     # tennis player runs that fast, so the fused state must not keep it.

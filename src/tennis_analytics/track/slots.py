@@ -239,7 +239,7 @@ def apply_assignment(
         obs_index = matched.get(slot.slot_id)
         obs = None if obs_index is None else observations[obs_index]
         if obs is None or obs.contact_m is None:
-            if slot.time_since_update_s > 0.5:
+            if slot.time_since_update_s > _DAMP_AFTER_UNMATCHED_S:
                 mean = slot.state.mean.copy()
                 mean[2] *= _PREDICT_VELOCITY_DAMPING
                 mean[3] *= _PREDICT_VELOCITY_DAMPING
