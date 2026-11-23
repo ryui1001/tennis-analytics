@@ -609,3 +609,15 @@ def test_fewer_than_four_tracked_players_can_never_be_an_end_switch() -> None:
     histories = {1: _y_trace([2.0]), 2: _y_trace([5.0]), 3: _y_trace([8.0])}
 
     assert detect_end_switch(histories) is False
+
+
+def test_reacquire_handles_infeasible_candidate_matrix_without_raising() -> None:
+    # 2 lost slots, 3 candidates: slot 0 matches candidate 0, slot 1 has no valid match
+    slots = [
+        _slot(0, 0.0, -4.0, track_state="lost"),
+        _slot(1, 100.0, 100.0, track_state="lost"),
+    ]
+    obs = [_observation(0.0, -4.0), _observation(50.0, 50.0), _observation(60.0, 60.0)]
+    reacquired = reacquire_lost_slots(slots, unassigned_obs=obs, observations=obs)
+    assert reacquired[0].track_state == "tracked"
+    assert reacquired[1].track_state == "lost"

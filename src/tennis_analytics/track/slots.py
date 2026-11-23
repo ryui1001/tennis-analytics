@@ -374,27 +374,30 @@ def _fit_score(slot: PlayerSlot, obs: TrackObservation) -> float:
     return _SCORE_POSITION_WEIGHT * position + _SCORE_APPEARANCE_WEIGHT * appearance
 
 
+_BIG_COST = 1e6
+
+
 def _best_one_to_one(
     lost: Sequence[PlayerSlot],
     scores: Mapping[tuple[int, int], float],
 ) -> dict[int, int]:
     """Pair lost slots with candidates one-to-one, best total score first."""
     candidates = max(index for _, index in scores) + 1
-    matrix = np.full((len(lost), candidates), math.inf, dtype=np.float64)
+    matrix = np.full((len(lost), candidates), _BIG_COST, dtype=np.float64)
     for row, slot in enumerate(lost):
         for index in range(candidates):
             score = scores.get((slot.slot_id, index), _NOT_AVAILABLE)
             if score > 0.0:
                 matrix[row, index] = 1.0 - score
 
-    if not np.isfinite(matrix).any():
+    if np.all(matrix >= _BIG_COST):
         return {}  # every candidate is outside every slot's gate
 
     rows, columns = linear_sum_assignment(matrix)
     return {
         lost[row].slot_id: int(column)
         for row, column in zip(rows, columns, strict=True)
-        if np.isfinite(matrix[row, column])
+        if matrix[row, column] < _BIG_COST
     }
 
 
