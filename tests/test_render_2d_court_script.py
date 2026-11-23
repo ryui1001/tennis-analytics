@@ -14,6 +14,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+from fixtures.synthetic_video import write_static_video
 
 from tennis_analytics.track.output import TrackingResult, TrackRow, write_tracking_results
 
@@ -142,6 +143,44 @@ def test_custom_canvas_title_and_fps_are_applied(tmp_path: Path) -> None:
     assert fps == 15.0
     # the timeline comes from the CSV, not from the frame rate
     assert len(_read_frames(out)) == N_TIMESTAMPS
+
+
+def test_video_mode_plays_footage_beside_the_court(tmp_path: Path) -> None:
+    """``--video`` switches to the 1920x1080 side-by-side review layout.
+
+    The output follows the source video frame by frame at the video's own
+    rate (no ``--fps`` is passed here), so the frame count matches the
+    footage and the canvas is fixed at 1920x1080.
+    """
+    players = _write_players(tmp_path / "final" / "clip-30p" / "players.csv")
+    video = tmp_path / "raw" / "clip.mp4"
+    video.parent.mkdir(parents=True, exist_ok=True)
+    write_static_video(video, fps=FPS, frames=N_TIMESTAMPS)
+    out = tmp_path / "viz" / "side_by_side.mp4"
+
+    proc = _run(players, out, "--video", str(video))
+    assert proc.returncode == 0, proc.stderr
+    assert out.is_file()
+    assert out.stat().st_size > 0
+
+    capture = cv2.VideoCapture(str(out))
+    fps = float(capture.get(cv2.CAP_PROP_FPS))
+    capture.release()
+    assert fps == FPS  # the rate comes from the video when --fps is not passed
+
+    frames = _read_frames(out)
+    assert len(frames) == N_TIMESTAMPS
+    assert frames[0].shape == (1080, 1920, 3)
+
+    first = frames[0]
+    # right panel: the court's runoff surface is painted where the court sits
+    court_panel = first[60:1020, 1410:1890]
+    runoff = np.array([130, 70, 20], np.int16)
+    distance = np.abs(court_panel.astype(np.int16) - runoff).max(axis=2)
+    assert (distance <= 40).any(), "the right-hand court panel has no runoff surface"
+    # left panel: the raw footage is pasted, not the empty panel background
+    video_panel = first[115:880, 30:1390]
+    assert video_panel.mean() > 50.0, "the left-hand video panel looks empty"
 
 
 def test_lost_players_trail_ages_off_the_court(tmp_path: Path) -> None:
