@@ -28,8 +28,8 @@ from tennis_analytics.track.tracker import (
     _SWALLOW_MARGIN_M,
     _SWALLOW_STEP_M,
     _TRACKER_MAHALANOBIS_GATE,
-    _filter_swallowed_matches,
     AnchorNotFound,
+    _filter_swallowed_matches,
     run_tracking,
 )
 
