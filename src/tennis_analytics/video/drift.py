@@ -99,7 +99,8 @@ def _estimate_drift_from_prepared(
         scale_to_working = np.array([[factor, 0.0, 0.0], [0.0, factor, 0.0], [0.0, 0.0, 1.0]])
         matrix = scale_to_input @ matrix @ scale_to_working
 
-    if _center_displacement(matrix, anchor_shape) > MAX_CENTER_DISPLACEMENT_PX:
+    max_disp = max(MAX_CENTER_DISPLACEMENT_PX, 0.06 * anchor_shape[1])
+    if _center_displacement(matrix, anchor_shape) > max_disp:
         raise ValueError("estimated drift exceeds the trustable displacement")
     if abs(math.degrees(math.atan2(float(matrix[1, 0]), float(matrix[0, 0])))) > MAX_ROTATION_DEG:
         raise ValueError("estimated drift rotation exceeds the trustable range")
@@ -216,7 +217,8 @@ def measure_drift_track(
             samples.append(DriftSample(t_s=timestamp, matrix=matrix, ok=True))
             displacements.append(_center_displacement(matrix, frame.shape))
 
-    trusted_flags = _mark_outliers(samples, displacements)
+    outlier_tol = max(OUTLIER_TOLERANCE_PX, 0.015 * anchor_frame.shape[1])
+    trusted_flags = _mark_outliers(samples, displacements, tolerance_px=outlier_tol)
     return [
         sample if (not sample.ok or trusted) else DriftSample(sample.t_s, np.eye(3), False)
         for sample, trusted in zip(samples, trusted_flags, strict=True)
@@ -224,7 +226,10 @@ def measure_drift_track(
 
 
 def _mark_outliers(
-    samples: list[DriftSample], displacements: list[float | None]
+    samples: list[DriftSample],
+    displacements: list[float | None],
+    *,
+    tolerance_px: float = OUTLIER_TOLERANCE_PX,
 ) -> list[bool]:
     """Flag each sample as trusted or a mis-tracking against its neighbours."""
     trusted_flags: list[bool] = []
@@ -233,7 +238,7 @@ def _mark_outliers(
             trusted_flags.append(False)
             continue
         median = _neighbour_median(displacements, index)
-        trusted_flags.append(median is None or abs(value - median) <= OUTLIER_TOLERANCE_PX)
+        trusted_flags.append(median is None or abs(value - median) <= tolerance_px)
     return trusted_flags
 
 

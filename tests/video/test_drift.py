@@ -103,6 +103,18 @@ def test_estimate_drift_rejects_motion_beyond_cap() -> None:
         estimate_drift(anchor, moved)
 
 
+def test_estimate_drift_accepts_scaled_displacement_on_4k() -> None:
+    # On 4K (2160x3840), a 90px displacement is ~2.3% of the frame width,
+    # which exceeds the 1080p cap of 64px but is well within 4K static drift.
+    anchor = _noise((2160, 3840))
+    truth = _similarity(0.0, 1.0, 90.0, 0.0)
+    moved = cv2.warpAffine(anchor, truth[:2], (3840, 2160))
+
+    estimate = estimate_drift(anchor, moved)
+    assert _max_map_error_px(estimate, truth, _probe_points(3840, 2160)) < 1.5
+
+
+
 VIDEO = Path("/nonexistent/sample.mp4")
 SHOT = Shot(start_s=0.0, end_s=2.0, duration_s=2.0, stability_score=1.0)
 

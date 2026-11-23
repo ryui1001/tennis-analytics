@@ -294,6 +294,24 @@ def test_calibrate_video_needs_courts_not_white_pixels_to_pass_its_gate() -> Non
     assert cal.confidence == "failed"
 
 
+def test_calibrate_video_falls_back_to_frame_when_consensus_is_degraded() -> None:
+    # Six frames where camera drift shifts the court across frames: each frame
+    # holds a clean court, but unaligned temporal consensus erases the lines.
+    # The video calibration must fall back to the cleanest candidate frame.
+    H = _synthetic_H()
+    base = _render_court(H, size=(480, 640))
+    frames = []
+    for i in range(6):
+        # Shift each frame by 25px so consensus cannot agree
+        M = np.float32([[1, 0, (i - 3) * 25], [0, 1, 0]])
+        shifted = cv2.warpAffine(base, M, (640, 480))
+        frames.append(shifted)
+    cal = calibrate_video(frames)
+    assert cal.confidence == "high"
+    assert cal.inlier_lines >= 4
+
+
+
 def test_temporal_consensus_mask_keeps_paint_and_drops_a_moving_player() -> None:
     paint = np.zeros((60, 80), np.uint8)
     paint[30, :] = 255

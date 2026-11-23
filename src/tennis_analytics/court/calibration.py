@@ -353,15 +353,38 @@ def calibrate_video(
     min_length_px = max(40.0, MIN_SEGMENT_LENGTH_FRACTION * image_shape[1])
     if sum(1 for mask in frame_masks if _may_hold_court(mask, min_length_px)) * 2 < len(frames):
         return failed
+
+    pooled_cal: Calibration | None = None
     pooled_mask = temporal_consensus_mask(frame_masks)
-    if pooled_mask is None:
-        return failed
+    if pooled_mask is not None:
+        result = _fit_mask(pooled_mask, min_length_px)
+        if result is not None:
+            pooled_cal = _calibration_from_fit(result, image_shape, src_ids)
+            if pooled_cal.confidence == CONFIDENCE_HIGH:
+                return pooled_cal
 
-    result = _fit_mask(pooled_mask, min_length_px)
-    if result is None:
-        return failed
+    # When temporal consensus fails or yields low confidence (e.g. due to camera drift
+    # during a long handheld shot), fall back to individual frame masks, starting from the midpoint.
+    mid_idx = len(frame_masks) // 2
+    order = sorted(range(len(frame_masks)), key=lambda i: abs(i - mid_idx))
+    best_candidate: Calibration | None = None
+    for i in order:
+        mask = frame_masks[i]
+        if not mask.any():
+            continue
+        res = _fit_mask(mask, min_length_px)
+        if res is not None:
+            cand = _calibration_from_fit(res, image_shape, [src_ids[i]])
+            if cand.confidence == CONFIDENCE_HIGH:
+                return cand
+            if best_candidate is None or cand.inlier_lines > best_candidate.inlier_lines:
+                best_candidate = cand
 
-    return _calibration_from_fit(result, image_shape, src_ids)
+    if pooled_cal is not None:
+        return pooled_cal
+    if best_candidate is not None:
+        return best_candidate
+    return failed
 
 
 def calibrate_shot(

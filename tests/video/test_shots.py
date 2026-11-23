@@ -163,6 +163,21 @@ def test_nearby_segments_are_merged_into_one_shot(monkeypatch: pytest.MonkeyPatc
     assert result[0].duration_s == pytest.approx(17.0)
 
 
+def test_hard_camera_jump_during_gap_is_not_merged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 8 s static, a brief 1 s jump with large pan motion, 8 s static again.
+    # A large pan jump shifts the scene and must not be merged into one shot.
+    _patch_video(monkeypatch, [1.0] * 16 + [120.0] * 2 + [1.0] * 16)
+    result = detect_static_shots(VIDEO)
+    assert len(result) == 2
+    assert result[0].start_s == pytest.approx(0.0)
+    assert result[0].end_s == pytest.approx(8.0)
+    assert result[1].start_s == pytest.approx(9.0)
+    assert result[1].end_s == pytest.approx(17.0)
+
+
+
 def test_distant_segments_stay_separate(monkeypatch: pytest.MonkeyPatch) -> None:
     # Same as the merge case but with a 3 s gap: too long to be negligible.
     _patch_video(monkeypatch, [1.0] * 16 + [30.0] * 6 + [1.0] * 16)
