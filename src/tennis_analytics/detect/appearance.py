@@ -44,8 +44,29 @@ class AppearanceFeatures:
     shoe_hsv: tuple[float, float, float] | None
 
 
+@dataclass(frozen=True)
+class AppearanceContext:
+    """Precomputed per-frame appearance caches (HSV and court exclusion mask)."""
+
+    hsv: np.ndarray
+    exclude: np.ndarray
+
+
+def prepare_appearance_context(
+    frame_bgr: np.ndarray, cal: Calibration
+) -> AppearanceContext:
+    """Precompute the frame-wide HSV and exclusion mask once per frame."""
+    hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+    exclude = _exclusion_mask(cal, frame_bgr.shape, hsv)
+    return AppearanceContext(hsv=hsv, exclude=exclude)
+
+
 def extract_appearance(
-    frame_bgr: np.ndarray, obs: PersonObservation, cal: Calibration
+    frame_bgr: np.ndarray,
+    obs: PersonObservation,
+    cal: Calibration,
+    *,
+    context: AppearanceContext | None = None,
 ) -> AppearanceFeatures:
     """Return the appearance features for ``obs``'s bbox, or ``None`` per feature.
 
@@ -66,8 +87,10 @@ def extract_appearance(
     if xi1 <= xi0 or yi1 <= yi0:
         return AppearanceFeatures(height_m, width_m, None, None, None)
 
-    hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
-    exclude = _exclusion_mask(cal, frame_bgr.shape, hsv)
+    if context is None:
+        context = prepare_appearance_context(frame_bgr, cal)
+    hsv = context.hsv
+    exclude = context.exclude
 
     bbox_area = float((xi1 - xi0) * (yi1 - yi0))
     shirt = _band_median(hsv, exclude, (xi0, yi0, xi1, yi1), SHIRT_BAND, bbox_area)

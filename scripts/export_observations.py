@@ -28,7 +28,10 @@ import importlib
 import json
 from pathlib import Path
 
-from tennis_analytics.detect.appearance import extract_appearance
+from tennis_analytics.detect.appearance import (
+    extract_appearance,
+    prepare_appearance_context,
+)
 from tennis_analytics.detect.base import get_backend, with_court_position
 from tennis_analytics.io.video import iter_frames_window, probe
 from tennis_analytics.pose.shot_calibration import calibration_for_time, shot_at
@@ -132,11 +135,12 @@ def main(argv: list[str] | None = None) -> int:
             continue
         frames_kept += 1
         observations = [with_court_position(obs, cal) for obs in backend.detect(frame)]
+        context = prepare_appearance_context(frame, cal) if observations else None
         for det_index, obs in enumerate(observations):
             detections += 1
             if obs.contact_px is None:
                 no_contact += 1
-            features = extract_appearance(frame, obs, cal)
+            features = extract_appearance(frame, obs, cal, context=context)
             if features.height_m is None:
                 appearance_none["height_m"] += 1
             if features.width_m is None:

@@ -22,6 +22,7 @@ from tennis_analytics.detect.appearance import (
     SHIRT_BAND,
     AppearanceFeatures,
     extract_appearance,
+    prepare_appearance_context,
 )
 from tennis_analytics.detect.base import PersonObservation
 
@@ -323,3 +324,22 @@ def test_extract_never_raises_on_a_one_pixel_bbox() -> None:
     assert features.shirt_hsv is None
     assert features.short_hsv is None
     assert features.shoe_hsv is None
+
+
+def test_extract_with_precomputed_context_matches_default() -> None:
+    cal = _court_calibration()
+    frame = np.full((FRAME_H, FRAME_W, 3), COURT_GREEN_BGR, dtype=np.uint8)
+    _paint_person(
+        frame,
+        (900, 500, 980, 700),
+        shirt=SHIRT_RED_BGR,
+        short=SHORT_BLUE_BGR,
+        shoe=SHOE_WHITE_BGR,
+    )
+    obs = _observation((900.0, 500.0, 980.0, 700.0))
+
+    direct = extract_appearance(frame, obs, cal)
+    context = prepare_appearance_context(frame, cal)
+    cached = extract_appearance(frame, obs, cal, context=context)
+
+    assert cached == direct
