@@ -24,12 +24,15 @@ def _patch_video(
     monkeypatch: pytest.MonkeyPatch,
     magnitudes: list[float | None],
     sample_interval_s: float = 0.5,
+    height: int = 48,
 ) -> None:
     """Drive the sampling seam with an explicit magnitude series.
 
-    The fake is stateless: a frame's brightness carries its global sample
-    index, so a window (or a forked worker) can look its slice up without a
-    shared iterator. ``None`` entries make the fake estimator raise.
+    The fake is stateless: a frame carries its global sample index in two
+    bytes, so a window (or a forked worker) can look its slice up without a
+    shared iterator, and series longer than 256 samples survive. ``None``
+    entries make the fake estimator raise. ``height`` sets the reported
+    frame height for resolution-aware defaults.
     """
     duration_s = (len(magnitudes) + 1) * sample_interval_s
 
@@ -37,16 +40,19 @@ def _patch_video(
         from tennis_analytics.io.video import VideoInfo
 
         assert path == VIDEO
-        return VideoInfo(10.0, int(10 * duration_s), duration_s, 64, 48)
+        return VideoInfo(10.0, int(10 * duration_s), duration_s, 64, height)
 
     def fake_window(path, *, start_s, stop_s, step_s):
         k_min = math.ceil((start_s - 1e-9) / sample_interval_s)
         k_max = min(math.floor((stop_s + 1e-9) / sample_interval_s), len(magnitudes))
         for k in range(k_min, k_max + 1):
-            yield k * sample_interval_s, np.full((8, 8, 3), k % 256, np.uint8)
+            frame = np.zeros((8, 8, 3), np.uint8)
+            frame[:, :, 0] = k % 256
+            frame[:, :, 1] = k // 256
+            yield k * sample_interval_s, frame
 
     def fake_estimate_motion(prev_frame, curr_frame):
-        index = int(curr_frame[0, 0, 0])
+        index = int(curr_frame[0, 0, 0]) + 256 * int(curr_frame[0, 0, 1])
         value = magnitudes[index - 1]
         if value is None:
             raise ValueError("not enough trackable features to estimate motion")
@@ -120,6 +126,33 @@ def test_single_spike_above_threshold_is_smoothed_out(
     assert result[0].duration_s == pytest.approx(20.0)
 
 
+def test_high_resolution_default_threshold_scales_to_20(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 2160p: the same camera shake and the moving players push pixel motion
+    # far past 4.0, so the default threshold scales up and the shot survives.
+    _patch_video(monkeypatch, [10.0] * 40, height=2160)
+    result = detect_static_shots(VIDEO)
+    assert len(result) == 1
+    assert result[0].duration_s == pytest.approx(20.0)
+
+
+def test_1080p_default_threshold_stays_at_4(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The scaling is for above-1080p only: at 1080p a magnitude of 10.0 is
+    # real motion and must still break the shot.
+    _patch_video(monkeypatch, [10.0] * 40, height=1080)
+    assert detect_static_shots(VIDEO) == []
+
+
+def test_explicit_threshold_is_not_rescaled_on_4k(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Only the untouched default adapts; a caller-chosen threshold is honoured
+    # at any resolution.
+    _patch_video(monkeypatch, [10.0] * 40, height=2160)
+    assert detect_static_shots(VIDEO, motion_threshold=8.0) == []
+
+
 def test_nearby_segments_are_merged_into_one_shot(monkeypatch: pytest.MonkeyPatch) -> None:
     # 8 s static, a 1 s wobble of clearly-moving samples, 8 s static again.
     _patch_video(monkeypatch, [1.0] * 16 + [30.0] * 2 + [1.0] * 16)
@@ -160,6 +193,20 @@ def test_max_shots_keeps_the_most_stable_candidates(
     assert len(capped) == 3
     # The three longest (10, 12, 8 s) survive, returned in time order.
     assert [s.duration_s for s in capped] == pytest.approx([10.0, 12.0, 8.0])
+
+
+def test_default_max_shots_keeps_twenty_shots(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Twenty 6 s shots separated by 3 s motion gaps: the default cap must let
+    # all of them through so every rally of a multi-shot video survives.
+    magnitudes: list[float | None] = []
+    for index in range(20):
+        magnitudes += [1.0] * 12
+        if index < 19:
+            magnitudes += [30.0] * 6
+    _patch_video(monkeypatch, magnitudes)
+    result = detect_static_shots(VIDEO)
+    assert len(result) == 20
+    assert all(shot.duration_s == pytest.approx(6.0) for shot in result)
 
 
 def test_unreadable_interval_breaks_shot_without_crashing(

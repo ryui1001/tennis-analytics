@@ -38,7 +38,9 @@ def test_shot_at_returns_the_containing_static_shot(static_video: Path) -> None:
 def test_shot_at_returns_none_outside_any_shot(
     static_video: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def fake_detect(video_path: Path, *, sample_interval_s: float) -> list[Shot]:
+    def fake_detect(
+        video_path: Path, *, sample_interval_s: float, max_shots: int, min_duration_s: float
+    ) -> list[Shot]:
         return [Shot(start_s=2.0, end_s=4.0, duration_s=2.0, stability_score=1.0)]
 
     monkeypatch.setattr(shot_calibration, "detect_static_shots", fake_detect)
@@ -53,11 +55,47 @@ def test_shot_at_reuses_the_cached_shot_list(
     cached_files = list(cache.glob(f"{static_video.stem}_shots*.json"))
     assert len(cached_files) == 1
 
-    def boom(video_path: Path, *, sample_interval_s: float) -> list[Shot]:
+    def boom(video_path: Path, *, sample_interval_s: float, max_shots: int, min_duration_s: float) -> list[Shot]:
         raise AssertionError("the shot scan ran again despite the cache")
 
     monkeypatch.setattr(shot_calibration, "detect_static_shots", boom)
     assert shot_at(static_video, 3.5, cache_dir=cache) is not None
+
+
+def test_scan_shots_asks_for_the_rally_friendly_parameters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A multi-shot rally video needs every rally, not the fifteen longest.
+
+    ``sample2`` holds more than fifteen static intervals and some run under
+    the five-second default, so the scan seam must be driven with the wider
+    cap and the shorter minimum the calibration caches are built for.
+    """
+    captured: dict[str, float | int] = {}
+
+    def fake_detect(video_path: Path, **kwargs: float) -> list[Shot]:
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr(shot_calibration, "detect_static_shots", fake_detect)
+
+    shots = shot_calibration.scan_shots(tmp_path / "clip.mp4", 0.5, None)
+
+    assert shots == []
+    assert captured == {"sample_interval_s": 0.5, "max_shots": 30, "min_duration_s": 4.0}
+
+
+def test_shot_calibration_path_mirrors_the_drift_path(tmp_path: Path) -> None:
+    """The calibration file sits beside its drift track, sharing the shot stem."""
+    video = tmp_path / "sample.mp4"
+    cache = tmp_path / "cache"
+    shot = Shot(start_s=12.5, end_s=20.0, duration_s=7.5, stability_score=0.9)
+
+    cal_path = shot_calibration.shot_calibration_path(video, shot, cache)
+    drift_path = shot_calibration.shot_drift_path(video, shot, cache)
+
+    assert cal_path == cache / "sample_shot_12.5_20.0.json"
+    assert drift_path == cache / "sample_shot_12.5_20.0_drift.json"
 
 
 def test_cached_shot_calibration_writes_then_reuses_the_file(

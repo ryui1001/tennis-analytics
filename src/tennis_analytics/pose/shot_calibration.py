@@ -148,6 +148,11 @@ def _shot_cache_stem(video: Path, shot: Shot) -> str:
     return f"{Path(video).stem}_shot_{shot.start_s:.1f}_{shot.end_s:.1f}"
 
 
+def shot_calibration_path(video: Path, shot: Shot, cache_dir: Path) -> Path:
+    """The cache file a shot's pooled calibration lives in."""
+    return Path(cache_dir) / f"{_shot_cache_stem(video, shot)}.json"
+
+
 def cached_shot_calibration(
     video: Path, shot: Shot, cache_dir: Path, *, num_samples: int = 10
 ) -> Calibration:
@@ -158,7 +163,7 @@ def cached_shot_calibration(
     """
     video = Path(video)
     cache_dir = Path(cache_dir)
-    path = cache_dir / f"{_shot_cache_stem(video, shot)}.json"
+    path = shot_calibration_path(video, shot, cache_dir)
     if path.is_file():
         cached = _cached_value(path, load_calibration)
         if cached is not None:
@@ -470,17 +475,24 @@ def _parse_shot_list(path: Path) -> list[Shot]:
 def scan_shots(video: Path, step_s: float, cache_dir: Path | None) -> list[Shot]:
     """Return the static shots of ``video``, cached as a JSON list under ``cache_dir``.
 
-    A cached file is parsed once per version; each call gets its own list.
+    The scan keeps up to 30 shots of at least 4 s so every rally of a
+    multi-shot video such as ``sample2`` survives, not just the fifteen
+    longest. A cached file is parsed once per version; each call gets its
+    own list.
     """
     if cache_dir is None:
-        return detect_static_shots(video, sample_interval_s=step_s)
+        return detect_static_shots(
+            video, sample_interval_s=step_s, max_shots=30, min_duration_s=4.0
+        )
     cache_dir = Path(cache_dir)
     path = cache_dir / f"{video.stem}_shots_step{step_s:g}.json"
     if path.is_file():
         cached = _cached_value(path, _parse_shot_list)
         if cached is not None:
             return list(cached)
-    shots = detect_static_shots(video, sample_interval_s=step_s)
+    shots = detect_static_shots(
+        video, sample_interval_s=step_s, max_shots=30, min_duration_s=4.0
+    )
     cache_dir.mkdir(parents=True, exist_ok=True)
     payload = [asdict(shot) for shot in shots]
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

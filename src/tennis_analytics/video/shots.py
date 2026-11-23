@@ -34,6 +34,20 @@ MERGE_GAP_SAMPLES = 4
 MIN_PAIRS_PER_WINDOW = 30
 """Smallest window, in sampled pairs, that is worth its own worker process."""
 
+DEFAULT_MOTION_THRESHOLD = 4.0
+"""Threshold for Full HD and below; also the sentinel for "caller left it default"."""
+
+UHD_MOTION_THRESHOLD = 20.0
+"""Threshold applied above 1080p when the caller left the default.
+
+Motion magnitude is measured in pixels, so the same handheld shake and the
+same moving players produce proportionally larger values the more pixels a
+frame has: ``sample2`` at 2160p carries rally intervals around 10-15 that
+4.0 shreds into fragments, while the camera-still intervals stay well under
+20.0. A threshold passed explicitly is never rescaled (one exactly equal to
+the default is indistinguishable from leaving it).
+"""
+
 
 @dataclass(frozen=True)
 class Shot:
@@ -149,8 +163,8 @@ def detect_static_shots(
     *,
     min_duration_s: float = 5.0,
     sample_interval_s: float = 0.5,
-    max_shots: int = 15,
-    motion_threshold: float = 4.0,
+    max_shots: int = 30,
+    motion_threshold: float = DEFAULT_MOTION_THRESHOLD,
     workers: int | None = None,
 ) -> list[Shot]:
     """Return the static shots of ``video_path``, ordered by start time.
@@ -159,6 +173,11 @@ def detect_static_shots(
     ``sample_interval_s`` seconds, treating an interval as stationary while
     the smoothed motion magnitude stays under
     ``motion_threshold``. Fewer than two samples yield no shots.
+
+    The default ``motion_threshold`` adapts to the frame height: videos
+    above 1080p get :data:`UHD_MOTION_THRESHOLD`, because pixel motion
+    scales with resolution and a fixed 4.0 fragments every 4K rally. An
+    explicitly passed threshold is used as given.
 
     ``workers`` defaults to ``min(16, cpus)`` and splits the series into
     windows of at least ``MIN_PAIRS_PER_WINDOW`` pairs, each measured in a
@@ -176,6 +195,8 @@ def detect_static_shots(
         raise ValueError("workers must be at least 1")
 
     info = probe(Path(video_path))
+    if motion_threshold == DEFAULT_MOTION_THRESHOLD and info.height > 1080:
+        motion_threshold = UHD_MOTION_THRESHOLD
     sample_count = int(math.floor((info.duration_s - 1e-9) / sample_interval_s)) + 1  # noqa: RUF046
     if sample_count < 2:
         return []
