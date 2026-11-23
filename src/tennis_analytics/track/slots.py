@@ -126,7 +126,8 @@ class PlayerSlot:
     observation that actually updated the slot, and ``last_observation`` is
     that observation — the reference the next appearance comparison is made
     against. ``ambiguous_with`` names the partner this slot currently cannot
-    be told apart from, or ``None``.
+    be told apart from, or ``None``. ``anchor_observation`` holds the initial
+    trusted observation from the consensus formation anchor.
     """
 
     slot_id: int
@@ -138,6 +139,7 @@ class PlayerSlot:
     last_observation: TrackObservation | None
     confidence: float
     ambiguous_with: int | None = None
+    anchor_observation: TrackObservation | None = None
 
 
 def slots_from_anchor(inits: Sequence[SlotInit]) -> list[PlayerSlot]:
@@ -157,6 +159,7 @@ def slots_from_anchor(inits: Sequence[SlotInit]) -> list[PlayerSlot]:
             time_since_update_s=0.0,
             last_observation=init.initial_observation,
             confidence=1.0,
+            anchor_observation=init.initial_observation,
         )
         for init in inits
     ]
@@ -313,27 +316,55 @@ def reacquire_lost_slots(
         if len(in_play) >= len(lost):
             candidates = in_play
 
-    # After a gap that lost the whole court the covariance is huge, so the
-    # ordinary position term is noise: score on kit, pair and role instead,
-    # and keep each team together on one side of the net (design §5.6-2).
     full_court = len(lost) == 4
-    if full_court:
-        scores = {
-            (slot.slot_id, index): _full_reacquire_score(slot, obs)
-            for slot in lost
-            for index, obs in enumerate(candidates)
-        }
+    team_a_lost = [s for s in lost if s.team == "A"]
+    team_b_lost = [s for s in lost if s.team == "B"]
+
+    scores: dict[tuple[int, int], float] = {}
+    for slot in lost:
+        team_lost_count = len(team_a_lost) if slot.team == "A" else len(team_b_lost)
+        use_full = full_court or team_lost_count == 2
+        for index, obs in enumerate(candidates):
+            if use_full:
+                scores[(slot.slot_id, index)] = _full_reacquire_score(slot, obs)
+            else:
+                scores[(slot.slot_id, index)] = _continuous_reacquire_score(slot, obs, slots)
+
+    if full_court and len(candidates) >= 4:
+        taken: dict[int, int] = _best_team_paired_one_to_one(lost, candidates, scores)
     else:
-        scores = {
-            (slot.slot_id, index): _continuous_reacquire_score(slot, obs, slots)
-            for slot in lost
-            for index, obs in enumerate(candidates)
-        }
-    taken = (
-        _best_team_paired_one_to_one(lost, candidates, scores)
-        if full_court and len(candidates) >= 4
-        else _best_one_to_one(lost, scores)
-    )
+        taken = {}
+        remaining_lost = list(lost)
+        for team_lost in (team_a_lost, team_b_lost):
+            if len(team_lost) == 2 and len(candidates) >= 2:
+                anchor_obs = team_lost[0].anchor_observation
+                if anchor_obs is not None and anchor_obs.contact_m is not None:
+                    sign = 1 if anchor_obs.contact_m[1] > 0 else -1
+                else:
+                    sign = _team_side(team_lost[0].team, slots) or (
+                        1 if team_lost[0].team == "B" else -1
+                    )
+                side_indices = [
+                    idx
+                    for idx, c in enumerate(candidates)
+                    if c.contact_m is not None and c.contact_m[1] * sign >= -1.0
+                ]
+                if len(side_indices) >= 2:
+                    _, best_map = _best_pair_assignment(team_lost, side_indices, scores)
+                    taken.update(best_map)
+                    for s in team_lost:
+                        if s.slot_id in best_map and s in remaining_lost:
+                            remaining_lost.remove(s)
+
+        if remaining_lost:
+            used_cands = set(taken.values())
+            avail_scores = {
+                k: v
+                for k, v in scores.items()
+                if k[0] in [s.slot_id for s in remaining_lost] and k[1] not in used_cands
+            }
+            more_taken = _best_one_to_one(remaining_lost, avail_scores)
+            taken.update(more_taken)
 
     reacquired: list[PlayerSlot] = []
     for slot in lost:
@@ -347,7 +378,7 @@ def reacquire_lost_slots(
             continue
 
         rival_id, rival_score = _best_partner_score(slot, obs, slots)
-        ours = scores[(slot.slot_id, obs_index)]
+        ours = scores.get((slot.slot_id, obs_index), 0.0)
         ambiguous = rival_id is not None and rival_score >= ours - margin - _MARGIN_TOLERANCE
         doubtful = ambiguous or _appearance_distance(slot, obs) > REAPPEAR_APPEARANCE_MAX
 
@@ -510,9 +541,7 @@ def _team_side(team: str, slots: Sequence[PlayerSlot]) -> int | None:
     """
 
     def side_of(candidates: Sequence[PlayerSlot]) -> int | None:
-        ys = [
-            float(s.state.mean[1]) for s in candidates if abs(float(s.state.mean[1])) > 1.0
-        ]
+        ys = [float(s.state.mean[1]) for s in candidates if abs(float(s.state.mean[1])) > 1.0]
         if ys and all(y > 0.0 for y in ys):
             return 1
         if ys and all(y < 0.0 for y in ys):
@@ -588,36 +617,37 @@ def _continuous_reacquire_score(
 def _full_reacquire_score(slot: PlayerSlot, obs: TrackObservation) -> float:
     """How well one observation fits one slot when the whole court is lost.
 
-    After a long gap every slot's covariance is huge, so the Mahalanobis term
-    passes anything on the court and says nothing about *which* player this
-    is. The kit colour — the only signal that survives a shot boundary —
-    decides the team; shoes and physique, noisy on the far side, only nudge
-    inside the pair; and the distance from the net keeps a baseliner from
-    taking a net player's box.
+    After a long gap or loss, every slot's covariance is large or its
+    position is stale (from walk-and-talk). The kit colour decides the team;
+    shoes and physique nudge inside the pair; and the distance from the net
+    keeps a baseliner from taking a net player's box, referenced to the
+    trusted anchor observation.
     """
     if obs.contact_m is None:
         return 0.0
-    distance = mahalanobis_distance(slot.state, obs.contact_m[0], obs.contact_m[1])
-    if distance > DEFAULT_MAHALANOBIS_GATE:
+    if (
+        abs(obs.contact_m[0]) > HALF_WIDTH_M + _IN_PLAY_MARGIN_M
+        or abs(obs.contact_m[1]) > HALF_LENGTH_M + 6.0
+    ):
         return 0.0
-    if slot.last_observation is None:
+
+    ref_obs = (
+        slot.anchor_observation if slot.anchor_observation is not None else slot.last_observation
+    )
+    if ref_obs is None:
         team_sim = 1.0 - NEUTRAL_APPEARANCE_DISTANCE
         ref_y = float(slot.state.mean[1])
     else:
-        team_sim = 1.0 - min(team_appearance_distance(slot.last_observation, obs), 1.0)
+        team_sim = 1.0 - min(team_appearance_distance(ref_obs, obs), 1.0)
         ref_y = (
-            float(slot.last_observation.contact_m[1])
-            if slot.last_observation.contact_m is not None
+            float(ref_obs.contact_m[1])
+            if ref_obs.contact_m is not None
             else float(slot.state.mean[1])
         )
     pair_sim = 1.0 - min(_appearance_distance(slot, obs), 1.0)
-    role_sim = 1.0 - min(
-        abs(abs(ref_y) - abs(obs.contact_m[1])) / _FULL_ROLE_SCALE_M, 1.0
-    )
+    role_sim = 1.0 - min(abs(abs(ref_y) - abs(obs.contact_m[1])) / _FULL_ROLE_SCALE_M, 1.0)
     return (
-        _FULL_TEAM_WEIGHT * team_sim
-        + _FULL_PAIR_WEIGHT * pair_sim
-        + _FULL_ROLE_WEIGHT * role_sim
+        _FULL_TEAM_WEIGHT * team_sim + _FULL_PAIR_WEIGHT * pair_sim + _FULL_ROLE_WEIGHT * role_sim
     )
 
 
@@ -668,9 +698,7 @@ def _best_team_paired_one_to_one(
 
     score_a_near, map_a_near = _best_pair_assignment(team_a, near_side, scores)
     score_b_far, map_b_far = _best_pair_assignment(team_b, far_side, scores)
-    normal_total = (
-        score_a_near + score_b_far if score_a_near > 0.0 and score_b_far > 0.0 else -1.0
-    )
+    normal_total = score_a_near + score_b_far if score_a_near > 0.0 and score_b_far > 0.0 else -1.0
 
     score_a_far, map_a_far = _best_pair_assignment(team_a, far_side, scores)
     score_b_near, map_b_near = _best_pair_assignment(team_b, near_side, scores)
@@ -693,6 +721,8 @@ def _best_one_to_one(
     scores: Mapping[tuple[int, int], float],
 ) -> dict[int, int]:
     """Pair lost slots with candidates one-to-one, best total score first."""
+    if not scores:
+        return {}
     candidates = max(index for _, index in scores) + 1
     matrix = np.full((len(lost), candidates), _BIG_COST, dtype=np.float64)
     for row, slot in enumerate(lost):

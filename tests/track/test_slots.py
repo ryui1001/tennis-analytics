@@ -638,7 +638,9 @@ def test_a_box_inside_a_live_teammates_territory_does_not_resurrect_a_slot() -> 
 # --------------------------------------------------------------------------
 
 
-def _y_trace(cross_s: Sequence[float], *, start_y: float = -4.0, frames_s: float = 200.0) -> list[float]:
+def _y_trace(
+    cross_s: Sequence[float], *, start_y: float = -4.0, frames_s: float = 200.0
+) -> list[float]:
     """y flipping sign at each of ``cross_s``, sampled every STEP_S."""
     frames = round(frames_s / STEP_S)
     trace: list[float] = []
@@ -813,14 +815,34 @@ def test_a_long_gap_expands_a_lost_slots_uncertainty_without_moving_it() -> None
 def _full_court_slots() -> list[PlayerSlot]:
     """Four tracked slots, two per team, each remembering its own kit."""
     return [
-        _slot(0, -2.0, -4.0, last_observation=_observation(
-            -2.0, -4.0, det_index=0, appearance=_kit(*_KIT_A))),
-        _slot(1, 2.0, -5.0, last_observation=_observation(
-            2.0, -5.0, det_index=1, appearance=_kit(*_KIT_A, shoe=_SHOE_DARK, height_m=1.90))),
-        _slot(2, -1.0, 4.0, last_observation=_observation(
-            -1.0, 4.0, det_index=2, appearance=_kit(*_KIT_B))),
-        _slot(3, 3.0, 5.0, last_observation=_observation(
-            3.0, 5.0, det_index=3, appearance=_kit(*_KIT_B, shoe=_SHOE_DARK, height_m=1.90))),
+        _slot(
+            0,
+            -2.0,
+            -4.0,
+            last_observation=_observation(-2.0, -4.0, det_index=0, appearance=_kit(*_KIT_A)),
+        ),
+        _slot(
+            1,
+            2.0,
+            -5.0,
+            last_observation=_observation(
+                2.0, -5.0, det_index=1, appearance=_kit(*_KIT_A, shoe=_SHOE_DARK, height_m=1.90)
+            ),
+        ),
+        _slot(
+            2,
+            -1.0,
+            4.0,
+            last_observation=_observation(-1.0, 4.0, det_index=2, appearance=_kit(*_KIT_B)),
+        ),
+        _slot(
+            3,
+            3.0,
+            5.0,
+            last_observation=_observation(
+                3.0, 5.0, det_index=3, appearance=_kit(*_KIT_B, shoe=_SHOE_DARK, height_m=1.90)
+            ),
+        ),
     ]
 
 
@@ -834,19 +856,19 @@ def test_a_full_court_reacquisition_follows_kit_and_ignores_the_sideline_officia
 
     obs_a0 = _observation(-2.5, -4.5, det_index=0, appearance=_kit(*_KIT_A, height_m=1.78))
     obs_a1 = _observation(
-        2.0, -5.0, det_index=1, appearance=_kit(*_KIT_A, shoe=_SHOE_DARK, height_m=1.78))
+        2.0, -5.0, det_index=1, appearance=_kit(*_KIT_A, shoe=_SHOE_DARK, height_m=1.78)
+    )
     obs_b0 = _observation(-1.5, 4.5, det_index=2, appearance=_kit(*_KIT_B, height_m=1.70))
     obs_b1 = _observation(
-        3.0, 5.0, det_index=3, appearance=_kit(*_KIT_B, shoe=_SHOE_DARK, height_m=1.70))
+        3.0, 5.0, det_index=3, appearance=_kit(*_KIT_B, shoe=_SHOE_DARK, height_m=1.70)
+    )
     official = _observation(7.45, 0.0, det_index=4, appearance=_kit(*_KIT_A))
     candidates = [obs_a0, obs_a1, obs_b0, obs_b1, official]
 
     returned = reacquire_lost_slots(slots, candidates, candidates)
 
     assert _states(returned) == [STATE_TRACKED] * 4
-    for slot, prior, obs in zip(
-        returned, before, [obs_a0, obs_a1, obs_b0, obs_b1], strict=True
-    ):
+    for slot, prior, obs in zip(returned, before, [obs_a0, obs_a1, obs_b0, obs_b1], strict=True):
         assert slot.last_observation is obs
         # The box the slot took on belongs to the team the slot remembers.
         assert team_appearance_distance(prior.last_observation, obs) == pytest.approx(0.0)
@@ -856,3 +878,78 @@ def test_a_full_court_reacquisition_follows_kit_and_ignores_the_sideline_officia
         assert float(slot.state.mean[1]) == pytest.approx(obs.contact_m[1])
         assert float(slot.state.mean[2]) == pytest.approx(0.0)
         assert float(slot.state.mean[3]) == pytest.approx(0.0)
+
+
+def test_the_anchor_observation_is_preserved_on_slots() -> None:
+    inits = _anchor_inits()
+    slots = slots_from_anchor(inits)
+    for slot, init in zip(slots, inits, strict=True):
+        assert slot.anchor_observation is init.initial_observation
+
+    # advance_slots preserves anchor_observation
+    advanced = advance_slots(slots, 0.1)
+    for slot, init in zip(advanced, inits, strict=True):
+        assert slot.anchor_observation is init.initial_observation
+
+    # apply_assignment preserves anchor_observation
+    mesh = [init.initial_observation for init in inits]
+    from tennis_analytics.track.assoc import AssignmentResult
+
+    assignment = AssignmentResult(
+        matches=((0, 0), (1, 1), (2, 2), (3, 3)),
+        unmatched_slots=(),
+        unmatched_observations=(),
+        costs={},
+    )
+    assigned = apply_assignment(advanced, mesh, assignment)
+    for slot, init in zip(assigned, inits, strict=True):
+        assert slot.anchor_observation is init.initial_observation
+
+
+def test_best_one_to_one_handles_empty_scores_gracefully() -> None:
+    from tennis_analytics.track.slots import _best_one_to_one
+
+    slots = [_lost_slot(0, 0.0, 0.0)]
+    assert _best_one_to_one(slots, {}) == {}
+
+
+def test_team_pair_reacquisition_distinguishes_roles_across_walk_and_talk() -> None:
+    from dataclasses import replace
+
+    # Slot 0 is Net player (anchor y = -2.0), Slot 1 is Baseliner (anchor y = -12.0)
+    obs_anchor_net = _observation(-1.0, -2.0, det_index=0, appearance=_kit(*_KIT_A))
+    obs_anchor_base = _observation(1.0, -12.0, det_index=1, appearance=_kit(*_KIT_A))
+    slots = [
+        _slot(0, -1.0, -2.0, last_observation=obs_anchor_net),
+        _slot(1, 1.0, -12.0, last_observation=obs_anchor_base),
+        *_team_b(),
+    ]
+    slots[0] = replace(slots[0], anchor_observation=obs_anchor_net)
+    slots[1] = replace(slots[1], anchor_observation=obs_anchor_base)
+
+    # During walk-and-talk, both players gathered near the net (y = -4.0) and lost tracking
+    obs_walk = _observation(0.0, -4.0, det_index=9, appearance=_kit(*_KIT_A))
+    lost_slots = [
+        replace(
+            slots[0], track_state=STATE_LOST, time_since_update_s=2.0, last_observation=obs_walk
+        ),
+        replace(
+            slots[1], track_state=STATE_LOST, time_since_update_s=2.0, last_observation=obs_walk
+        ),
+        slots[2],
+        slots[3],
+    ]
+
+    # At the start of the next rally, one candidate is at Net (y = -3.5) and one at Baseline (y = -12.5)
+    cand_base = _observation(2.0, -12.5, det_index=0, appearance=_kit(*_KIT_A))
+    cand_net = _observation(-1.5, -3.5, det_index=1, appearance=_kit(*_KIT_A))
+    candidates = [cand_base, cand_net]
+
+    reacquired = reacquire_lost_slots(lost_slots, candidates, candidates)
+
+    assert reacquired[0].track_state == STATE_TRACKED
+    assert reacquired[1].track_state == STATE_TRACKED
+    # Slot 0 (Net anchor) must reacquire cand_net, NOT cand_base
+    assert reacquired[0].last_observation is cand_net
+    # Slot 1 (Baseline anchor) must reacquire cand_base, NOT cand_net
+    assert reacquired[1].last_observation is cand_base
