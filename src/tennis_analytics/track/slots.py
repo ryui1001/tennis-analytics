@@ -72,7 +72,7 @@ _PREDICT_VELOCITY_DAMPING = 0.65
 #: Without this window the per-mesh decay (mesh-rate dependent) would kill
 #: the velocity within a few tenths of a second and an occluded player could
 #: no longer coast to their own box when the boxes split again.
-_DAMP_AFTER_UNMATCHED_S = 0.5
+_DAMP_AFTER_UNMATCHED_S = 0.2
 #: Score gap below which the two players of a pair are not told apart (§8).
 AMBIGUITY_SCORE_MARGIN = 0.15
 #: Confidence factor for a slot whose identity inside its pair is not settled.
