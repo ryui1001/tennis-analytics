@@ -49,6 +49,10 @@ from tennis_analytics.track.slots import (
     slots_from_anchor,
 )
 
+# Court-plane acceleration process noise during rally tracking [m/s^2] (§9:
+# real players decelerate and reverse at 3-5 m/s^2, where the 0.5 m/s^2 Kalman
+# unit-test default under-weights velocity changes and drops turning players).
+TRACKER_PROCESS_NOISE_SD_M = 4.0 * DEFAULT_PROCESS_NOISE_SD_M
 # A changeover doubles the process noise while the switch window is detected
 # (§9 provisional: how far to doubt the prediction is the implementer's call).
 _SWITCH_PROCESS_NOISE_FACTOR = 2.0
@@ -193,7 +197,7 @@ def _scan(
         slots = advance_slots(
             slots,
             dt_s,
-            process_noise_sd=DEFAULT_PROCESS_NOISE_SD_M
+            process_noise_sd=TRACKER_PROCESS_NOISE_SD_M
             * (_SWITCH_PROCESS_NOISE_FACTOR if watcher.active else 1.0),
         )
         mesh = meshes[t_s]

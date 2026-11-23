@@ -17,8 +17,9 @@ import numpy as np
 import pytest
 
 from tennis_analytics.track.anchor import SlotInit
-from tennis_analytics.track.assoc import assign_slots
-from tennis_analytics.track.kalman import KalmanState, init_kalman
+from tennis_analytics.track.assoc import DEFAULT_MAHALANOBIS_GATE, assign_slots
+from tennis_analytics.track.features import team_appearance_distance
+from tennis_analytics.track.kalman import KalmanState, init_kalman, mahalanobis_distance
 from tennis_analytics.track.observation import AppearanceSample, TrackObservation
 from tennis_analytics.track.slots import (
     AMBIGUITY_SCORE_MARGIN,
@@ -47,6 +48,29 @@ def _appearance(
         width_m=0.45,
         shirt_hsv=(10.0, 100.0, 100.0),
         short_hsv=(200.0, 100.0, 100.0),
+        shoe_hsv=shoe,
+    )
+
+
+_KIT_A = ((10.0, 200.0, 220.0), (200.0, 200.0, 80.0))
+_KIT_B = ((90.0, 60.0, 120.0), (45.0, 240.0, 200.0))
+_SHOE_LIGHT = (200.0, 120.0, 90.0)
+_SHOE_DARK = (20.0, 20.0, 20.0)
+
+
+def _kit(
+    shirt: tuple[float, float, float],
+    short: tuple[float, float, float],
+    *,
+    shoe: tuple[float, float, float] = _SHOE_LIGHT,
+    height_m: float = 1.70,
+    width_m: float = 0.45,
+) -> AppearanceSample:
+    return AppearanceSample(
+        height_m=height_m,
+        width_m=width_m,
+        shirt_hsv=shirt,
+        short_hsv=short,
         shoe_hsv=shoe,
     )
 
@@ -621,3 +645,85 @@ def test_reacquire_handles_infeasible_candidate_matrix_without_raising() -> None
     reacquired = reacquire_lost_slots(slots, unassigned_obs=obs, observations=obs)
     assert reacquired[0].track_state == "tracked"
     assert reacquired[1].track_state == "lost"
+
+
+# --------------------------------------------------------------------------
+# multi-shot: long inter-shot gaps
+# --------------------------------------------------------------------------
+
+
+def test_a_long_gap_extrapolates_a_moving_slot_only_for_the_prediction_window() -> None:
+    slots = [_slot(0, 0.0, 0.0, vx_m_s=5.0)]
+
+    advanced = advance_slots(slots, 300.0)
+
+    assert _states(advanced) == [STATE_LOST]
+    # 5 m/s carries the slot for at most the prediction window, never for
+    # the whole inter-shot gap: 8 m, not 1500 m off the court.
+    assert float(advanced[0].state.mean[0]) == pytest.approx(5.0 * PREDICT_MAX_S)
+    assert float(advanced[0].state.mean[2]) == pytest.approx(0.0)
+    assert float(advanced[0].state.mean[3]) == pytest.approx(0.0)
+    assert advanced[0].time_since_update_s == pytest.approx(300.0)
+    # The uncertainty still grows across the whole gap.
+    assert float(advanced[0].state.covariance[0, 0]) > 10.0
+
+
+def test_a_long_gap_expands_a_lost_slots_uncertainty_without_moving_it() -> None:
+    slots = [_lost_slot(0, 0.0, 0.0)]
+
+    advanced = advance_slots(slots, 300.0)
+
+    assert _states(advanced) == [STATE_LOST]
+    assert _positions(advanced) == [(0.0, 0.0)]
+    assert advanced[0].time_since_update_s == pytest.approx(2.0)
+    assert float(advanced[0].state.covariance[0, 0]) > 10.0
+    # Wide enough that a player across the court is inside the gate again.
+    assert mahalanobis_distance(advanced[0].state, 5.0, 10.0) <= DEFAULT_MAHALANOBIS_GATE
+
+
+def _full_court_slots() -> list[PlayerSlot]:
+    """Four tracked slots, two per team, each remembering its own kit."""
+    return [
+        _slot(0, -2.0, -4.0, last_observation=_observation(
+            -2.0, -4.0, det_index=0, appearance=_kit(*_KIT_A))),
+        _slot(1, 2.0, -5.0, last_observation=_observation(
+            2.0, -5.0, det_index=1, appearance=_kit(*_KIT_A, shoe=_SHOE_DARK, height_m=1.90))),
+        _slot(2, -1.0, 4.0, last_observation=_observation(
+            -1.0, 4.0, det_index=2, appearance=_kit(*_KIT_B))),
+        _slot(3, 3.0, 5.0, last_observation=_observation(
+            3.0, 5.0, det_index=3, appearance=_kit(*_KIT_B, shoe=_SHOE_DARK, height_m=1.90))),
+    ]
+
+
+def test_a_full_court_reacquisition_follows_kit_and_ignores_the_sideline_official() -> None:
+    # All four players were lost across the inter-shot gap and the new shot
+    # adds an official standing outside the sideline. The far-side physiques
+    # are measured badly, but the kit still tells the two teams apart.
+    before = _full_court_slots()
+    slots = advance_slots(before, 302.6)
+    assert _states(slots) == [STATE_LOST] * 4
+
+    obs_a0 = _observation(-2.5, -4.5, det_index=0, appearance=_kit(*_KIT_A, height_m=1.78))
+    obs_a1 = _observation(
+        2.0, -5.0, det_index=1, appearance=_kit(*_KIT_A, shoe=_SHOE_DARK, height_m=1.78))
+    obs_b0 = _observation(-1.5, 4.5, det_index=2, appearance=_kit(*_KIT_B, height_m=1.70))
+    obs_b1 = _observation(
+        3.0, 5.0, det_index=3, appearance=_kit(*_KIT_B, shoe=_SHOE_DARK, height_m=1.70))
+    official = _observation(7.45, 0.0, det_index=4, appearance=_kit(*_KIT_A))
+    candidates = [obs_a0, obs_a1, obs_b0, obs_b1, official]
+
+    returned = reacquire_lost_slots(slots, candidates, candidates)
+
+    assert _states(returned) == [STATE_TRACKED] * 4
+    for slot, prior, obs in zip(
+        returned, before, [obs_a0, obs_a1, obs_b0, obs_b1], strict=True
+    ):
+        assert slot.last_observation is obs
+        # The box the slot took on belongs to the team the slot remembers.
+        assert team_appearance_distance(prior.last_observation, obs) == pytest.approx(0.0)
+        # Reacquired across a huge covariance: a clean rest at the box,
+        # not a bogus velocity injected by the old cross-covariances.
+        assert float(slot.state.mean[0]) == pytest.approx(obs.contact_m[0])
+        assert float(slot.state.mean[1]) == pytest.approx(obs.contact_m[1])
+        assert float(slot.state.mean[2]) == pytest.approx(0.0)
+        assert float(slot.state.mean[3]) == pytest.approx(0.0)

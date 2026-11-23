@@ -33,15 +33,18 @@ from dataclasses import dataclass, replace
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
+from tennis_analytics.court.geometry import HALF_WIDTH_M
 from tennis_analytics.track.anchor import SlotInit
 from tennis_analytics.track.assoc import DEFAULT_MAHALANOBIS_GATE, AssignmentResult
 from tennis_analytics.track.features import (
     NEUTRAL_APPEARANCE_DISTANCE,
     pairwise_player_distance,
+    team_appearance_distance,
 )
 from tennis_analytics.track.kalman import (
     DEFAULT_PROCESS_NOISE_SD_M,
     KalmanState,
+    init_kalman,
     mahalanobis_distance,
     predict,
     update,
@@ -73,6 +76,22 @@ HISTORY_STEP_S = 1.0 / 30.0
 # Half the score comes from where the box is, half from who is wearing it.
 _SCORE_POSITION_WEIGHT = 0.5
 _SCORE_APPEARANCE_WEIGHT = 0.5
+
+#: A step longer than this is an inter-shot gap, not one prediction window.
+_LONG_GAP_S = 2.0 * PREDICT_MAX_S
+#: Sideline margin [m] inside which a candidate counts as an in-play player.
+_IN_PLAY_MARGIN_M = 1.5
+#: Position variance above which a reacquired slot restarts at the box: the
+#: old cross-covariances would otherwise inject a bogus velocity.
+_REACQUIRE_RESET_COV_M2 = 10.0
+# Full-court reacquisition after a gap: position carries no signal under the
+# huge covariance, so the kit decides the team, shoes and physique the player
+# inside the pair, and the distance from the net the near/far role.
+_FULL_TEAM_WEIGHT = 0.6
+_FULL_PAIR_WEIGHT = 0.2
+_FULL_ROLE_WEIGHT = 0.2
+#: Net-distance scale over which two boxes stop looking like the same role.
+_FULL_ROLE_SCALE_M = 14.0
 
 # Guards so a window exactly at the limit, or a cost difference exactly at the
 # margin, is read as inside / ambiguous rather than lost on float round-off.
@@ -141,9 +160,15 @@ def advance_slots(
     time without observations — still runs forward by ``abs(dt_s)``. A slot that
     has been predicted for more than ``PREDICT_MAX_S`` seconds becomes ``lost``
     and gives up its velocity; a ``lost`` slot is left exactly as it was.
+
+    A step longer than ``_LONG_GAP_S`` is an inter-shot gap, not one
+    prediction: see :func:`_advance_over_long_gap`.
     """
     advanced: list[PlayerSlot] = []
     for slot in slots:
+        if abs(dt_s) > _LONG_GAP_S:
+            advanced.append(_advance_over_long_gap(slot, dt_s, process_noise_sd))
+            continue
         if slot.track_state == STATE_LOST:
             advanced.append(replace(slot))
             continue
@@ -248,9 +273,30 @@ def reacquire_lost_slots(
     if not lost or not candidates:
         return [replace(slot) for slot in slots]
 
-    scores = {(slot.slot_id, index): _fit_score(slot, obs) for slot in lost for index, obs in
+    if len(candidates) > len(lost):
+        # Spectators and umpires standing outside the sideline are not players
+        # looking for a track: prefer in-play boxes whenever there are enough.
+        in_play = [
+            obs
+            for obs in candidates
+            if obs.contact_m is not None
+            and abs(obs.contact_m[0]) <= HALF_WIDTH_M + _IN_PLAY_MARGIN_M
+        ]
+        if len(in_play) >= len(lost):
+            candidates = in_play
+
+    # After a gap that lost the whole court the covariance is huge, so the
+    # ordinary position term is noise: score on kit, pair and role instead,
+    # and keep each team together on one side of the net (design §5.6-2).
+    full_court = len(lost) == 4
+    score = _full_reacquire_score if full_court else _fit_score
+    scores = {(slot.slot_id, index): score(slot, obs) for slot in lost for index, obs in
               enumerate(candidates)}
-    taken = _best_one_to_one(lost, scores)
+    taken = (
+        _best_team_paired_one_to_one(lost, candidates, scores)
+        if full_court and len(candidates) >= 4
+        else _best_one_to_one(lost, scores)
+    )
 
     reacquired: list[PlayerSlot] = []
     for slot in lost:
@@ -268,7 +314,12 @@ def reacquire_lost_slots(
         ambiguous = rival_id is not None and rival_score >= ours - margin - _MARGIN_TOLERANCE
         doubtful = ambiguous or _appearance_distance(slot, obs) > REAPPEAR_APPEARANCE_MAX
 
-        state, _ = update(slot.state, obs.contact_m[0], obs.contact_m[1])
+        if float(slot.state.covariance[0, 0]) > _REACQUIRE_RESET_COV_M2:
+            # The belief is spread over the whole court: fusing through the
+            # old cross-covariances would invent a velocity from the jump.
+            state = init_kalman(obs.contact_m[0], obs.contact_m[1])
+        else:
+            state, _ = update(slot.state, obs.contact_m[0], obs.contact_m[1])
         confidence = obs.confidence * obs.contact_conf
         if doubtful:
             confidence *= AMBIGUITY_CONFIDENCE_FACTOR
@@ -346,6 +397,37 @@ def _without_velocity(state: KalmanState) -> KalmanState:
     return KalmanState(mean=mean, covariance=state.covariance.copy())
 
 
+def _advance_over_long_gap(
+    slot: PlayerSlot,
+    dt_s: float,
+    process_noise_sd: float,
+) -> PlayerSlot:
+    """Carry a slot across an inter-shot gap without flying off the court.
+
+    A live slot runs along its velocity only for the rest of its prediction
+    window, then stands still while the covariance grows over the rest of the
+    gap — a player who left the frame is not still sprinting five minutes
+    later. A slot already lost keeps its position and its clock but widens
+    its uncertainty across the gap, so the new shot can find it again instead
+    of failing the Mahalanobis gate forever.
+    """
+    if slot.track_state == STATE_LOST:
+        state = _without_velocity(
+            predict(_without_velocity(slot.state), dt_s, process_noise_sd=process_noise_sd)
+        )
+        return replace(slot, state=state)
+    rem_s = max(0.0, PREDICT_MAX_S - slot.time_since_update_s)
+    step1 = math.copysign(rem_s, dt_s)
+    partial = predict(slot.state, step1, process_noise_sd=process_noise_sd)
+    state = predict(_without_velocity(partial), dt_s - step1, process_noise_sd=process_noise_sd)
+    return replace(
+        slot,
+        state=state,
+        track_state=STATE_LOST,
+        time_since_update_s=slot.time_since_update_s + abs(dt_s),
+    )
+
+
 def _clamped(confidence: float) -> float:
     return max(0.0, min(1.0, confidence))
 
@@ -372,6 +454,106 @@ def _fit_score(slot: PlayerSlot, obs: TrackObservation) -> float:
     position = 1.0 - distance / DEFAULT_MAHALANOBIS_GATE
     appearance = 1.0 - min(_appearance_distance(slot, obs), 1.0)
     return _SCORE_POSITION_WEIGHT * position + _SCORE_APPEARANCE_WEIGHT * appearance
+
+
+def _full_reacquire_score(slot: PlayerSlot, obs: TrackObservation) -> float:
+    """How well one observation fits one slot when the whole court is lost.
+
+    After a long gap every slot's covariance is huge, so the Mahalanobis term
+    passes anything on the court and says nothing about *which* player this
+    is. The kit colour — the only signal that survives a shot boundary —
+    decides the team; shoes and physique, noisy on the far side, only nudge
+    inside the pair; and the distance from the net keeps a baseliner from
+    taking a net player's box.
+    """
+    if obs.contact_m is None:
+        return 0.0
+    distance = mahalanobis_distance(slot.state, obs.contact_m[0], obs.contact_m[1])
+    if distance > DEFAULT_MAHALANOBIS_GATE:
+        return 0.0
+    if slot.last_observation is None:
+        team_sim = 1.0 - NEUTRAL_APPEARANCE_DISTANCE
+        ref_y = float(slot.state.mean[1])
+    else:
+        team_sim = 1.0 - min(team_appearance_distance(slot.last_observation, obs), 1.0)
+        ref_y = (
+            float(slot.last_observation.contact_m[1])
+            if slot.last_observation.contact_m is not None
+            else float(slot.state.mean[1])
+        )
+    pair_sim = 1.0 - min(_appearance_distance(slot, obs), 1.0)
+    role_sim = 1.0 - min(
+        abs(abs(ref_y) - abs(obs.contact_m[1])) / _FULL_ROLE_SCALE_M, 1.0
+    )
+    return (
+        _FULL_TEAM_WEIGHT * team_sim
+        + _FULL_PAIR_WEIGHT * pair_sim
+        + _FULL_ROLE_WEIGHT * role_sim
+    )
+
+
+def _best_pair_assignment(
+    pair_slots: Sequence[PlayerSlot],
+    side_indices: Sequence[int],
+    scores: Mapping[tuple[int, int], float],
+) -> tuple[float, dict[int, int]]:
+    """Best one-to-one assignment of one team's two slots onto one court side."""
+    if len(pair_slots) != 2 or len(side_indices) < 2:
+        return -1.0, {}
+    s0, s1 = pair_slots[0].slot_id, pair_slots[1].slot_id
+    best_total = -1.0
+    best_map: dict[int, int] = {}
+    for i in range(len(side_indices)):
+        for j in range(len(side_indices)):
+            if i == j:
+                continue
+            c0, c1 = side_indices[i], side_indices[j]
+            v0 = scores.get((s0, c0), 0.0)
+            v1 = scores.get((s1, c1), 0.0)
+            if v0 <= 0.0 or v1 <= 0.0:
+                continue
+            total = v0 + v1
+            if total > best_total:
+                best_total = total
+                best_map = {s0: c0, s1: c1}
+    return best_total, best_map
+
+
+def _best_team_paired_one_to_one(
+    lost: Sequence[PlayerSlot],
+    candidates: Sequence[TrackObservation],
+    scores: Mapping[tuple[int, int], float],
+) -> dict[int, int]:
+    """Assign 4 lost slots by keeping each team's pair on the same side of the net (§5.6-2)."""
+    ordered = sorted(
+        range(len(candidates)),
+        key=lambda idx: candidates[idx].contact_m[1] if candidates[idx].contact_m else 0.0,
+    )
+    mid = len(ordered) // 2
+    near_side = ordered[:mid]
+    far_side = ordered[mid:]
+    team_a = [s for s in lost if s.team == "A"]
+    team_b = [s for s in lost if s.team == "B"]
+    if len(team_a) != 2 or len(team_b) != 2:
+        return _best_one_to_one(lost, scores)
+
+    score_a_near, map_a_near = _best_pair_assignment(team_a, near_side, scores)
+    score_b_far, map_b_far = _best_pair_assignment(team_b, far_side, scores)
+    normal_total = (
+        score_a_near + score_b_far if score_a_near > 0.0 and score_b_far > 0.0 else -1.0
+    )
+
+    score_a_far, map_a_far = _best_pair_assignment(team_a, far_side, scores)
+    score_b_near, map_b_near = _best_pair_assignment(team_b, near_side, scores)
+    switched_total = (
+        score_a_far + score_b_near if score_a_far > 0.0 and score_b_near > 0.0 else -1.0
+    )
+
+    if normal_total < 0.0 and switched_total < 0.0:
+        return _best_one_to_one(lost, scores)
+    if normal_total >= switched_total:
+        return {**map_a_near, **map_b_far}
+    return {**map_a_far, **map_b_near}
 
 
 _BIG_COST = 1e6
