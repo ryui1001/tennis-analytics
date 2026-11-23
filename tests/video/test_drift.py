@@ -176,3 +176,41 @@ def test_explicit_anchor_time_is_used(monkeypatch: pytest.MonkeyPatch) -> None:
     drift.measure_drift_track(VIDEO, SHOT, anchor_t=0.5, step_s=0.5)
 
     assert calls["anchor_t"] == [0.5]
+
+
+def test_measure_drift_track_prepares_the_anchor_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The anchor's corners are detected once per track, not once per frame.
+
+    Real noise frames are used here (not the fake estimator) so the corner
+    detector actually runs: re-detecting on the unchanging anchor for every
+    grid frame is the cost this test pins down.
+    """
+    anchor = _noise((480, 640))
+    grid_frames = [
+        cv2.warpAffine(anchor, _similarity(0.0, 1.0, shift, 0.0)[:2], (640, 480))
+        for shift in (0.0, 2.0, -1.0, 1.0)
+    ]
+    corner_calls: list[tuple[int, int]] = []
+    real_goodFeaturesToTrack = cv2.goodFeaturesToTrack
+
+    def counting_goodFeaturesToTrack(img: np.ndarray, **kwargs: object) -> object:
+        corner_calls.append(img.shape[:2])
+        return real_goodFeaturesToTrack(img, **kwargs)
+
+    monkeypatch.setattr(drift.cv2, "goodFeaturesToTrack", counting_goodFeaturesToTrack)
+    monkeypatch.setattr(drift, "frame_at", lambda path, t_s: anchor)
+    monkeypatch.setattr(
+        drift,
+        "iter_frames_window",
+        lambda path, *, start_s, stop_s, step_s: enumerate(grid_frames),
+    )
+
+    samples = drift.measure_drift_track(VIDEO, SHOT, step_s=0.5)
+
+    assert len(samples) == len(grid_frames)
+    assert [sample.ok for sample in samples] == [True] * len(grid_frames)
+    assert len(corner_calls) == 1, (
+        f"goodFeaturesToTrack ran {len(corner_calls)} times for one anchor"
+    )

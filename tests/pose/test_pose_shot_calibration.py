@@ -500,6 +500,105 @@ def test_calibration_for_time_applies_a_written_drift_track(tmp_path: Path) -> N
     assert not np.allclose(corrected.H, plain.H)
 
 
+def test_calibration_for_time_does_not_reparse_the_cached_drift_track(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cached drift track is parsed from disk once per file version.
+
+    Every frame of a shot asks ``calibration_for_time``; re-reading and
+    re-parsing the (multi-megabyte) drift JSON per frame is exactly what
+    the cache must prevent - while a rewritten file must still be picked
+    up, or a re-measured track would be invisible.
+    """
+    video = tmp_path / "sample.mp4"
+    cache = tmp_path / "cache"
+    _seed_shot_cache(cache, video)
+    drift_path = cache / f"{video.stem}_shot_1.0_3.0_drift.json"
+    shot_calibration.save_drift_track(
+        [DriftSample(t_s=1.0, matrix=np.eye(3), ok=True),
+         DriftSample(t_s=3.0, matrix=_translate(10.0, -3.0), ok=True)],
+        drift_path, video="sample.mp4", anchor_t=2.0, step_s=0.3,
+    )
+    drift_reads = 0
+    real_read_text = Path.read_text
+
+    def counting_read_text(self: Path, *args: object, **kwargs: object) -> str:
+        nonlocal drift_reads
+        if Path(self) == drift_path:
+            drift_reads += 1
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counting_read_text)
+
+    first = shot_calibration.calibration_for_time(video, 2.0, cache_dir=cache)
+    assert first is not None
+    assert drift_reads >= 1
+    after_first = drift_reads
+    for _ in range(5):
+        again = shot_calibration.calibration_for_time(video, 2.0, cache_dir=cache)
+        assert again is not None
+        assert again.H == pytest.approx(first.H)
+    assert drift_reads == after_first, "the cached drift JSON was re-parsed"
+
+    monkeypatch.setattr(Path, "read_text", real_read_text)
+    shot_calibration.save_drift_track(
+        [DriftSample(t_s=1.0, matrix=_translate(20.0, 4.0), ok=True),
+         DriftSample(t_s=3.0, matrix=_translate(20.0, 4.0), ok=True)],
+        drift_path, video="sample.mp4", anchor_t=2.0, step_s=0.3,
+    )
+
+    updated = shot_calibration.calibration_for_time(video, 2.0, cache_dir=cache)
+    representative = load_calibration(cache / f"{video.stem}_shot_1.0_3.0.json")
+
+    assert updated is not None
+    assert updated.H == pytest.approx(_translate(20.0, 4.0) @ representative.H)
+
+
+def test_calibration_for_time_reads_cached_shots_and_calibration_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The shot list and the pooled calibration are read once per version too."""
+    video = tmp_path / "sample.mp4"
+    cache = tmp_path / "cache"
+    _seed_shot_cache(cache, video)
+    shots_path = cache / f"{video.stem}_shots_step0.5.json"
+    cal_path = cache / f"{video.stem}_shot_1.0_3.0.json"
+    reads = {shots_path.name: 0, cal_path.name: 0}
+    real_read_text = Path.read_text
+
+    def counting_read_text(self: Path, *args: object, **kwargs: object) -> str:
+        name = Path(self).name
+        if name in reads:
+            reads[name] += 1
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counting_read_text)
+
+    for _ in range(3):
+        plain = shot_calibration.calibration_for_time(
+            video, 2.0, cache_dir=cache, use_drift=False
+        )
+        assert plain is not None
+    assert reads == {shots_path.name: 1, cal_path.name: 1}
+
+    monkeypatch.setattr(Path, "read_text", real_read_text)
+    rewritten = Calibration(
+        H=np.diag([3.0, 3.0, 1.0]),
+        reproj_error_px=1.0,
+        inlier_lines=9,
+        support=0.98,
+        court_coverage=0.6,
+        confidence="high",
+        source_frames=[11],
+    )
+    save_calibration(rewritten, cal_path, video=video.name)
+
+    plain = shot_calibration.calibration_for_time(video, 2.0, cache_dir=cache, use_drift=False)
+
+    assert plain is not None
+    assert plain.H == pytest.approx(np.diag([3.0, 3.0, 1.0]))
+
+
 def test_calibration_for_time_falls_back_when_no_drift_is_trusted(tmp_path: Path) -> None:
     """An all-untrusted track yields the representative coordinates, not an error.
 

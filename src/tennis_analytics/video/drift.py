@@ -42,31 +42,41 @@ disagrees with both sides by more than this is a mis-tracking, not motion.
 
 
 
-def estimate_drift(anchor_frame: np.ndarray, frame: np.ndarray) -> np.ndarray:
-    """Estimate the camera motion from ``anchor_frame`` to ``frame``.
+def _prepare_anchor(anchor_frame: np.ndarray) -> tuple[np.ndarray, float, np.ndarray]:
+    """Downscale the anchor and detect its corners once for a whole track.
 
-    Returns the 3x3 partial affine that maps a point of the anchor image
-    onto the same scene point of ``frame``, in *input-frame* pixels.
-
-    Raises ``ValueError`` when the frames are unusable, carry too few
-    trackable or inlier points, disagree beyond ``MIN_INLIER_RATIO``, move
-    the image centre further than ``MAX_CENTER_DISPLACEMENT_PX`` (inside a
-    static shot such a jump is a mis-tracking, not the camera), or rotate
-    more than ``MAX_ROTATION_DEG``. It never guesses.
+    Returns ``(anchor_gray, factor, corners)`` for
+    :func:`_estimate_drift_from_prepared`. Raises ``ValueError`` when the
+    frame is unusable or carries too few trackable features.
     """
-    if anchor_frame.shape != frame.shape:
-        raise ValueError("frames must have the same shape")
     anchor, factor = to_working_gray(anchor_frame, "anchor_frame", DRIFT_TARGET_HEIGHT)
-    current, _ = to_working_gray(frame, "frame", DRIFT_TARGET_HEIGHT)
-
     corners = cv2.goodFeaturesToTrack(
         anchor, maxCorners=MAX_CORNERS, qualityLevel=0.01, minDistance=15
     )
     if corners is None or len(corners) < MIN_TRACKS:
         raise ValueError("not enough trackable features to estimate drift")
+    return anchor, factor, corners
+
+
+def _estimate_drift_from_prepared(
+    anchor_gray: np.ndarray,
+    factor: float,
+    corners: np.ndarray,
+    anchor_shape: tuple[int, ...],
+    frame: np.ndarray,
+) -> np.ndarray:
+    """Estimate the motion from a prepared anchor onto ``frame``.
+
+    Same contract as :func:`estimate_drift`; only the anchor-side resize
+    and corner detection are already done. ``anchor_shape`` is the input
+    anchor frame's shape, needed to judge displacement in input pixels.
+    """
+    if frame.shape != anchor_shape:
+        raise ValueError("frames must have the same shape")
+    current, _ = to_working_gray(frame, "frame", DRIFT_TARGET_HEIGHT)
 
     nxt, status, _ = cv2.calcOpticalFlowPyrLK(
-        anchor, current, corners, None, winSize=(21, 21), maxLevel=3
+        anchor_gray, current, corners, None, winSize=(21, 21), maxLevel=3
     )
     keep = status.reshape(-1) == 1
     prev_pts, curr_pts = corners[keep], nxt[keep]
@@ -89,11 +99,34 @@ def estimate_drift(anchor_frame: np.ndarray, frame: np.ndarray) -> np.ndarray:
         scale_to_working = np.array([[factor, 0.0, 0.0], [0.0, factor, 0.0], [0.0, 0.0, 1.0]])
         matrix = scale_to_input @ matrix @ scale_to_working
 
-    if _center_displacement(matrix, anchor_frame.shape) > MAX_CENTER_DISPLACEMENT_PX:
+    if _center_displacement(matrix, anchor_shape) > MAX_CENTER_DISPLACEMENT_PX:
         raise ValueError("estimated drift exceeds the trustable displacement")
     if abs(math.degrees(math.atan2(float(matrix[1, 0]), float(matrix[0, 0])))) > MAX_ROTATION_DEG:
         raise ValueError("estimated drift rotation exceeds the trustable range")
     return matrix.astype(float)
+
+
+def estimate_drift(anchor_frame: np.ndarray, frame: np.ndarray) -> np.ndarray:
+    """Estimate the camera motion from ``anchor_frame`` to ``frame``.
+
+    Returns the 3x3 partial affine that maps a point of the anchor image
+    onto the same scene point of ``frame``, in *input-frame* pixels.
+
+    Raises ``ValueError`` when the frames are unusable, carry too few
+    trackable or inlier points, disagree beyond ``MIN_INLIER_RATIO``, move
+    the image centre further than ``MAX_CENTER_DISPLACEMENT_PX`` (inside a
+    static shot such a jump is a mis-tracking, not the camera), or rotate
+    more than ``MAX_ROTATION_DEG``. It never guesses.
+    """
+    if anchor_frame.shape != frame.shape:
+        raise ValueError("frames must have the same shape")
+    anchor_gray, factor, corners = _prepare_anchor(anchor_frame)
+    return _estimate_drift_from_prepared(
+        anchor_gray, factor, corners, anchor_frame.shape, frame
+    )
+
+
+_DEFAULT_ESTIMATE_DRIFT = estimate_drift
 
 
 @dataclass(frozen=True, eq=False)
@@ -149,6 +182,17 @@ def measure_drift_track(
 
     anchor_time = (shot.start_s + shot.end_s) / 2.0 if anchor_t is None else anchor_t
     anchor_frame = frame_at(Path(video_path), float(anchor_time))
+    use_custom_estimator = estimate_drift is not _DEFAULT_ESTIMATE_DRIFT
+    # The anchor never changes across the track, so its resize and corner
+    # detection run once here instead of once per grid frame. An anchor the
+    # estimator refuses makes every grid point a failed sample, exactly as
+    # the per-frame refusal did before.
+    prepared: tuple[np.ndarray, float, np.ndarray] | None = None
+    if not use_custom_estimator:
+        try:
+            prepared = _prepare_anchor(anchor_frame)
+        except ValueError:
+            prepared = None
 
     samples: list[DriftSample] = []
     displacements: list[float | None] = []
@@ -156,7 +200,15 @@ def measure_drift_track(
         Path(video_path), start_s=shot.start_s, stop_s=shot.end_s, step_s=step_s
     ):
         try:
-            matrix = estimate_drift(anchor_frame, frame)
+            if use_custom_estimator:
+                matrix = estimate_drift(anchor_frame, frame)
+            else:
+                if prepared is None:
+                    raise ValueError("anchor frame carries no trackable features")
+                anchor_gray, factor, corners = prepared
+                matrix = _estimate_drift_from_prepared(
+                    anchor_gray, factor, corners, anchor_frame.shape, frame
+                )
         except ValueError:
             samples.append(DriftSample(t_s=timestamp, matrix=np.eye(3), ok=False))
             displacements.append(None)

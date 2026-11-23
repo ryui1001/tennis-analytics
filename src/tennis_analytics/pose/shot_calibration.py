@@ -13,9 +13,10 @@ pixels were shot with instead of the interval's average.
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, replace
 from pathlib import Path
+from typing import TypeVar, cast
 
 import cv2
 import numpy as np
@@ -40,6 +41,81 @@ A longer gap means the camera went somewhere the track never measured;
 falling back to the uncorrected shot matrix states that honestly instead
 of extrapolating a pose.
 """
+
+_T = TypeVar("_T")
+
+_CacheKey = tuple[Path, int, int]
+"""A file's content identity: resolved path, mtime_ns and size."""
+
+_file_cache: dict[_CacheKey, object] = {}
+"""Parsed cache artifacts, re-read from disk only when a file's version
+changes. Writers below invalidate (or refresh) their own path, so even a
+same-size rewrite within one clock tick cannot serve a stale entry."""
+
+
+def _file_version(path: Path) -> _CacheKey | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return (Path(path).resolve(), stat.st_mtime_ns, stat.st_size)
+
+
+def _invalidate(path: Path) -> None:
+    resolved = Path(path).resolve()
+    for key in [key for key in _file_cache if key[0] == resolved]:
+        del _file_cache[key]
+
+
+def _cached_value(path: Path, parse: Callable[[Path], _T]) -> _T | None:
+    """Parse ``path`` at most once per file version; ``None`` when unreadable."""
+    version = _file_version(path)
+    if version is None:
+        return None
+    try:
+        return cast(_T, _file_cache[version])
+    except KeyError:
+        pass
+    value = parse(path)
+    _file_cache[version] = value
+    return value
+
+
+_trusted_cache: dict[int, tuple[np.ndarray, np.ndarray, object]] = {}
+"""Sorted trusted (times, matrices) keyed by ``id(samples)`` for ``drift_at``.
+
+Each entry keeps its samples object alive, so a cached id can never be
+reused by a different sequence underneath the entry.
+"""
+
+_TRUSTED_CACHE_MAX = 32
+
+
+def _sorted_trusted(
+    samples: Sequence[DriftSample],
+) -> tuple[np.ndarray, np.ndarray]:
+    trusted = sorted((sample for sample in samples if sample.ok), key=lambda s: s.t_s)
+    times = np.array([sample.t_s for sample in trusted], dtype=float)
+    if trusted:
+        matrices = np.stack([np.asarray(sample.matrix, dtype=float) for sample in trusted])
+    else:
+        matrices = np.empty((0, 3, 3))
+    return times, matrices
+
+
+def _register_trusted(samples: object, times: np.ndarray, matrices: np.ndarray) -> None:
+    if len(_trusted_cache) >= _TRUSTED_CACHE_MAX:
+        _trusted_cache.clear()
+    _trusted_cache[id(samples)] = (times, matrices, samples)
+
+
+def _trusted_arrays(samples: Sequence[DriftSample]) -> tuple[np.ndarray, np.ndarray]:
+    entry = _trusted_cache.get(id(samples))
+    if entry is not None and entry[2] is samples:
+        return entry[0], entry[1]
+    times, matrices = _sorted_trusted(samples)
+    _register_trusted(samples, times, matrices)
+    return times, matrices
 
 
 def shot_at(
@@ -84,10 +160,16 @@ def cached_shot_calibration(
     cache_dir = Path(cache_dir)
     path = cache_dir / f"{_shot_cache_stem(video, shot)}.json"
     if path.is_file():
-        return load_calibration(path)
+        cached = _cached_value(path, load_calibration)
+        if cached is not None:
+            return cached
     cal = calibrate_shot(video, shot, num_samples=num_samples)
     cache_dir.mkdir(parents=True, exist_ok=True)
     save_calibration(cal, path, video=video.name)
+    _invalidate(path)
+    version = _file_version(path)
+    if version is not None:
+        _file_cache[version] = cal
     return cal
 
 
@@ -114,6 +196,7 @@ def save_drift_track(
         ],
     }
     Path(path).write_text(json.dumps(payload, indent=2) + "\n")
+    _invalidate(path)
 
 
 def load_drift_track(path: Path) -> list[DriftSample]:
@@ -145,6 +228,29 @@ def drift_track_metadata(path: Path) -> dict:
     }
 
 
+def _parse_drift_entry(
+    path: Path,
+) -> tuple[float, tuple[DriftSample, ...], np.ndarray, np.ndarray]:
+    """One JSON parse yielding ``(step_s, samples, trusted times, trusted matrices)``.
+
+    ``drift_track_metadata`` and ``load_drift_track`` used to parse the same
+    (multi-megabyte) file twice per frame; this parses it once and keeps the
+    sorted trusted arrays ``drift_at`` needs ready.
+    """
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    step_s = float(payload["step_s"])
+    samples = tuple(
+        DriftSample(
+            t_s=float(sample["t"]),
+            matrix=np.asarray(sample["matrix"], dtype=float),
+            ok=bool(sample["ok"]),
+        )
+        for sample in payload["samples"]
+    )
+    times, matrices = _sorted_trusted(samples)
+    return step_s, samples, times, matrices
+
+
 def cached_shot_drift(
     video: Path,
     shot: Shot,
@@ -163,12 +269,22 @@ def cached_shot_drift(
     requested ``step_s`` differs, which needs a different pass and is done.
     On a miss the anchor is ``anchor_t`` when given, else the frame best
     matching ``cal`` (``pick_drift_anchor``), else the midpoint.
+
+    A cached file is parsed once per version: the returned list is fresh
+    per call, but its samples and the trusted interpolation arrays are the
+    cached ones, so a frame lookup touches neither disk nor JSON.
     """
     video = Path(video)
     cache_dir = Path(cache_dir)
     path = shot_drift_path(video, shot, cache_dir)
-    if path.is_file() and drift_track_metadata(path)["step_s"] == step_s:
-        return load_drift_track(path)
+    if path.is_file():
+        cached = _cached_value(path, _parse_drift_entry)
+        if cached is not None:
+            cached_step, samples, times, matrices = cached
+            if cached_step == step_s:
+                result = list(samples)
+                _register_trusted(result, times, matrices)
+                return result
     if anchor_t is None:
         anchor_time = (
             pick_drift_anchor(video, shot, cal) if cal is not None
@@ -179,6 +295,10 @@ def cached_shot_drift(
     samples = measure_drift_track(video, shot, anchor_t=anchor_time, step_s=step_s)
     cache_dir.mkdir(parents=True, exist_ok=True)
     save_drift_track(samples, path, video=video.name, anchor_t=anchor_time, step_s=step_s)
+    version = _file_version(path)
+    if version is not None:
+        times, matrices = _sorted_trusted(samples)
+        _file_cache[version] = (step_s, tuple(samples), times, matrices)
     return samples
 
 
@@ -282,25 +402,26 @@ def drift_at(samples: list[DriftSample] | tuple[DriftSample, ...], t_s: float) -
     not a guess - when ``t_s`` lies outside the trusted span, when the
     bracketing trusted pair is further apart than ``MAX_GAP_S``, or when no
     sample is trusted.
+
+    The sorted trusted times and matrices are cached per ``samples``
+    object, so repeated lookups into the same track - one per frame -
+    binary-search precomputed arrays instead of re-sorting and scanning.
     """
-    trusted = sorted((sample for sample in samples if sample.ok), key=lambda s: s.t_s)
-    if not trusted:
+    times, matrices = _trusted_arrays(samples)
+    if times.size == 0:
         return None
-    times = [sample.t_s for sample in trusted]
     if t_s < times[0] - 1e-9 or t_s > times[-1] + 1e-9:
         return None
-    upper = min((index for index, time in enumerate(times) if time >= t_s - 1e-9), default=None)
-    if upper is None:
-        upper = len(times) - 1
-    lower = max((index for index, time in enumerate(times) if time <= t_s + 1e-9), default=0)
+    upper = int(np.searchsorted(times, t_s - 1e-9, side="left"))
+    if upper >= times.size:
+        upper = times.size - 1
+    lower = max(int(np.searchsorted(times, t_s + 1e-9, side="right")) - 1, 0)
     if lower == upper:
-        return np.asarray(trusted[lower].matrix, dtype=float).copy()
+        return matrices[lower].copy()
     if times[upper] - times[lower] > MAX_GAP_S:
         return None
     weight = (t_s - times[lower]) / (times[upper] - times[lower])
-    first = np.asarray(trusted[lower].matrix, dtype=float)
-    second = np.asarray(trusted[upper].matrix, dtype=float)
-    return (1.0 - weight) * first + weight * second
+    return (1.0 - weight) * matrices[lower] + weight * matrices[upper]
 
 
 def corrected_calibration(
@@ -342,16 +463,28 @@ def corrected_calibration(
     return replace(cal, H=matrix @ cal.H, keypoints=keypoints)
 
 
+def _parse_shot_list(path: Path) -> list[Shot]:
+    return [Shot(**entry) for entry in json.loads(path.read_text(encoding="utf-8"))]
+
+
 def scan_shots(video: Path, step_s: float, cache_dir: Path | None) -> list[Shot]:
-    """Return the static shots of ``video``, cached as a JSON list under ``cache_dir``."""
+    """Return the static shots of ``video``, cached as a JSON list under ``cache_dir``.
+
+    A cached file is parsed once per version; each call gets its own list.
+    """
     if cache_dir is None:
         return detect_static_shots(video, sample_interval_s=step_s)
     cache_dir = Path(cache_dir)
     path = cache_dir / f"{video.stem}_shots_step{step_s:g}.json"
     if path.is_file():
-        return [Shot(**entry) for entry in json.loads(path.read_text(encoding="utf-8"))]
+        cached = _cached_value(path, _parse_shot_list)
+        if cached is not None:
+            return list(cached)
     shots = detect_static_shots(video, sample_interval_s=step_s)
     cache_dir.mkdir(parents=True, exist_ok=True)
     payload = [asdict(shot) for shot in shots]
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    version = _file_version(path)
+    if version is not None:
+        _file_cache[version] = list(shots)
     return shots
