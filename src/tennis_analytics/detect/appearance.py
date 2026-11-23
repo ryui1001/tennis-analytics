@@ -46,19 +46,42 @@ class AppearanceFeatures:
 
 @dataclass(frozen=True)
 class AppearanceContext:
-    """Precomputed per-frame appearance caches (HSV and court exclusion mask)."""
+    """Precomputed per-frame appearance caches (HSV, court and line masks, surface colour).
+
+    The full-frame exclusion mask is deliberately *not* materialised: a
+    frame-wide ``_hsv_distance`` costs 44 ms at 1080p and 176 ms at 4K for what
+    ``extract_appearance`` only ever reads inside a bbox, so the court-colour
+    test runs on each bbox crop instead. ``exclude`` stays available for a
+    caller that genuinely wants the whole mask, computed on demand.
+    """
 
     hsv: np.ndarray
-    exclude: np.ndarray
+    court_u8: np.ndarray
+    line_u8: np.ndarray
+    surface_hsv: tuple[float, float, float] | None
+
+    @property
+    def exclude(self) -> np.ndarray:
+        """Full-frame exclusion mask, assembled from the stored parts."""
+        return _exclusion_from_parts(
+            self.hsv, self.court_u8, self.line_u8, self.surface_hsv
+        )
 
 
 def prepare_appearance_context(
     frame_bgr: np.ndarray, cal: Calibration
 ) -> AppearanceContext:
-    """Precompute the frame-wide HSV and exclusion mask once per frame."""
+    """Precompute the frame-wide HSV, court/line masks and surface colour once."""
     hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
-    exclude = _exclusion_mask(cal, frame_bgr.shape, hsv)
-    return AppearanceContext(hsv=hsv, exclude=exclude)
+    court_u8, line_u8 = _court_and_line_masks_u8(cal, frame_bgr.shape)
+    surface = (
+        _court_surface_colour_u8(hsv, court_u8, line_u8)
+        if court_u8.any()
+        else None
+    )
+    return AppearanceContext(
+        hsv=hsv, court_u8=court_u8, line_u8=line_u8, surface_hsv=surface
+    )
 
 
 def extract_appearance(
@@ -89,13 +112,18 @@ def extract_appearance(
 
     if context is None:
         context = prepare_appearance_context(frame_bgr, cal)
-    hsv = context.hsv
-    exclude = context.exclude
+    hsv_crop = context.hsv[yi0:yi1, xi0:xi1]
+    court_crop = context.court_u8[yi0:yi1, xi0:xi1] > 0
+    exclude_crop = context.line_u8[yi0:yi1, xi0:xi1] > 0
+    if context.surface_hsv is not None and court_crop.any():
+        near_court = _hsv_distance(hsv_crop, context.surface_hsv) <= COURT_COLOUR_MAX_DIST
+        exclude_crop = exclude_crop | (court_crop & near_court)
 
     bbox_area = float((xi1 - xi0) * (yi1 - yi0))
-    shirt = _band_median(hsv, exclude, (xi0, yi0, xi1, yi1), SHIRT_BAND, bbox_area)
-    short = _band_median(hsv, exclude, (xi0, yi0, xi1, yi1), SHORT_BAND, bbox_area)
-    shoe = _band_median(hsv, exclude, (xi0, yi0, xi1, yi1), SHOE_BAND, bbox_area)
+    crop_bbox = (0, 0, xi1 - xi0, yi1 - yi0)
+    shirt = _band_median(hsv_crop, exclude_crop, crop_bbox, SHIRT_BAND, bbox_area)
+    short = _band_median(hsv_crop, exclude_crop, crop_bbox, SHORT_BAND, bbox_area)
+    shoe = _band_median(hsv_crop, exclude_crop, crop_bbox, SHOE_BAND, bbox_area)
     return AppearanceFeatures(height_m, width_m, shirt, short, shoe)
 
 
@@ -126,6 +154,22 @@ def _metres_distance(
     return float(np.linalg.norm(metres[1] - metres[0]))
 
 
+def _uint8_hist_median_3ch(
+    hsv_roi: np.ndarray, mask_u8: np.ndarray, n: int
+) -> tuple[float, float, float]:
+    """Exact channel-wise median of ``hsv_roi`` where ``mask_u8`` is non-zero."""
+    medians: list[float] = []
+    idx1 = (n - 1) // 2 + 1
+    idx2 = n // 2 + 1
+    for channel in range(3):
+        hist = cv2.calcHist([hsv_roi], [channel], mask_u8, [256], [0, 256]).ravel()
+        cdf = np.cumsum(hist.astype(np.int64))
+        v1 = int(np.searchsorted(cdf, idx1))
+        v2 = int(np.searchsorted(cdf, idx2))
+        medians.append((v1 + v2) / 2.0)
+    return (medians[0], medians[1], medians[2])
+
+
 def _band_median(
     hsv: np.ndarray,
     exclude: np.ndarray,
@@ -141,23 +185,33 @@ def _band_median(
     if bottom <= top:
         return None
     region = slice(top, bottom), slice(xi0, xi1)
-    kept = ~exclude[region]
-    if kept.sum() / bbox_area < MIN_BAND_AREA_RATIO:
+    kept_u8 = (~exclude[region]).astype(np.uint8)
+    n = int(cv2.countNonZero(kept_u8))
+    if n / bbox_area < MIN_BAND_AREA_RATIO:
         return None
-    pixels = hsv[region][kept]
-    h, s, v = np.median(pixels.astype(np.float64), axis=0)
-    return (float(h), float(s), float(v))
+    return _uint8_hist_median_3ch(hsv[region], kept_u8, n)
 
 
 def _exclusion_mask(cal: Calibration, shape: tuple[int, ...], hsv: np.ndarray) -> np.ndarray:
     """Pixels that are court surface, a painted line, or off the calibrated court."""
-    court_region, line_mask = _court_and_line_masks(cal, shape)
-    exclude = line_mask
-    if court_region.any():
-        surface = _court_surface_colour(hsv, court_region, line_mask)
-        if surface is not None:
-            near_court = _hsv_distance(hsv, surface) <= COURT_COLOUR_MAX_DIST
-            exclude = exclude | (court_region & near_court)
+    court_u8, line_u8 = _court_and_line_masks_u8(cal, shape)
+    surface = (
+        _court_surface_colour_u8(hsv, court_u8, line_u8) if court_u8.any() else None
+    )
+    return _exclusion_from_parts(hsv, court_u8, line_u8, surface)
+
+
+def _exclusion_from_parts(
+    hsv: np.ndarray,
+    court_u8: np.ndarray,
+    line_u8: np.ndarray,
+    surface: tuple[float, float, float] | None,
+) -> np.ndarray:
+    """Full-frame exclusion from precomputed masks and the surface colour."""
+    exclude = line_u8 > 0
+    if surface is not None and court_u8.any():
+        near_court = _hsv_distance(hsv, surface) <= COURT_COLOUR_MAX_DIST
+        exclude = exclude | ((court_u8 > 0) & near_court)
     return exclude
 
 
@@ -165,13 +219,28 @@ def _court_and_line_masks(
     cal: Calibration, shape: tuple[int, ...]
 ) -> tuple[np.ndarray, np.ndarray]:
     """Boolean masks for the projected court quadrilateral and its painted lines."""
+    court_u8, line_u8 = _court_and_line_masks_u8(cal, shape)
+    return court_u8 > 0, line_u8 > 0
+
+
+def _court_and_line_masks_u8(
+    cal: Calibration, shape: tuple[int, ...]
+) -> tuple[np.ndarray, np.ndarray]:
+    """uint8 (0 or 255) masks for the court quadrilateral and its painted lines.
+
+    The dilation runs only on the padded bounding box of the drawn endpoints:
+    every painted pixel lies within ``thickness`` of an endpoint and the kernel
+    grows it by ``radius``, so a crop padded by both (plus two) keeps a zero
+    border identical to the full frame's and dilates to bit-identical output
+    without touching the blank rest of the frame.
+    """
     height, width = shape[0], shape[1]
-    court_region = np.zeros((height, width), dtype=bool)
-    line_mask = np.zeros((height, width), dtype=bool)
+    court_u8 = np.zeros((height, width), dtype=np.uint8)
+    line_u8 = np.zeros((height, width), dtype=np.uint8)
     try:
         polygon = to_image_pixels(cal, COURT_CORNERS_M)
         if np.all(np.isfinite(polygon)):
-            cv2.fillConvexPoly(court_region, np.round(polygon).astype(np.int32), True)
+            cv2.fillConvexPoly(court_u8, np.round(polygon).astype(np.int32), 255)
 
         endpoints = []
         for line in court_markings():
@@ -187,21 +256,44 @@ def _court_and_line_masks(
                 cv2.line(layer, p0, p1, 255, thickness)
             radius = max(2, round(width * 0.004))
             kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
-            line_mask = cv2.dilate(layer, kernel) > 0
+            xs = np.concatenate([ends[:, 0] for ends in endpoints])
+            ys = np.concatenate([ends[:, 1] for ends in endpoints])
+            pad = thickness + radius + 2
+            bx0 = max(0, int(np.floor(xs.min())) - pad)
+            bx1 = min(width, int(np.ceil(xs.max())) + pad + 1)
+            by0 = max(0, int(np.floor(ys.min())) - pad)
+            by1 = min(height, int(np.ceil(ys.max())) + pad + 1)
+            if bx1 > bx0 and by1 > by0:
+                line_u8[by0:by1, bx0:bx1] = cv2.dilate(layer[by0:by1, bx0:bx1], kernel)
     except (ValueError, cv2.error):
         pass
-    return court_region, line_mask
+    return court_u8, line_u8
+
+
+def _court_surface_colour_u8(
+    hsv: np.ndarray, court_u8: np.ndarray, line_u8: np.ndarray
+) -> tuple[float, float, float] | None:
+    """Median HSV of the court surface from uint8 (0/255) court and line masks."""
+    x, y, w, h = cv2.boundingRect(court_u8)
+    if w == 0 or h == 0:
+        return None
+    roi_court = court_u8[y : y + h, x : x + w]
+    roi_line = line_u8[y : y + h, x : x + w]
+    roi_mask = cv2.bitwise_and(roi_court, cv2.bitwise_not(roi_line))
+    n = int(cv2.countNonZero(roi_mask))
+    if n == 0:
+        return None
+    roi_hsv = hsv[y : y + h, x : x + w]
+    return _uint8_hist_median_3ch(roi_hsv, roi_mask, n)
 
 
 def _court_surface_colour(
     hsv: np.ndarray, court_region: np.ndarray, line_mask: np.ndarray
 ) -> tuple[float, float, float] | None:
     """Median HSV of the court surface, excluding its own painted lines."""
-    sample = court_region & ~line_mask
-    if not sample.any():
-        return None
-    h, s, v = np.median(hsv[sample].astype(np.float64), axis=0)
-    return (float(h), float(s), float(v))
+    court_u8 = np.where(court_region, np.uint8(255), np.uint8(0))
+    line_u8 = np.where(line_mask, np.uint8(255), np.uint8(0))
+    return _court_surface_colour_u8(hsv, court_u8, line_u8)
 
 
 def _hsv_distance(hsv: np.ndarray, target: tuple[float, float, float]) -> np.ndarray:

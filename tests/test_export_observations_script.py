@@ -7,6 +7,7 @@ thinned-grid frame from ``S3_STUB_PLAN``, so the runs are deterministic and
 never touch a GPU or the real shot scanner.
 """
 
+import importlib.util
 import json
 import os
 import subprocess
@@ -128,6 +129,7 @@ def _run(
     plan: list,
     *extra: str,
     backend: str = "s3_stub",
+    module: str = STUB_MODULE,
 ) -> subprocess.CompletedProcess:
     env = {
         **os.environ,
@@ -144,7 +146,7 @@ def _run(
         "--backend",
         backend,
         "--backend-module",
-        STUB_MODULE,
+        module,
         "--out",
         str(out),
         "--cache-dir",
@@ -349,3 +351,67 @@ def test_missing_video_is_refused(tmp_path: Path) -> None:
     proc = _run(tmp_path / "missing.mp4", tmp_path / "out", tmp_path / "cache", [])
     assert proc.returncode != 0
     assert "cannot open video" in proc.stdout + proc.stderr
+
+
+def test_backend_with_detect_batch_produces_the_same_cache(tmp_path: Path) -> None:
+    """A detect_batch backend must yield the byte-identical observation cache.
+
+    The batch stub has no ``detect`` at all, so this fails loudly if the
+    export still calls it, and the CSV comparison pins the (timestamp,
+    det_index) row order across the 8-frame batches.
+    """
+    video = _prepare(tmp_path)
+    plan = _two_person_plan()
+    out_seq = tmp_path / "out-seq"
+    out_batch = tmp_path / "out-batch"
+    seq = _run(video, out_seq, tmp_path / "cache", plan)
+    assert seq.returncode == 0, seq.stderr
+    batch = _run(
+        video,
+        out_batch,
+        tmp_path / "cache",
+        plan,
+        backend="s3_batch_stub",
+        module="fixtures.s3_batch_stub_backend",
+    )
+    assert batch.returncode == 0, batch.stderr
+    assert (
+        (out_batch / video.stem / "observations.csv").read_text(encoding="utf-8")
+        == (out_seq / video.stem / "observations.csv").read_text(encoding="utf-8")
+    )
+    report = _report(out_batch / video.stem)
+    assert report["frames_kept"] == GRID_FRAMES
+    assert report["detections"] == 2 * GRID_FRAMES
+
+
+def _load_export_module():
+    spec = importlib.util.spec_from_file_location("export_observations", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_prefetch_frames_preserves_the_pairs_in_order() -> None:
+    """The prefetch thread must hand over every pair, unchanged and in order."""
+    module = _load_export_module()
+    pairs = [(i / 10.0, np.full((4, 6, 3), i % 256, np.uint8)) for i in range(40)]
+
+    got = list(module._prefetch_frames(iter(pairs)))
+
+    assert len(got) == len(pairs)
+    for (t_got, frame_got), (t_want, frame_want) in zip(got, pairs, strict=True):
+        assert t_got == t_want
+        assert np.array_equal(frame_got, frame_want)
+
+
+def test_prefetch_frames_reraises_source_errors() -> None:
+    """A decode failure in the producer thread must reach the consumer."""
+    module = _load_export_module()
+
+    def broken():
+        yield 0.0, np.zeros((2, 2, 3), np.uint8)
+        raise ValueError("decode failed")
+
+    with pytest.raises(ValueError, match="decode failed"):
+        list(module._prefetch_frames(broken()))

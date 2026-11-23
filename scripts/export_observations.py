@@ -15,9 +15,10 @@ Per kept detection one CSV row: the S2 ``detections.csv`` columns through
 ``contact_conf``, the shot start second, then the court-projected physique and
 the three HSV band medians from ``extract_appearance``. An observation without
 a ground-contact pixel keeps its row with empty ``contact_u/v`` and ``x_m/y_m``
-so the cache says "no contact" rather than losing the observation. Batch
-inference is the backend's own business (the yolo_pose pose stage already
-batches its crops); no second batching mechanism is added here.
+so the cache says "no contact" rather than losing the observation. Frame
+decoding runs ahead in a daemon thread so the GPU never waits on the next
+read, and a backend that exposes ``detect_batch`` receives the kept frames
+in batches of eight; a backend without it is called per frame as before.
 
 Writes ``observations.csv`` and ``export_report.json`` under
 ``<out>/<video stem>/``.
@@ -26,15 +27,26 @@ Writes ``observations.csv`` and ``export_report.json`` under
 import argparse
 import importlib
 import json
+import queue
+import threading
+from collections.abc import Iterator
 from pathlib import Path
 
+import numpy as np
+
+from tennis_analytics.court.calibration import Calibration
 from tennis_analytics.detect.appearance import (
     extract_appearance,
     prepare_appearance_context,
 )
-from tennis_analytics.detect.base import get_backend, with_court_position
+from tennis_analytics.detect.base import (
+    PersonObservation,
+    get_backend,
+    with_court_position,
+)
 from tennis_analytics.io.video import iter_frames_window, probe
 from tennis_analytics.pose.shot_calibration import calibration_for_time, shot_at
+from tennis_analytics.video.shots import Shot
 
 CSV_HEADER = (
     "t,det_index,shot,x0,y0,x1,y1,contact_u,contact_v,x_m,y_m,confidence,contact_conf,"
@@ -49,6 +61,10 @@ DEFAULT_TARGET_HZ = 15.0
 # reader can tell which grid produced the corrected matrices.
 DRIFT_STEP_S = 0.3
 
+# Frames decoded ahead of inference, and kept frames per ``detect_batch`` call.
+PREFETCH_QUEUE_SIZE = 16
+BATCH_FRAMES = 8
+
 
 def _fmt(value: float | None) -> str:
     if value is None:
@@ -56,6 +72,62 @@ def _fmt(value: float | None) -> str:
     if isinstance(value, int):
         return str(value)
     return f"{float(value):.3f}"
+
+
+def _prefetch_frames(
+    source: Iterator[tuple[float, np.ndarray]], *, maxsize: int = PREFETCH_QUEUE_SIZE
+) -> Iterator[tuple[float, np.ndarray]]:
+    """Yield the same ``(timestamp, frame)`` pairs as ``source``, one step ahead.
+
+    Decoding runs in a daemon thread into a bounded queue, so the next frames
+    are already in memory while the GPU works on the current one. An error
+    from the source is re-raised to the consumer at its position. Closing the
+    generator (or letting it die) sets the stop flag: a producer left blocked
+    on a full queue at interpreter shutdown aborts the process.
+    """
+    box: queue.Queue[object] = queue.Queue(maxsize=maxsize)
+    stop = threading.Event()
+    end = object()
+
+    def offer(item: object) -> bool:
+        """Put ``item`` unless the consumer has gone; False means abandon."""
+        while not stop.is_set():
+            try:
+                box.put(item, timeout=0.05)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def pump() -> None:
+        try:
+            for item in source:
+                if not offer(item):
+                    return
+        except Exception as error:  # noqa: BLE001 - re-raised in the consumer, its real user
+            offer(error)
+            return
+        finally:
+            close = getattr(source, "close", None)
+            if callable(close):
+                close()
+        offer(end)
+
+    thread = threading.Thread(target=pump, daemon=True)
+    thread.start()
+    try:
+        while True:
+            item = box.get()
+            if item is end:
+                return
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+    finally:
+        stop.set()
+        # A daemon thread still inside OpenCV decoding when the interpreter
+        # finalises aborts the process; wait for it to notice the stop flag.
+        thread.join(timeout=5.0)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -117,24 +189,16 @@ def main(argv: list[str] | None = None) -> int:
     rows: list[str] = []
     frames_scanned = frames_kept = detections = no_contact = skipped = 0
     appearance_none = {"height_m": 0, "width_m": 0, "shirt": 0, "short": 0, "shoe": 0}
-    for timestamp, frame in iter_frames_window(
-        video, start_s=0.0, stop_s=info.duration_s, step_s=stride / info.fps
-    ):
-        if args.limit_frames and frames_scanned >= args.limit_frames:
-            break
-        frames_scanned += 1
-        cal = calibration_for_time(
-            video, timestamp, cache_dir=args.cache_dir, use_drift=True, step_s=DRIFT_STEP_S
-        )
-        if cal is None or cal.confidence != "high":
-            skipped += 1
-            continue
-        shot = shot_at(video, timestamp, cache_dir=args.cache_dir)
-        if shot is None:  # unreachable: a calibration implies its shot
-            skipped += 1
-            continue
-        frames_kept += 1
-        observations = [with_court_position(obs, cal) for obs in backend.detect(frame)]
+
+    def measure_frame(
+        timestamp: float,
+        frame: np.ndarray,
+        cal: Calibration,
+        shot: Shot,
+        observations: list[PersonObservation],
+    ) -> None:
+        """Append one kept frame's detection rows, in ``det_index`` order."""
+        nonlocal detections, no_contact
         context = prepare_appearance_context(frame, cal) if observations else None
         for det_index, obs in enumerate(observations):
             detections += 1
@@ -175,6 +239,66 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 )
             )
+
+    batched = hasattr(backend, "detect_batch")
+    pending: list[tuple[float, np.ndarray, Calibration, Shot]] = []
+
+    def flush_batch() -> None:
+        """Run the kept frames collected so far through ``detect_batch``."""
+        if not pending:
+            return
+        batch_frames = [item[1] for item in pending]
+        batch_cals = [item[2] for item in pending]
+        rows_per_frame = backend.detect_batch(batch_frames, batch_cals)
+        for (timestamp, frame, cal, shot), frame_observations in zip(
+            pending, rows_per_frame, strict=True
+        ):
+            measure_frame(
+                timestamp,
+                frame,
+                cal,
+                shot,
+                [with_court_position(obs, cal) for obs in frame_observations],
+            )
+        pending.clear()
+
+    frames = _prefetch_frames(
+        iter_frames_window(
+            video, start_s=0.0, stop_s=info.duration_s, step_s=stride / info.fps
+        )
+    )
+    try:
+        for timestamp, frame in frames:
+            if args.limit_frames and frames_scanned >= args.limit_frames:
+                break
+            frames_scanned += 1
+            cal = calibration_for_time(
+                video, timestamp, cache_dir=args.cache_dir, use_drift=True,
+                step_s=DRIFT_STEP_S,
+            )
+            if cal is None or cal.confidence != "high":
+                skipped += 1
+                continue
+            shot = shot_at(video, timestamp, cache_dir=args.cache_dir)
+            if shot is None:  # unreachable: a calibration implies its shot
+                skipped += 1
+                continue
+            frames_kept += 1
+            if batched:
+                pending.append((timestamp, frame, cal, shot))
+                if len(pending) >= BATCH_FRAMES:
+                    flush_batch()
+            else:
+                measure_frame(
+                    timestamp,
+                    frame,
+                    cal,
+                    shot,
+                    [with_court_position(obs, cal) for obs in backend.detect(frame)],
+                )
+    finally:
+        frames.close()
+    flush_batch()
 
     (result_dir / "observations.csv").write_text(
         "\n".join([CSV_HEADER, *rows]) + "\n", encoding="utf-8"

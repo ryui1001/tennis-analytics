@@ -17,6 +17,7 @@ from tennis_analytics.court.calibration import Calibration
 from tennis_analytics.court.geometry import COURT_CORNERS_M, court_markings
 from tennis_analytics.court.homography import quadrilateral_homography
 from tennis_analytics.court.project import to_court_meters, to_image_pixels
+from tennis_analytics.detect import appearance
 from tennis_analytics.detect.appearance import (
     MIN_BAND_AREA_RATIO,
     SHIRT_BAND,
@@ -343,3 +344,193 @@ def test_extract_with_precomputed_context_matches_default() -> None:
     cached = extract_appearance(frame, obs, cal, context=context)
 
     assert cached == direct
+
+
+def _clipped_crop(
+    bbox: tuple[float, float, float, float],
+) -> tuple[int, int, int, int]:
+    """The integer crop ``extract_appearance`` takes for ``bbox``, recomputed."""
+    x0, y0, x1, y1 = (float(v) for v in bbox)
+    xi0 = max(0, int(np.floor(min(x0, x1))))
+    xi1 = min(FRAME_W, int(np.ceil(max(x0, x1))))
+    yi0 = max(0, int(np.floor(min(y0, y1))))
+    yi1 = min(FRAME_H, int(np.ceil(max(y0, y1))))
+    return xi0, yi0, xi1, yi1
+
+
+def _reference_band(
+    hsv: np.ndarray,
+    exclude: np.ndarray,
+    bbox: tuple[int, int, int, int],
+    band: tuple[float, float],
+    bbox_area: float,
+) -> tuple[float, float, float] | None:
+    """The pre-optimisation band median: full-frame exclusion, float64 np.median."""
+    xi0, yi0, xi1, yi1 = bbox
+    span = yi1 - yi0
+    top = yi0 + round(band[0] * span)
+    bottom = yi0 + round(band[1] * span)
+    if bottom <= top:
+        return None
+    region = slice(top, bottom), slice(xi0, xi1)
+    kept = ~exclude[region]
+    if kept.sum() / bbox_area < MIN_BAND_AREA_RATIO:
+        return None
+    pixels = hsv[region][kept]
+    h, s, v = np.median(pixels.astype(np.float64), axis=0)
+    return (float(h), float(s), float(v))
+
+
+def _reference_features(
+    frame: np.ndarray, bbox: tuple[float, float, float, float], cal: Calibration
+) -> tuple[float | None, float | None, tuple | None, tuple | None, tuple | None]:
+    """The whole pre-optimisation pipeline, kept here so the crop-local rewrite
+    is pinned to it value-for-value, not approximately."""
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    exclude = appearance._exclusion_mask(cal, frame.shape, hsv)
+    x0, y0, x1, y1 = (float(v) for v in bbox)
+    height_m, width_m = appearance._physique_meters(cal, (x0, y0, x1, y1))
+    xi0, yi0, xi1, yi1 = _clipped_crop(bbox)
+    if xi1 <= xi0 or yi1 <= yi0:
+        return (height_m, width_m, None, None, None)
+    bbox_area = float((xi1 - xi0) * (yi1 - yi0))
+    bands = [
+        _reference_band(hsv, exclude, (xi0, yi0, xi1, yi1), band, bbox_area)
+        for band in (SHIRT_BAND, appearance.SHORT_BAND, appearance.SHOE_BAND)
+    ]
+    return (height_m, width_m, *bands)
+
+
+def test_prepare_and_extract_never_run_hsv_distance_on_the_full_frame(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The court-colour distance must run on the bbox crop, never the frame.
+
+    ``_hsv_distance`` over a full 4K frame is the single most expensive step
+    of the appearance pass; the context now defers it to the bbox-sized slice
+    each observation actually reads.
+    """
+    cal = _court_calibration()
+    frame = _paint_court(cal, with_markings=True)
+    bbox = _open_bbox(cal, width=120.0, height=220.0)
+    _paint_person(
+        frame,
+        bbox,
+        shirt=SHIRT_RED_BGR,
+        short=SHORT_BLUE_BGR,
+        shoe=SHOE_WHITE_BGR,
+    )
+    obs = _observation(bbox)
+
+    prepare_calls: list[tuple[int, int]] = []
+    extract_calls: list[tuple[int, int]] = []
+    phase = {"name": "prepare"}
+    real = appearance._hsv_distance
+
+    def recorder(hsv: np.ndarray, target: object) -> np.ndarray:
+        (prepare_calls if phase["name"] == "prepare" else extract_calls).append(
+            hsv.shape[:2]
+        )
+        return real(hsv, target)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(appearance, "_hsv_distance", recorder)
+
+    context = prepare_appearance_context(frame, cal)
+    phase["name"] = "extract"
+    features = extract_appearance(frame, obs, cal, context=context)
+
+    assert prepare_calls == [], "the surface colour must not need a full-frame distance"
+    xi0, yi0, xi1, yi1 = _clipped_crop(bbox)
+    assert extract_calls == [(yi1 - yi0, xi1 - xi0)]
+    assert features.shirt_hsv is not None
+
+
+def test_line_dilation_runs_only_on_the_endpoint_bbox(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dilating a blank 4K frame costs seconds; the endpoint bbox is enough."""
+    cal = _court_calibration()
+    seen: list[tuple[int, int]] = []
+    real_dilate = cv2.dilate
+
+    def recorder(src: np.ndarray, kernel: np.ndarray, *args: object, **kwargs: object):
+        seen.append(src.shape[:2])
+        return real_dilate(src, kernel, *args, **kwargs)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(appearance.cv2, "dilate", recorder)
+
+    court_u8, line_u8 = appearance._court_and_line_masks_u8(cal, (FRAME_H, FRAME_W))
+
+    assert seen, "the painted line layer must still be dilated"
+    assert all(h < FRAME_H and w < FRAME_W for h, w in seen)
+    court_bool, line_bool = appearance._court_and_line_masks(cal, (FRAME_H, FRAME_W))
+    assert np.array_equal(court_u8 > 0, court_bool)
+    assert np.array_equal(line_u8 > 0, line_bool)
+    assert set(np.unique(court_u8)) <= {0, 255}
+    assert set(np.unique(line_u8)) <= {0, 255}
+
+
+def test_context_exclude_is_identical_to_exclusion_mask() -> None:
+    cal = _court_calibration()
+    frame = _paint_court(cal, with_markings=True)
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+
+    expected = appearance._exclusion_mask(cal, frame.shape, hsv)
+    context = prepare_appearance_context(frame, cal)
+
+    assert np.array_equal(context.exclude, expected)
+
+
+def test_surface_median_matches_numpy_for_odd_and_even_sample_counts() -> None:
+    """The histogram median must equal np.median exactly, for every parity."""
+    rng = np.random.default_rng(20261123)
+    for count in (1, 2, 3, 4, 5, 100, 101, 4000):
+        hsv = rng.integers(0, 256, size=(60, 80, 3), dtype=np.uint8)
+        court = np.zeros((60, 80), dtype=bool)
+        flat = court.reshape(-1)
+        flat[rng.choice(60 * 80, size=count, replace=False)] = True
+        line = np.zeros((60, 80), dtype=bool)
+
+        got = appearance._court_surface_colour(hsv, court, line)
+
+        h, s, v = np.median(hsv[court].astype(np.float64), axis=0)
+        assert got == (float(h), float(s), float(v)), f"count={count}"
+
+
+def test_extract_matches_the_reference_band_median_exactly() -> None:
+    """Every crop-local shortcut must return the pre-optimisation values bit for bit."""
+    cal = _court_calibration()
+    frame = _paint_court(cal, with_markings=True)
+
+    apron = (180.0, 120.0, 320.0, 420.0)
+    _paint_person(
+        frame,
+        apron,
+        shirt=SHIRT_RED_BGR,
+        short=SHORT_BLUE_BGR,
+        shoe=SHOE_WHITE_BGR,
+    )
+    on_court = _open_bbox(cal, width=120.0, height=220.0)
+    _paint_person(
+        frame,
+        on_court,
+        shirt=SHIRT_RED_BGR,
+        short=SHORT_BLUE_BGR,
+        shoe=SHOE_WHITE_BGR,
+    )
+    all_court = _open_bbox(cal, width=100.0, height=200.0)
+    cx0, cy0, cx1, cy1 = (round(v) for v in all_court)
+    frame[cy0:cy1, cx0:cx1] = COURT_GREEN_BGR
+    crosses_line = (900.0, 860.0, 980.0, 1060.0)  # shoe band straddles the near baseline
+    _paint_person(
+        frame,
+        crosses_line,
+        shirt=SHIRT_RED_BGR,
+        short=SHORT_BLUE_BGR,
+        shoe=SHOE_WHITE_BGR,
+    )
+
+    for bbox in (apron, on_court, all_court, crosses_line):
+        expected = AppearanceFeatures(*_reference_features(frame, bbox, cal))
+        got = extract_appearance(frame, _observation(bbox), cal)
+        assert got == expected, f"bbox={bbox}"

@@ -17,12 +17,16 @@ from typing import Any
 
 import numpy as np
 
+from tennis_analytics.court.calibration import Calibration
+from tennis_analytics.court.geometry import HALF_LENGTH_M, HALF_WIDTH_M
+from tennis_analytics.court.project import to_court_meters
 from tennis_analytics.detect.base import (
     PersonObservation,
     bbox_bottom_center,
     register_backend,
 )
 from tennis_analytics.pose.contact import estimate_contact
+from tennis_analytics.pose.evaluate import COURT_MARGIN_X_M, COURT_MARGIN_Y_M
 
 COCO_KEY_NAMES = (
     "nose",
@@ -93,6 +97,73 @@ def _load_models(
     return det_model, pose_model
 
 
+def _bbox_near_court(
+    bbox: tuple[float, float, float, float], cal: Calibration, *, margin_m: float = 2.5
+) -> bool:
+    """True when any candidate point of ``bbox`` projects onto or beside the court.
+
+    Spectators and officials sit far outside the court; running their crops
+    through the pose model costs GPU time and buys nothing. Four points —
+    bottom centre, a quarter up, and the two bottom corners — catch a bbox
+    whose feet are in or beside the court even when the head leans out. A
+    projection that breaks (horizon, non-finite) returns ``True``: keeping a
+    pose stage on an uncertain bbox beats silently dropping a player.
+    """
+    x0, y0, x1, y1 = bbox
+    bh = y1 - y0
+    candidates = np.array(
+        [
+            [(x0 + x1) / 2.0, y1],
+            [(x0 + x1) / 2.0, y1 - 0.25 * bh],
+            [x0, y1],
+            [x1, y1],
+        ],
+        dtype=float,
+    )
+    if not np.all(np.isfinite(candidates)):
+        return True
+    try:
+        metres = np.asarray(to_court_meters(cal, candidates), dtype=float)
+    except (ValueError, FloatingPointError):
+        return True
+    if metres.shape != (4, 2) or not np.all(np.isfinite(metres)):
+        return True
+    x_limit = HALF_WIDTH_M + COURT_MARGIN_X_M + margin_m
+    y_limit = HALF_LENGTH_M + COURT_MARGIN_Y_M + margin_m
+    return bool(
+        np.any((np.abs(metres[:, 0]) <= x_limit) & (np.abs(metres[:, 1]) <= y_limit))
+    )
+
+
+def _extract_result_detections(result: Any) -> list[dict[str, Any]]:
+    """Extract raw bbox + conf dicts from one Ultralytics detection result."""
+    boxes = result.boxes
+    if boxes is None or len(boxes) == 0:
+        return []
+    xyxy = (
+        boxes.xyxy.cpu().numpy()
+        if hasattr(boxes.xyxy, "cpu")
+        else np.asarray(boxes.xyxy)
+    )
+    confs = (
+        boxes.conf.cpu().numpy()
+        if hasattr(boxes.conf, "cpu")
+        else np.asarray(boxes.conf)
+    )
+    return [
+        {
+            "bbox": (
+                float(xyxy[idx, 0]),
+                float(xyxy[idx, 1]),
+                float(xyxy[idx, 2]),
+                float(xyxy[idx, 3]),
+            ),
+            "conf": float(confs[idx]),
+        }
+        for idx in range(len(boxes))
+    ]
+
+
 def _run_detection(
     det_model: Any, frame_bgr: np.ndarray, imgsz: int, conf: float
 ) -> list[dict[str, Any]]:
@@ -102,13 +173,35 @@ def _run_detection(
     )
     detections: list[dict[str, Any]] = []
     for result in results:
-        boxes = result.boxes
-        for idx in range(len(boxes)):
-            x0, y0, x1, y1 = (float(v) for v in boxes.xyxy[idx][:4])
-            detections.append(
-                {"bbox": (x0, y0, x1, y1), "conf": float(boxes.conf[idx])}
-            )
+        detections.extend(_extract_result_detections(result))
     return detections
+
+
+_DEFAULT_RUN_DETECTION = _run_detection
+
+
+def _run_detection_batch(
+    det_model: Any, frames_bgr: Sequence[np.ndarray], imgsz: int, conf: float
+) -> list[list[dict[str, Any]]]:
+    """Run person detection for every frame of a chunk, one result list each.
+
+    When ``_run_detection`` is unpatched and a real ``det_model`` is present,
+    the chunk runs in a single batched ``det_model.predict`` call (falling back
+    to per-frame calls on OOM). When ``_run_detection`` is monkeypatched by a
+    test, it delegates per frame through the seam.
+    """
+    if not frames_bgr:
+        return []
+    if _run_detection is _DEFAULT_RUN_DETECTION and det_model is not None:
+        torch = _import_torch()
+        try:
+            results = det_model.predict(
+                list(frames_bgr), imgsz=imgsz, conf=conf, classes=[0], verbose=False
+            )
+            return [_extract_result_detections(result) for result in results]
+        except torch.cuda.OutOfMemoryError:
+            torch.cuda.empty_cache()
+    return [_run_detection(det_model, frame, imgsz, conf) for frame in frames_bgr]
 
 
 def _run_crop_pose_batch(
@@ -227,6 +320,85 @@ class YoloPoseBackend:
                 )
             )
         return observations
+
+    def detect_batch(
+        self,
+        frames_bgr: Sequence[np.ndarray],
+        cals: Sequence[Calibration | None] | None = None,
+        *,
+        batch_size: int = 4,
+    ) -> list[list[PersonObservation]]:
+        """Detect and pose a run of frames, batching the crops across each chunk.
+
+        One pose batch per chunk instead of one per frame, and a bbox whose
+        calibration places it far outside the court skips the pose stage
+        entirely, keeping only the bbox bottom-centre contact fallback. A
+        frame with ``None`` calibration (or ``cals=None``) is not gated.
+        """
+        if batch_size < 1:
+            raise ValueError("batch_size must be at least 1")
+        cal_list: list[Calibration | None] = (
+            list(cals) if cals is not None else [None] * len(frames_bgr)
+        )
+        if len(cal_list) != len(frames_bgr):
+            raise ValueError("cals must match frames_bgr in length")
+
+        outputs: list[list[PersonObservation]] = []
+        for start in range(0, len(frames_bgr), batch_size):
+            chunk = list(frames_bgr[start : start + batch_size])
+            chunk_cals = cal_list[start : start + batch_size]
+            det_rows = _run_detection_batch(
+                self._det_model, chunk, self._det_imgsz, self._det_conf
+            )
+
+            crops: list[np.ndarray] = []
+            pending: list[tuple[int, int, int, int]] = []  # frame, det, cx0, cy0
+            for fi, (frame, cal, detections) in enumerate(
+                zip(chunk, chunk_cals, det_rows, strict=True)
+            ):
+                for di, det in enumerate(detections):
+                    if cal is None or _bbox_near_court(det["bbox"], cal):
+                        cx0, cy0, cx1, cy1 = _crop_box(det["bbox"], frame.shape)
+                        crops.append(frame[cy0:cy1, cx0:cx1])
+                        pending.append((fi, di, cx0, cy0))
+            pose_rows = (
+                _run_crop_pose_batch(self._pose_model, crops, self._pose_imgsz)
+                if crops
+                else []
+            )
+            pose_results: dict[tuple[int, int], tuple[int, int, np.ndarray | None]] = {
+                (fi, di): (cx0, cy0, kps)
+                for (fi, di, cx0, cy0), kps in zip(pending, pose_rows, strict=True)
+            }
+
+            for fi, (frame, detections) in enumerate(zip(chunk, det_rows, strict=True)):
+                observations: list[PersonObservation] = []
+                for di, det in enumerate(detections):
+                    result = pose_results.get((fi, di))
+                    if result is not None:
+                        cx0, cy0, kps = result
+                        key_px, key_conf = _project_keypoints(kps, cx0=cx0, cy0=cy0)
+                        contact_px, contact_conf = _sole_contact(
+                            frame, key_px, key_conf, det["bbox"]
+                        )
+                    else:
+                        key_px, key_conf = {}, {}
+                        contact_px = bbox_bottom_center(det["bbox"])
+                        contact_conf = BBOX_FALLBACK_CONTACT_CONF
+                    observations.append(
+                        PersonObservation(
+                            bbox_px=det["bbox"],
+                            key_px=key_px,
+                            key_conf=key_conf,
+                            contact_px=contact_px,
+                            contact_m=None,
+                            contact_conf=contact_conf,
+                            confidence=float(det["conf"]),
+                            backend=self.name,
+                        )
+                    )
+                outputs.append(observations)
+        return outputs
 
     def stats(self) -> dict[str, float]:
         try:
