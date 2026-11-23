@@ -60,6 +60,19 @@ STATE_LOST = "lost"
 
 #: How long a slot may be predicted without an observation (§8 confirmed).
 PREDICT_MAX_S = 1.6
+#: Speed ceiling for a fused player [m/s]: no soft tennis player runs faster,
+#: so a larger estimate is an artefact of a bad association and must not
+#: survive the update.
+MAX_PLAYER_SPEED_M_S = 5.0
+#: Velocity decay applied per unmatched mesh once a slot has gone unseen for
+#: ``_DAMP_AFTER_UNMATCHED_S`` seconds: a run that left the frame is not
+#: still sprinting at full speed much later.
+_PREDICT_VELOCITY_DAMPING = 0.65
+#: How long an unmatched slot coasts at full speed before the damping starts.
+#: Without this window the per-mesh decay (mesh-rate dependent) would kill
+#: the velocity within a few tenths of a second and an occluded player could
+#: no longer coast to their own box when the boxes split again.
+_DAMP_AFTER_UNMATCHED_S = 0.5
 #: Score gap below which the two players of a pair are not told apart (§8).
 AMBIGUITY_SCORE_MARGIN = 0.15
 #: Confidence factor for a slot whose identity inside its pair is not settled.
@@ -224,10 +237,23 @@ def apply_assignment(
         obs_index = matched.get(slot.slot_id)
         obs = None if obs_index is None else observations[obs_index]
         if obs is None or obs.contact_m is None:
-            updated.append(replace(slot, track_state=STATE_PREDICTED))
+            if slot.time_since_update_s > 0.5:
+                mean = slot.state.mean.copy()
+                mean[2] *= _PREDICT_VELOCITY_DAMPING
+                mean[3] *= _PREDICT_VELOCITY_DAMPING
+                damped = KalmanState(mean=mean, covariance=slot.state.covariance)
+                updated.append(replace(slot, state=damped, track_state=STATE_PREDICTED))
+            else:
+                updated.append(replace(slot, track_state=STATE_PREDICTED))
             continue
 
         state, _ = update(slot.state, obs.contact_m[0], obs.contact_m[1])
+        spd = math.hypot(float(state.mean[2]), float(state.mean[3]))
+        if spd > MAX_PLAYER_SPEED_M_S:
+            mean = state.mean.copy()
+            mean[2] *= MAX_PLAYER_SPEED_M_S / spd
+            mean[3] *= MAX_PLAYER_SPEED_M_S / spd
+            state = KalmanState(mean=mean, covariance=state.covariance)
         rival_id = _contested_partner(slot, obs_index, assignment, by_slot_id)
         confidence = obs.confidence * obs.contact_conf
         if rival_id is not None:

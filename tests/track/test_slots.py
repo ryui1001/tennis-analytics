@@ -11,6 +11,7 @@ pair and 3-4 the other: an observation that both members of a pair could claim
 within ``AMBIGUITY_SCORE_MARGIN`` is reported as ambiguous, never asserted.
 """
 
+import math
 from collections.abc import Sequence
 
 import numpy as np
@@ -24,6 +25,7 @@ from tennis_analytics.track.observation import AppearanceSample, TrackObservatio
 from tennis_analytics.track.slots import (
     AMBIGUITY_SCORE_MARGIN,
     END_SWITCH_MAX_DURATION_S,
+    MAX_PLAYER_SPEED_M_S,
     PREDICT_MAX_S,
     STATE_LOST,
     STATE_PREDICTED,
@@ -404,6 +406,59 @@ def test_apply_assignment_does_not_modify_the_slots_it_is_given() -> None:
 
     assert _states(slots) == [STATE_TRACKED, STATE_TRACKED]
     assert [s.ambiguous_with for s in slots] == [None, None]
+
+
+def test_an_unmatched_predicted_slot_has_its_velocity_damped() -> None:
+    # A player nobody has seen for longer than the coasting window keeps the
+    # Kalman position but loses part of the speed: a run that left the frame
+    # is not still sprinting much later.
+    slots = [_slot(0, 0.0, 0.0, vx_m_s=4.0, time_since_update_s=0.6), _slot(1, 5.0, 5.0)]
+    observations = [_observation(5.0, 5.0, det_index=0)]  # only slot 1's box
+
+    assignment = assign_slots(slots, observations)
+    updated = apply_assignment(slots, observations, assignment)
+
+    assert assignment.matches == ((1, 0),)
+    assert _states(updated)[0] == STATE_PREDICTED
+    assert float(updated[0].state.mean[2]) == pytest.approx(4.0 * 0.65)
+    assert float(updated[0].state.mean[3]) == pytest.approx(0.0)
+    # The damping scales the velocity only: the position stays where the
+    # prediction left it.
+    assert float(updated[0].state.mean[0]) == pytest.approx(0.0)
+    assert float(updated[0].state.mean[1]) == pytest.approx(0.0)
+
+
+def test_a_slot_unmatched_only_this_mesh_keeps_its_coasting_velocity() -> None:
+    # Inside the coasting window the velocity must survive intact: an
+    # occluded player has to reach their own box at the speed they left at,
+    # or a shared-box encounter re-associates the pair onto the wrong ids.
+    slots = [_slot(0, 0.0, 0.0, vx_m_s=4.0, time_since_update_s=0.1), _slot(1, 5.0, 5.0)]
+    observations = [_observation(5.0, 5.0, det_index=0)]
+
+    updated = apply_assignment(slots, observations, assign_slots(slots, observations))
+
+    assert _states(updated)[0] == STATE_PREDICTED
+    assert float(updated[0].state.mean[2]) == pytest.approx(4.0)
+
+
+def test_a_matched_slots_velocity_is_clamped_to_the_human_speed_limit() -> None:
+    # A bogus association can leave the filter believing 6 m/s; no soft
+    # tennis player runs that fast, so the fused state must not keep it.
+    slot = _slot(0, 0.0, 0.0)
+    mean = slot.state.mean.copy()
+    mean[2], mean[3] = 4.8, 3.6  # |v| = 6.0 m/s
+    slot.state = KalmanState(mean=mean, covariance=slot.state.covariance)
+    observations = [_observation(1.0, 0.0, det_index=0)]
+
+    updated = apply_assignment([slot], observations, assign_slots([slot], observations))
+
+    assert _states(updated) == [STATE_TRACKED]
+    vx_m_s = float(updated[0].state.mean[2])
+    vy_m_s = float(updated[0].state.mean[3])
+    assert math.hypot(vx_m_s, vy_m_s) == pytest.approx(MAX_PLAYER_SPEED_M_S)
+    # Clamped along the direction, not zeroed: (4.8, 3.6) * 5/6 = (4.0, 3.0).
+    assert vx_m_s == pytest.approx(4.0)
+    assert vy_m_s == pytest.approx(3.0)
 
 
 # --------------------------------------------------------------------------
