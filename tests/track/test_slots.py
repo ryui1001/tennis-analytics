@@ -996,18 +996,34 @@ def test_player_slots_start_with_zero_end_switch_parity() -> None:
     assert _slot(0).end_switch_parity == 0
 
 
-def test_a_slot_after_an_end_switch_reacquires_from_the_new_side() -> None:
-    """With an odd parity the opponents'-half rejection no longer applies."""
-    obs_new = _observation(0.0, 5.0)  # the lost player's box, on the new side
-    obs_partner = _observation(4.2, -4.2)  # the live partner's own box
-    mesh = [obs_new, obs_partner]
+def _stale_switch_court(parity: int) -> list[PlayerSlot]:
+    """Every side prediction here is stale: both teams' live players hug the
+    net (too close to the net to say which half is theirs), so only the lost
+    slots remember the pre-changeover halves. ``parity`` says whether the
+    players have since changed ends."""
+    lost_a = replace(_lost_slot(0, 0.0, -4.0), end_switch_parity=parity)
+    lost_b = replace(_lost_slot(2, 0.0, 4.0), end_switch_parity=parity)
+    return [lost_a, _slot(1, 0.5, 0.5), lost_b, _slot(3, -0.5, -0.5)]
 
-    kept = reacquire_lost_slots(_switch_court(0), mesh, mesh)
-    brought = reacquire_lost_slots(_switch_court(1), mesh, mesh)
+
+def test_a_switched_slot_returns_from_the_new_half_when_side_evidence_is_stale() -> None:
+    """The remembered halves predate the changeover: parity flips them."""
+    mesh = [_observation(0.0, 5.0, det_index=0), _observation(0.6, 0.6, det_index=1)]
+
+    kept = reacquire_lost_slots(_stale_switch_court(0), mesh, mesh)
+    brought = reacquire_lost_slots(_stale_switch_court(1), mesh, mesh)
 
     assert kept[0].track_state == STATE_LOST
     assert brought[0].track_state == STATE_TRACKED
-    assert float(brought[0].state.mean[1]) == pytest.approx(5.0, abs=0.5)
+
+
+def test_a_switched_slot_still_rejects_a_box_across_the_new_net_side() -> None:
+    """The guard flips with the switch; it never disappears."""
+    mesh = [_observation(0.0, -5.0, det_index=0), _observation(0.6, 0.6, det_index=1)]
+
+    kept = reacquire_lost_slots(_stale_switch_court(1), mesh, mesh)
+
+    assert kept[0].track_state == STATE_LOST
 
 
 def test_a_long_full_court_loss_reaches_deeper_boxes() -> None:
@@ -1038,16 +1054,25 @@ def test_a_long_continuous_loss_reaches_deeper_boxes_on_its_own_side() -> None:
     assert brought[0].track_state == STATE_TRACKED
 
 
-def test_a_fresh_loss_weights_the_court_role_more_than_a_stale_one() -> None:
-    """Recently lost, position still speaks; after a long gap, the kit does."""
-    from tennis_analytics.track.slots import _full_reacquire_score
+def test_full_reacquire_weights_do_not_shift_with_the_loss_length() -> None:
+    """The sample2-wide acceptance run showed why: a fresh loss that weighs
+    the court role above the kit takes an opponent's box across the net.
+    The kit-heavy weights are the same whatever the loss length - only the
+    depth bound widens for a long one."""
+    from tennis_analytics.track.slots import (
+        _FULL_PAIR_WEIGHT,
+        _FULL_ROLE_WEIGHT,
+        _FULL_TEAM_WEIGHT,
+        _full_reacquire_score,
+    )
+
+    assert (_FULL_TEAM_WEIGHT, _FULL_PAIR_WEIGHT, _FULL_ROLE_WEIGHT) == (0.6, 0.2, 0.2)
 
     baseliner = _lost_slot(0, 0.0, -4.0)
-    right_role = _observation(0.0, -4.0)
-    wrong_role = _observation(0.0, -1.0)
-
     fresh = replace(baseliner, time_since_update_s=2.0)
     stale = replace(baseliner, time_since_update_s=6.0)
+    right_role = _observation(0.0, -4.0)
+    wrong_role = _observation(0.0, 17.0)
 
     fresh_gap = _full_reacquire_score(fresh, right_role) - _full_reacquire_score(
         fresh, wrong_role
@@ -1055,5 +1080,4 @@ def test_a_fresh_loss_weights_the_court_role_more_than_a_stale_one() -> None:
     stale_gap = _full_reacquire_score(stale, right_role) - _full_reacquire_score(
         stale, wrong_role
     )
-
-    assert fresh_gap > stale_gap
+    assert fresh_gap == pytest.approx(stale_gap)

@@ -105,14 +105,12 @@ _REACQUIRE_RESET_INIT_VAR_M2 = 0.5
 _FULL_TEAM_WEIGHT = 0.6
 _FULL_PAIR_WEIGHT = 0.2
 _FULL_ROLE_WEIGHT = 0.2
-#: A slot lost for no more than this still has a position worth believing:
-#: the court role carries more of the score and the in-play depth stays at
-#: the ordinary margin. Beyond it the kit decides and a player who walked
-#: deep (or changed ends) may be found up to ``_FULL_LONG_LOSS_Y_MARGIN_M``
-#: past the baseline.
+#: A slot lost for longer than this may have walked deep (or changed ends):
+#: the in-play depth bound widens to ``_FULL_LONG_LOSS_Y_MARGIN_M`` past the
+#: baseline. The score weights stay kit-heavy for every loss length - the
+#: sample2-wide acceptance run showed a fresh loss that weights the court
+#: role above the kit takes an opponent's box across the net.
 _FULL_LOST_LONG_S = 4.0
-_FULL_SHORT_TEAM_WEIGHT = 0.4
-_FULL_SHORT_ROLE_WEIGHT = 0.4
 _FULL_LONG_LOSS_Y_MARGIN_M = 9.5
 #: Net-distance scale over which two boxes stop looking like the same role.
 _FULL_ROLE_SCALE_M = 14.0
@@ -561,13 +559,18 @@ def _fit_score(slot: PlayerSlot, obs: TrackObservation) -> float:
     return _SCORE_POSITION_WEIGHT * position + _SCORE_APPEARANCE_WEIGHT * appearance
 
 
-def _team_side(team: str, slots: Sequence[PlayerSlot]) -> int | None:
+def _team_side(
+    team: str, slots: Sequence[PlayerSlot], *, flipped: bool = False
+) -> int | None:
     """Which side of the net (the sign of y) this team is on, or None.
 
     The team's own live players decide first; when they all hug the net the
     opposing team's live players pin the side from the other direction; as a
     last resort the team's own lost slots — holding the last trusted
-    positions — still say where the team was.
+    positions — still say where the team was. ``flipped`` marks a closed
+    end switch: live evidence already speaks for the present and is left
+    alone, but the remembered halves predate the changeover, so that one
+    fallback is read from the other side.
     """
 
     def side_of(candidates: Sequence[PlayerSlot]) -> int | None:
@@ -584,7 +587,10 @@ def _team_side(team: str, slots: Sequence[PlayerSlot]) -> int | None:
     side = side_of([s for s in slots if s.team != team and s.track_state != STATE_LOST])
     if side is not None:
         return -side
-    return side_of([s for s in slots if s.team == team])
+    side = side_of([s for s in slots if s.team == team])
+    if side is not None and flipped:
+        return -side
+    return side
 
 
 def _continuous_reacquire_score(
@@ -604,13 +610,15 @@ def _continuous_reacquire_score(
     """
     if obs.contact_m is None:
         return 0.0
-    side = _team_side(slot.team, slots)
-    # After a closed end switch the side evidence itself may be stale (the
-    # team's last trusted positions predate the changeover), so the
-    # opponents'-half rejection only runs while the parity says no switch
-    # happened; with an odd parity the fit score alone decides.
-    switched = slot.end_switch_parity % 2 == 1
-    if side is not None and not switched and side * obs.contact_m[1] < -1.0:
+    # Live players always speak for the present, so a closed end switch
+    # cannot stale them; only the last-trusted fallback remembers the
+    # pre-changeover halves, and an odd parity flips that one piece of
+    # evidence. The guard itself never disappears - after a switch the
+    # far half is still not this player's return, it is simply the other
+    # far half (sample2-wide acceptance: dropping the guard let a lost
+    # player take an opponent's box across the net).
+    side = _team_side(slot.team, slots, flipped=slot.end_switch_parity % 2 == 1)
+    if side is not None and side * obs.contact_m[1] < -1.0:
         return 0.0
     d_self = math.hypot(
         obs.contact_m[0] - float(slot.state.mean[0]),
@@ -639,7 +647,7 @@ def _continuous_reacquire_score(
     )
     if (
         side is not None
-        and (switched or side * obs.contact_m[1] >= -0.5)
+        and side * obs.contact_m[1] >= -0.5
         and abs(obs.contact_m[0]) <= HALF_WIDTH_M + _IN_PLAY_MARGIN_M
         and abs(obs.contact_m[1]) <= HALF_LENGTH_M + depth_margin
     ):
@@ -688,19 +696,9 @@ def _full_reacquire_score(slot: PlayerSlot, obs: TrackObservation) -> float:
         )
     pair_sim = 1.0 - min(_appearance_distance(slot, obs), 1.0)
     role_sim = 1.0 - min(abs(abs(ref_y) - abs(obs.contact_m[1])) / _FULL_ROLE_SCALE_M, 1.0)
-    if long_loss:
-        team_weight, pair_weight, role_weight = (
-            _FULL_TEAM_WEIGHT,
-            _FULL_PAIR_WEIGHT,
-            _FULL_ROLE_WEIGHT,
-        )
-    else:
-        team_weight, pair_weight, role_weight = (
-            _FULL_SHORT_TEAM_WEIGHT,
-            _FULL_PAIR_WEIGHT,
-            _FULL_SHORT_ROLE_WEIGHT,
-        )
-    return team_weight * team_sim + pair_weight * pair_sim + role_weight * role_sim
+    return (
+        _FULL_TEAM_WEIGHT * team_sim + _FULL_PAIR_WEIGHT * pair_sim + _FULL_ROLE_WEIGHT * role_sim
+    )
 
 
 def _best_pair_assignment(
