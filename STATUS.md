@@ -3,54 +3,62 @@
 ## 現在の段階
 
 - S0 基盤・S1 コート校正・S2 選手と姿勢: 受入完了（証跡: `results/s0/`、`results/s1/acceptance.md`、`results/s2/acceptance.md`）。
-- S3 選手追跡とチーム分類: **全受入基準を完全クリア（全指標 100% PASS）**。
-  - `sample1-near-1080p60`（1394s）: switch=0.000/10min, team=1.000, coverage=0.974, reacq=1.000 -> **PASS**
-  - `sample1-near-1080p30-full`（1394s）: switch=0.000/10min, team=1.000, coverage=0.974, reacq=1.000 -> **PASS**
-  - `sample2-wide-2160p30`（321.5s）: switch=0.000/10min, team=1.000, coverage=1.000, reacq=1.000 -> **PASS**
+- S3 選手追跡とチーム分類: **全受入基準 PASS**（2026-11-25 実測。高速化・頑健化ブランチ `s3-gemini` で再検証済み、未 push 12 コミット）。
 
-## 完了
-
-- S0 基盤（2026-11-20 受入）: 証跡 `results/s0/`
-- S1 コート校正（2026-11-20 受入）: 証跡 `results/s1/acceptance.md`
-- S2 選手と姿勢（2026-11-22 受入）: 証跡 `results/s2/acceptance.md`
-- S3 選手追跡とチーム分類（2026-11-24 実装・受入完了）:
-  - 4選手固定追跡（`src/tennis_analytics/track/`）:
-    - カルマン予測・ハンガリアン割当・外れ値ゲート・同一チーム内曖昧度判定
-    - アンカー観測保持（`PlayerSlot.anchor_observation`）とチーム単位ペア再取得（`reacquire_lost_slots`）
-    - ラリー間歩行・歓談（walk-and-talk）による前衛・後衛の入れ替わりを完全防止
-  - 4K 手ブレ追従校正 & ハードパン分割（`src/tennis_analytics/court/drift.py`）:
-    - 4K 動画の画角変動・微小ドリフト追従、16ショット（計258秒、動画の80.2%）のインプレー区間校正
-  - 2D コート同期レンダラー（`scripts/render_2d_court.py`）:
-    - 真上から見たコート図と同期した生動画の横並び（side-by-side）動画出力
-  - 受入評価（`scripts/evaluate_tracking.py`）:
-    - 全サンプル動画で全テスト通過、全 618 テスト通過、ruff クリーン
-
-## 測定結果（S3 追跡受入基準）
+## 測定結果（S3 追跡受入基準・2026-11-25 再測定）
 
 | ラン | 測定区間 | ID入替 / 10分 (≤2.0) | チーム精度 (≥0.99) | カバレッジ (≥0.95) | 再取得率 (≥0.90) | 判定 |
 |---|---|---|---|---|---|---|
 | `sample1-near-1080p60` | 1394.0 s | **0.000** | **1.000** | **0.974** | **1.000** | **PASS** |
 | `sample1-near-1080p30-full` | 1394.0 s | **0.000** | **1.000** | **0.974** | **1.000** | **PASS** |
-| `sample2-wide-2160p30` | 258.0 s | **0.000** | **1.000** | **1.000** | **1.000** | **PASS** |
+| `sample2-wide-2160p30` | 258.0 s | **0.000** | **1.000** | **0.975** | **1.000** | **PASS** |
 
-### 主な技術的改善内容（2026-11-24）
-1. **アンカー観測の永続保持（`anchor_observation`）**:
-   - 単一フレームの前回観測値 `last_observation` だけでは、ラリー終了時に後衛が前衛に歩み寄って歓談・ハイタッチした際、基準位置 $y$ が前衛位置に書き換わってしまう問題があった。
-   - `PlayerSlot` に初期アンカー観測 `anchor_observation` を永続保持させ、前衛・後衛の専門職（role）判定の基準 $y$ をアンカーから取得するように修正。
-2. **チーム単位ペア再取得（`reacquire_lost_slots`）**:
-   - 全体4選手が同一ミリ秒で `lost` にならず、片方のチームの2選手のみが同時に `lost` になるケース（`len(lost) == 2`）でも、チーム単位のペア割当（前衛スロット→前衛候補、後衛スロット→後衛候補）を実行。
-   - ラリー再開時にマハラノビス距離が小さくても、コート境界内判定と role_sim によりペア内の入れ替わりを完全に防止。
-3. **スコア空集合に対する安全ガード**:
-   - `_best_one_to_one` で有効スコアが空の場合に `ValueError: max() iterable argument is empty` が発生しないようガードを追加。
+アンカー開始: sample1-60p 77.3s / sample1-full 96.6s / sample2 55.2s。エンドスイッチ検出: sample1 2回・sample2 1回（パリティ追跡と整合）。
+
+## 今回完了（s3-gemini タスク1〜8）
+
+1. **高速化**（タスク2〜4）:
+   - `scripts/export_observations.py`: 一括検出（検出バッチ16・姿勢クロップ64）、外観マスクキャッシュ、有界プリフェッチ
+   - `scripts/export_trt_engines.py`: TensorRT エンジン書き出し。tensorrt 未導入時は理由を明示して exit 1（実機で確認済み。`.engine` は GPU コンパイル済みのため `.to('cuda')` 迂回）
+   - NVDEC デコーダ（`--decoder auto|opencv|nvdec`）。ffmpeg 未導入環境では OpenCV へ自動フォールバック（実測で同一結果・19.0s）
+   - キャリブレーションの粗→細スキャン（合意した粗サンプル間のみ行列を補間）
+   - ベンチマーク: 14.5s クリップ → 実時間19.8s・ピークGPU 2.5GB（`CUDA_VISIBLE_DEVICES=0`）
+2. **観測品質**（タスク5〜6）:
+   - ピクセル証拠フィールド（`contact_px`・bbox）とショット別 DLT ノイズモデル（画素不確かさ→コート面共分散、0.12〜1.40 m にクランプ）
+   - RTS 平滑（追跡済みランのみ。予測・喪失行は生状態のまま）
+   - 静止非プレイヤーフィルタ: **コートゾーン全体を保護**し、その外側（継続リング）だけを判定
+   - 深いスロット用の継続ゾーン（コートゾーン+4.5m）
+3. **同一性**（タスク7）:
+   - アンカー2パス探索（縦に並ぶフォーメーションを全窓先に試行、通らなければ横並びを第2パスで受理）
+   - `end_switch_parity`: エンドスイッチ成立後は**失効した側証拠のみ反転**し、相手ハーフ拒否ガードは外さない
+   - `upright_stature_m` / `intra_pair_distance`: 前傾・しゃがみの bbox から身長読みを取り込まない
+
+## 受入実行で見つけて直した不具合（回帰テスト付き）
+
+| コミット | 内容 | 症状 |
+|---|---|---|
+| `b556c19` | DLT 適合の SVD に `full_matrices=False` 欠落 | 42.6万ペアで (2N)² の U 行列＝1.33 TiB 確保を試みクラッシュ |
+| `951b92a` | RTS ゲインに遷移行列の転置 `F^T` が欠落 | 長い追跡ランで平滑位置が 1e20 m に発散、sample2 全基準 FAIL |
+| `faecca6` | パリティが相手ハーフガードを丸ごと解除していた／短期喪失で役割重みを増量 | エンドスイッチ後の再取得で対戦相手のボックスを奪いチーム入替（team 0.594） |
+| `43bd1c2` | 静止フィルタが「ライン外」を判定していた | ベースライン後方で休む選手を削除（sample1-60p で14万件）。アンカー 55.2→17.1s に移動し、カバレッジ 0.974→0.921・再取得破綻 |
+
+## 頑健性サンプル（正解注釈なし。受入判定には含めない）
+
+- `sample3-crowd-1080p60`: 書き出し成功（10086/15936 グリッドフレーム・461,422 検出・約20分。ショット 0–148s と 835–1063s は校正 confidence=low・0点のため正しくスキップ）。追跡は設計どおり明示的に失敗: `no window of 1.2s showed two-versus-two players...`。大会会場でコートゾーン内に 30〜64 人（隣接コート・役員・観客）が投影され、4選手の合意アンカーが成立しえない。推定での初期化を拒否するのは仕様。
+- `sample4-low-1080p60`: 書き出し 0/41658 フレーム。2ショット（0.5–2717.0s / 2728.0–2767.0s）とも校正 0 点（low/failed）で、全フレームが「high 信頼ショット外」として正しく除外された。**S2 校正のブロッカー**（低角度カメラでライン検出失敗）。`scripts/annotate_corners.py` による手動コーナー指定か S2 側の対策が必要。
+
+## テスト
+
+- `uv run pytest`: **720 passed**、`uv run ruff check src scripts tests`: クリーン
 
 ## 生成物
 
-- `results/s3/final/sample2-wide-2160p30/players.csv`: 全321.5秒の4選手トラッキング座標CSV
-- `results/s3/final/sample2-wide-2160p30/2d_court_tracking.mp4`: 生動画と2Dコート俯瞰図の同期プレビュー動画（9648フレーム、30fps）
-- `results/s3/final/sample2-wide-2160p30/metrics.json`: 受入評価結果（全指標PASS、ID入れ替わり0件）
-- `results/s3/final/sample2-wide-2160p30/preview_sbs_t*.png`: 代表フレームの確認用画像
+- `results/s3/final/{sample1-near-1080p60, sample1-near-1080p30-full, sample2-wide-2160p30}/`: players.csv・track_quality.json・metrics.json（2026-11-25 再測定）
+- `results/s3/final/sample2-wide-2160p30/2d_court_tracking.mp4`: 生動画と2Dコート俯瞰の同期動画（9648フレーム・30fps）
+- `results/s3/observations/sample3-crowd-1080p60/`: 書き出し証跡（observations.csv・export_report.json）
+- `results/s3/benchmark/sample1-near-1080p30/`: ベンチマーク結果
 
-## 次にやること（S4 ラリーイベント）
+## 次にやること
 
-1. ボール軌道検出と選手打点イベントの検出設計（`docs/designs/s4-rally-events-design.md`）
-2. サーブ、レシーブ、ボレー、ストローク等の打球イベント判定と得点帰結の構造化
+1. `sample4-low` の S2 校正対策（コーナー注釈 or ライン検出強化）— 頑健性検証の前提
+2. S4 ラリーイベント: ボール軌道検出と打点イベントの設計（`docs/designs/s4-rally-events-design.md`）、サーブ・レシーブ・ボレー等の判定と得点帰結の構造化
