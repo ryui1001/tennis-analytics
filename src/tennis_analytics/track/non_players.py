@@ -1,10 +1,12 @@
-"""Drop detections that hold one spot outside the lines for tens of seconds.
+"""Drop detections that hold one spot beyond the court zone for tens of seconds.
 
-Crowd, umpires and ball kids sit just outside the court lines but inside the
-S2 court-zone margin, so the frozen zone gate keeps them and they pollute
-the anchor search and reacquisition with boxes no player owns. A real
-player lingers too, but not for ten seconds without moving: the filter
-therefore judges only observations outside the lines (the court interior
+Crowd, umpires and ball kids sit just beyond the court zone edge but inside
+the continuation ring, and they pollute the deep-slot matching with boxes no
+player owns. A real player lingers too - behind the baseline between points,
+outside the lines yet inside the court zone - and the acceptance runs showed
+exactly why that must never be judged: dropping those observations moved the
+anchor and broke reacquisition. The filter therefore judges only
+observations outside the court zone (everything the frozen gate accepts
 belongs to the players, always) and only when the whole observation set is
 long enough to tell stillness from a short clip.
 
@@ -18,7 +20,7 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
-from tennis_analytics.court.geometry import HALF_LENGTH_M, HALF_WIDTH_M
+from tennis_analytics.pose.evaluate import within_court_zone
 from tennis_analytics.track.observation import TrackObservation
 
 STATIONARY_MIN_SPAN_S = 10.0
@@ -72,8 +74,8 @@ def filter_stationary_non_players(
         if obs.contact_m is None:
             continue
         x_m, y_m = obs.contact_m
-        if abs(x_m) <= HALF_WIDTH_M and abs(y_m) <= HALF_LENGTH_M:
-            continue  # inside the lines: players own the court, never judged
+        if within_court_zone((x_m, y_m)):
+            continue  # inside the zone: players own it, never judged
         best: _Cluster | None = None
         best_d = STATIONARY_RADIUS_M
         for cluster in clusters:

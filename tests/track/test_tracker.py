@@ -635,8 +635,9 @@ def test_a_long_step_is_kept_when_no_unmatched_slot_is_much_closer() -> None:
 # --------------------------------------------------------------------------
 
 
-def test_stationary_crowd_outside_the_lines_is_filtered_before_the_anchor() -> None:
-    """A spectator holding one spot for 10 s never reaches the anchor search."""
+def test_stationary_crowd_beyond_the_court_zone_is_filtered() -> None:
+    """A spectator holding one spot past the court zone for 10 s never
+    reaches the deep-slot matching; inside the zone nobody is judged."""
     times = _times(20.0)
     observations = _meshes(_calm_runners(), times)
     spectator = AppearanceSample(
@@ -647,13 +648,13 @@ def test_stationary_crowd_outside_the_lines_is_filtered_before_the_anchor() -> N
         shoe_hsv=(90.0, 50.0, 50.0),
     )
     for t_s in times:
-        if t_s >= 10.0:  # stands at (6.5, 14.0): outside the lines, in the zone
+        if t_s >= 10.0:  # stands at (6.5, 19.0): past the zone, in the ring
             observations.append(
                 TrackObservation(
                     t_s=t_s,
                     det_index=9,
                     shot_start_s=0.0,
-                    contact_m=(6.5, 14.0),
+                    contact_m=(6.5, 19.0),
                     confidence=0.7,
                     contact_conf=0.7,
                     appearance=spectator,
