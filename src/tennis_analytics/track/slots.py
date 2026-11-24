@@ -105,6 +105,15 @@ _REACQUIRE_RESET_INIT_VAR_M2 = 0.5
 _FULL_TEAM_WEIGHT = 0.6
 _FULL_PAIR_WEIGHT = 0.2
 _FULL_ROLE_WEIGHT = 0.2
+#: A slot lost for no more than this still has a position worth believing:
+#: the court role carries more of the score and the in-play depth stays at
+#: the ordinary margin. Beyond it the kit decides and a player who walked
+#: deep (or changed ends) may be found up to ``_FULL_LONG_LOSS_Y_MARGIN_M``
+#: past the baseline.
+_FULL_LOST_LONG_S = 4.0
+_FULL_SHORT_TEAM_WEIGHT = 0.4
+_FULL_SHORT_ROLE_WEIGHT = 0.4
+_FULL_LONG_LOSS_Y_MARGIN_M = 9.5
 #: Net-distance scale over which two boxes stop looking like the same role.
 _FULL_ROLE_SCALE_M = 14.0
 
@@ -128,6 +137,9 @@ class PlayerSlot:
     against. ``ambiguous_with`` names the partner this slot currently cannot
     be told apart from, or ``None``. ``anchor_observation`` holds the initial
     trusted observation from the consensus formation anchor.
+    ``end_switch_parity`` counts the end switches this scan has closed since
+    the anchor: odd means the players changed ends, so the side a box must
+    sit on to be "this player's half" is the opposite one.
     """
 
     slot_id: int
@@ -140,6 +152,7 @@ class PlayerSlot:
     confidence: float
     ambiguous_with: int | None = None
     anchor_observation: TrackObservation | None = None
+    end_switch_parity: int = 0
 
 
 def slots_from_anchor(inits: Sequence[SlotInit]) -> list[PlayerSlot]:
@@ -592,7 +605,12 @@ def _continuous_reacquire_score(
     if obs.contact_m is None:
         return 0.0
     side = _team_side(slot.team, slots)
-    if side is not None and side * obs.contact_m[1] < -1.0:
+    # After a closed end switch the side evidence itself may be stale (the
+    # team's last trusted positions predate the changeover), so the
+    # opponents'-half rejection only runs while the parity says no switch
+    # happened; with an odd parity the fit score alone decides.
+    switched = slot.end_switch_parity % 2 == 1
+    if side is not None and not switched and side * obs.contact_m[1] < -1.0:
         return 0.0
     d_self = math.hypot(
         obs.contact_m[0] - float(slot.state.mean[0]),
@@ -614,11 +632,16 @@ def _continuous_reacquire_score(
     base = _fit_score(slot, obs)
     if base > 0.0:
         return base
+    depth_margin = (
+        _FULL_LONG_LOSS_Y_MARGIN_M
+        if slot.time_since_update_s > _FULL_LOST_LONG_S
+        else 3.0
+    )
     if (
         side is not None
-        and side * obs.contact_m[1] >= -0.5
+        and (switched or side * obs.contact_m[1] >= -0.5)
         and abs(obs.contact_m[0]) <= HALF_WIDTH_M + _IN_PLAY_MARGIN_M
-        and abs(obs.contact_m[1]) <= HALF_LENGTH_M + 3.0
+        and abs(obs.contact_m[1]) <= HALF_LENGTH_M + depth_margin
     ):
         pos_s = 1.0 - min(d_self / 25.0, 0.9)
         if slot.last_observation is None:
@@ -642,9 +665,11 @@ def _full_reacquire_score(slot: PlayerSlot, obs: TrackObservation) -> float:
     """
     if obs.contact_m is None:
         return 0.0
+    long_loss = slot.time_since_update_s > _FULL_LOST_LONG_S
+    depth_margin = _FULL_LONG_LOSS_Y_MARGIN_M if long_loss else 6.0
     if (
         abs(obs.contact_m[0]) > HALF_WIDTH_M + _IN_PLAY_MARGIN_M
-        or abs(obs.contact_m[1]) > HALF_LENGTH_M + 6.0
+        or abs(obs.contact_m[1]) > HALF_LENGTH_M + depth_margin
     ):
         return 0.0
 
@@ -663,9 +688,19 @@ def _full_reacquire_score(slot: PlayerSlot, obs: TrackObservation) -> float:
         )
     pair_sim = 1.0 - min(_appearance_distance(slot, obs), 1.0)
     role_sim = 1.0 - min(abs(abs(ref_y) - abs(obs.contact_m[1])) / _FULL_ROLE_SCALE_M, 1.0)
-    return (
-        _FULL_TEAM_WEIGHT * team_sim + _FULL_PAIR_WEIGHT * pair_sim + _FULL_ROLE_WEIGHT * role_sim
-    )
+    if long_loss:
+        team_weight, pair_weight, role_weight = (
+            _FULL_TEAM_WEIGHT,
+            _FULL_PAIR_WEIGHT,
+            _FULL_ROLE_WEIGHT,
+        )
+    else:
+        team_weight, pair_weight, role_weight = (
+            _FULL_SHORT_TEAM_WEIGHT,
+            _FULL_PAIR_WEIGHT,
+            _FULL_SHORT_ROLE_WEIGHT,
+        )
+    return team_weight * team_sim + pair_weight * pair_sim + role_weight * role_sim
 
 
 def _best_pair_assignment(

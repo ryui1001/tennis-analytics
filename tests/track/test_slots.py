@@ -13,6 +13,7 @@ within ``AMBIGUITY_SCORE_MARGIN`` is reported as ambiguous, never asserted.
 
 import math
 from collections.abc import Sequence
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -975,3 +976,84 @@ def test_apply_assignment_fuses_with_the_observation_covariance() -> None:
 
     assert float(trusted[0].state.mean[0]) > 0.9
     assert float(doubtful[0].state.mean[0]) < 0.1
+
+
+# --------------------------------------------------------------------------
+# end-switch parity and the loss-length-aware reacquire bounds
+# --------------------------------------------------------------------------
+
+
+def _switch_court(parity: int, *, lost_s: float = 2.0) -> list[PlayerSlot]:
+    """Team A's slot 0 lost (given parity and loss length), partner live at
+    ``(4, -4)``, the far pair parked out of the way."""
+    lost = replace(
+        _lost_slot(0, 0.0, -4.0), end_switch_parity=parity, time_since_update_s=lost_s
+    )
+    return [lost, _slot(1, 4.0, -4.0), *_team_b()]
+
+
+def test_player_slots_start_with_zero_end_switch_parity() -> None:
+    assert _slot(0).end_switch_parity == 0
+
+
+def test_a_slot_after_an_end_switch_reacquires_from_the_new_side() -> None:
+    """With an odd parity the opponents'-half rejection no longer applies."""
+    obs_new = _observation(0.0, 5.0)  # the lost player's box, on the new side
+    obs_partner = _observation(4.2, -4.2)  # the live partner's own box
+    mesh = [obs_new, obs_partner]
+
+    kept = reacquire_lost_slots(_switch_court(0), mesh, mesh)
+    brought = reacquire_lost_slots(_switch_court(1), mesh, mesh)
+
+    assert kept[0].track_state == STATE_LOST
+    assert brought[0].track_state == STATE_TRACKED
+    assert float(brought[0].state.mean[1]) == pytest.approx(5.0, abs=0.5)
+
+
+def test_a_long_full_court_loss_reaches_deeper_boxes() -> None:
+    """After > 4 s away a player may have walked deep; a fresh loss may not."""
+    from tennis_analytics.court.geometry import HALF_LENGTH_M
+    from tennis_analytics.track.slots import _full_reacquire_score
+
+    obs = _observation(0.0, -(HALF_LENGTH_M + 8.0))  # inside +9.5, outside +6
+
+    short = _lost_slot(0, 0.0, -4.0)  # time_since_update_s = 2.0
+    long = replace(short, time_since_update_s=6.0)
+
+    assert _full_reacquire_score(short, obs) == 0.0
+    assert _full_reacquire_score(long, obs) > 0.0
+
+
+def test_a_long_continuous_loss_reaches_deeper_boxes_on_its_own_side() -> None:
+    from tennis_analytics.court.geometry import HALF_LENGTH_M
+
+    deep = _observation(0.0, -(HALF_LENGTH_M + 5.0))  # inside +9.5, outside +3
+    obs_partner = _observation(4.2, -4.2)
+    mesh = [deep, obs_partner]
+
+    kept = reacquire_lost_slots(_switch_court(0, lost_s=2.0), mesh, mesh)
+    brought = reacquire_lost_slots(_switch_court(0, lost_s=6.0), mesh, mesh)
+
+    assert kept[0].track_state == STATE_LOST
+    assert brought[0].track_state == STATE_TRACKED
+
+
+def test_a_fresh_loss_weights_the_court_role_more_than_a_stale_one() -> None:
+    """Recently lost, position still speaks; after a long gap, the kit does."""
+    from tennis_analytics.track.slots import _full_reacquire_score
+
+    baseliner = _lost_slot(0, 0.0, -4.0)
+    right_role = _observation(0.0, -4.0)
+    wrong_role = _observation(0.0, -1.0)
+
+    fresh = replace(baseliner, time_since_update_s=2.0)
+    stale = replace(baseliner, time_since_update_s=6.0)
+
+    fresh_gap = _full_reacquire_score(fresh, right_role) - _full_reacquire_score(
+        fresh, wrong_role
+    )
+    stale_gap = _full_reacquire_score(stale, right_role) - _full_reacquire_score(
+        stale, wrong_role
+    )
+
+    assert fresh_gap > stale_gap

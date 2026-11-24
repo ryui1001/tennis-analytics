@@ -153,6 +153,7 @@ def run_tracking(
         "zone_report": {"out_of_zone": out_of_zone, "unassigned_in_zone": unassigned_in_zone},
         "no_contact_count": no_contact_count,
         "stationary_filtered": stationary_dropped,
+        "end_switch_parity": _max_end_switch_parity(records),
     }
     return TrackingResult(rows=rows, quality=quality)
 
@@ -328,7 +329,16 @@ def _scan(
             unassigned = [mesh[index] for index in assignment.unmatched_observations]
             slots = reacquire_lost_slots(slots, unassigned, mesh, obs_covs=covariances)
         records[t_s] = tuple(slots)
+        was_active = watcher.active
         watcher.observe(t_s, _ys_of(slots))
+        if watcher.active and not was_active:
+            # The end switch just became real (all four crossed inside one
+            # window): from here on the players hold the opposite halves,
+            # and every slot's side expectation flips.
+            slots = [
+                dataclasses.replace(slot, end_switch_parity=slot.end_switch_parity + 1)
+                for slot in slots
+            ]
         prev_t = t_s
 
     watcher.close(prev_t)
@@ -339,6 +349,16 @@ def _is_deep(slot: PlayerSlot) -> bool:
     """Has a live slot's prediction walked near the fence or the sideline?"""
     mean = slot.state.mean
     return abs(float(mean[1])) >= _DEEP_PRED_Y_M or abs(float(mean[0])) >= _DEEP_PRED_X_M
+
+
+def _max_end_switch_parity(records: Mapping[float, tuple[PlayerSlot, ...]]) -> dict[int, int]:
+    """How many end-switch intervals each player's scan closed, by player id."""
+    parity: dict[int, int] = {}
+    for mesh_slots in records.values():
+        for slot in mesh_slots:
+            current = parity.get(slot.player_id, 0)
+            parity[slot.player_id] = max(current, slot.end_switch_parity)
+    return parity
 
 
 def _ys_of(slots: Sequence[PlayerSlot]) -> dict[int, float]:

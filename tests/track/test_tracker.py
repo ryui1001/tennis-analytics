@@ -726,3 +726,20 @@ def test_pixel_bearing_observations_track_with_the_modelled_noise() -> None:
     left_id = _id_near(result, -3.0, -3.2, 0.5)
     end = _row_for(result, left_id, 5.5)
     assert end.x_m is not None and end.x_m > 0.0  # id followed the runner across
+
+
+def test_end_switch_flips_the_slot_parity_reported_in_quality() -> None:
+    observations = _meshes(_switch_runners(), _times(24.0))
+
+    result = run_tracking(observations)
+
+    assert result.quality["switch_events"], "the fixture must contain a switch"
+    assert result.quality["end_switch_parity"] == {1: 1, 2: 1, 3: 1, 4: 1}
+
+
+def test_a_video_without_a_switch_keeps_every_parity_zero() -> None:
+    observations = _meshes(_crossing_runners(), _times(6.0))
+
+    result = run_tracking(observations)
+
+    assert result.quality["end_switch_parity"] == {1: 0, 2: 0, 3: 0, 4: 0}

@@ -132,10 +132,11 @@ def test_a_fifth_observation_in_the_window_rejects_the_window() -> None:
 
 
 def test_pairs_closer_than_one_metre_apart_are_not_an_anchor() -> None:
-    # 手前2人の y 差が0.8 m: 2対2でも窓はアンカーにならない。
+    # 手前2人は y 差0.8 m・x 差0.5 m: 縦にも横にも詰まっていて 2対2 の窓にならない。
+    # （x に開いた並列フォーメーションなら第2パスが通すが、このペアはそれも満たさない。）
     players = [
         (_still(-1.0, -1.5), RED_SHIRT),
-        (_still(1.5, -2.3), RED_SHIRT),
+        (_still(-0.5, -2.3), RED_SHIRT),
         (_still(-0.5, 1.5), BLUE_SHIRT),
         (_still(2.0, 4.0), BLUE_SHIRT),
     ]
@@ -245,3 +246,69 @@ def test_anchor_not_found_when_the_four_never_line_up(never_aligns: str) -> None
 
     with pytest.raises(AnchorNotFoundError):
         find_anchor(observations)
+
+
+# --------------------------------------------------------------------------
+# the parallel second pass
+# --------------------------------------------------------------------------
+
+
+def _parallel_players() -> list[Player]:
+    """Partners standing abreast: the pairs split along x, not along y."""
+    return [
+        (_still(-2.0, -4.5), RED_SHIRT),
+        (_still(2.0, -4.2), RED_SHIRT),
+        (_still(-1.5, 4.2), BLUE_SHIRT),
+        (_still(1.5, 4.5), BLUE_SHIRT),
+    ]
+
+
+def test_a_parallel_line_up_anchors_when_no_stacked_window_holds() -> None:
+    result = find_anchor(_mesh(_parallel_players()))
+
+    assert result.start_t == pytest.approx(0.0)
+    # Slot order is unchanged: near pair by ascending x, then far pair.
+    assert [(s.slot_id, s.team) for s in result.slots] == [
+        (0, "A"),
+        (1, "A"),
+        (2, "B"),
+        (3, "B"),
+    ]
+    assert result.slots[0].initial_observation.contact_m == pytest.approx((-2.0, -4.5))
+    assert result.slots[1].initial_observation.contact_m == pytest.approx((2.0, -4.2))
+    assert result.slots[2].initial_observation.contact_m == pytest.approx((-1.5, 4.2))
+    assert result.slots[3].initial_observation.contact_m == pytest.approx((1.5, 4.5))
+
+
+def test_a_stacked_window_still_wins_over_an_earlier_parallel_one() -> None:
+    """Pass one runs over the whole video before pass two touches anything."""
+    parallel = _mesh(_parallel_players(), [t for t in TIMES if t < 3.0])
+    stacked = _mesh(_default_players(), [t for t in TIMES if t >= 3.0])
+
+    result = find_anchor([*parallel, *stacked])
+
+    assert result.start_t == pytest.approx(3.0)
+
+
+def test_the_parallel_pass_still_demands_two_players_per_side() -> None:
+    lopsided = [
+        (_still(-2.0, -4.5), RED_SHIRT),
+        (_still(2.0, -4.2), RED_SHIRT),
+        (_still(0.0, -1.0), RED_SHIRT),
+        (_still(1.5, 4.5), BLUE_SHIRT),
+    ]
+
+    with pytest.raises(AnchorNotFoundError):
+        find_anchor(_mesh(lopsided))
+
+
+def test_the_parallel_pass_still_demands_separated_partners() -> None:
+    huddled = [
+        (_still(-0.2, -4.5), RED_SHIRT),
+        (_still(0.2, -4.2), RED_SHIRT),
+        (_still(-1.5, 4.2), BLUE_SHIRT),
+        (_still(1.5, 4.5), BLUE_SHIRT),
+    ]
+
+    with pytest.raises(AnchorNotFoundError):
+        find_anchor(_mesh(huddled))
