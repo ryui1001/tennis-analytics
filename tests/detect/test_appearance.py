@@ -9,6 +9,8 @@ the horizon so the projection must fail rather than guess.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import cv2
 import numpy as np
 import pytest
@@ -534,3 +536,168 @@ def test_extract_matches_the_reference_band_median_exactly() -> None:
         expected = AppearanceFeatures(*_reference_features(frame, bbox, cal))
         got = extract_appearance(frame, _observation(bbox), cal)
         assert got == expected, f"bbox={bbox}"
+
+
+def test_hsv_distance_returns_float32() -> None:
+    """float64 over a bbox crop is 2x the memory and bandwidth for no gain."""
+    hsv = np.zeros((4, 6, 3), dtype=np.uint8)
+
+    distance = appearance._hsv_distance(hsv, (10.0, 20.0, 30.0))
+
+    assert distance.dtype == np.float32
+
+
+def test_line_layer_is_allocated_at_the_endpoint_bbox(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The dilation already crops; the layer it draws into must too."""
+    cal = _court_calibration()
+    seen: list[tuple[int, int]] = []
+    real_line = cv2.line
+
+    def recorder(img: np.ndarray, *args: object, **kwargs: object):
+        seen.append(img.shape[:2])
+        return real_line(img, *args, **kwargs)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(appearance.cv2, "line", recorder)
+
+    appearance._court_and_line_masks_u8(cal, (FRAME_H, FRAME_W))
+
+    assert seen, "the painted line layer must still be drawn"
+    assert all(h < FRAME_H and w < FRAME_W for h, w in seen)
+
+
+def test_cropped_line_layer_is_bit_identical_to_the_full_frame_one() -> None:
+    """Drawing on a cropped layer must paint exactly what the full frame did."""
+    cal = _court_calibration()
+    height, width = FRAME_H, FRAME_W
+    thickness = max(3, round(width * 0.01))
+    radius = max(2, round(width * 0.004))
+    kernel = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1)
+    )
+    layer = np.zeros((height, width), dtype=np.uint8)
+    for line in court_markings():
+        ends = to_image_pixels(cal, np.array([line.p0, line.p1], dtype=float))
+        cv2.line(
+            layer,
+            (round(ends[0][0]), round(ends[0][1])),
+            (round(ends[1][0]), round(ends[1][1])),
+            255,
+            thickness,
+        )
+    expected = cv2.dilate(layer, kernel)
+
+    _, line_u8 = appearance._court_and_line_masks_u8(cal, (height, width))
+
+    assert np.array_equal(line_u8, expected)
+
+
+def test_fast_context_matches_the_full_context() -> None:
+    cal = _court_calibration()
+    frame = _paint_court(cal, with_markings=True)
+    bbox = _open_bbox(cal, width=120.0, height=220.0)
+    _paint_person(
+        frame,
+        bbox,
+        shirt=SHIRT_RED_BGR,
+        short=SHORT_BLUE_BGR,
+        shoe=SHOE_WHITE_BGR,
+    )
+    obs = _observation(bbox)
+
+    full = extract_appearance(
+        frame, obs, cal, context=prepare_appearance_context(frame, cal)
+    )
+    cache = appearance.AppearanceMaskCache()
+    fast_context = cache.prepare(frame, cal, shot_start_s=0.0, timestamp=0.0)
+    fast = extract_appearance(frame, obs, cal, context=fast_context)
+
+    assert fast_context.hsv is None
+    assert fast == full
+
+
+def test_mask_cache_reuses_masks_for_the_same_rounded_geometry() -> None:
+    """Drift nudges the projection by fractions of a pixel; the rounded masks
+    are the same arrays, so a whole shot pays one fill and one dilation."""
+    cal = _court_calibration()
+    frame = _paint_court(cal, with_markings=True)
+    cache = appearance.AppearanceMaskCache()
+
+    first = cache.prepare(frame, cal, shot_start_s=0.0, timestamp=0.0)
+    nudge = replace(
+        cal,
+        H=np.array([[1.0, 0.0, 1e-3], [0.0, 1.0, 2e-3], [0.0, 0.0, 1.0]]) @ cal.H,
+    )
+    near = cache.prepare(frame, nudge, shot_start_s=0.0, timestamp=0.1)
+    assert near.court_u8 is first.court_u8
+    assert near.line_u8 is first.line_u8
+
+    shifted = replace(
+        cal,
+        H=np.array([[1.0, 0.0, 3.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]) @ cal.H,
+    )
+    moved = cache.prepare(frame, shifted, shot_start_s=0.0, timestamp=0.2)
+    assert moved.court_u8 is not first.court_u8
+
+
+def test_surface_is_reused_within_half_a_second_of_the_same_shot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lighting moves slowly inside one shot; re-measuring every frame is waste."""
+    cal = _court_calibration()
+    frame = _paint_court(cal, with_markings=True)
+    calls: list[int] = []
+    real = appearance._court_surface_colour_strided
+
+    def recorder(*args: object, **kwargs: object):
+        calls.append(1)
+        return real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(appearance, "_court_surface_colour_strided", recorder)
+    cache = appearance.AppearanceMaskCache()
+
+    first = cache.prepare(frame, cal, shot_start_s=0.0, timestamp=1.0)
+    reuse = cache.prepare(frame, cal, shot_start_s=0.0, timestamp=1.4)
+    assert len(calls) == 1
+    assert reuse.surface_hsv == first.surface_hsv
+
+    cache.prepare(frame, cal, shot_start_s=0.0, timestamp=1.6)
+    assert len(calls) == 2
+
+    cache.prepare(frame, cal, shot_start_s=30.0, timestamp=1.6)
+    assert len(calls) == 3
+
+
+def test_extract_with_fast_context_never_converts_the_full_frame(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 4K BGR->HSV conversion costs tens of ms; the bbox crop costs under 1."""
+    cal = _court_calibration()
+    frame = _paint_court(cal, with_markings=True)
+    bbox = _open_bbox(cal, width=120.0, height=220.0)
+    _paint_person(
+        frame,
+        bbox,
+        shirt=SHIRT_RED_BGR,
+        short=SHORT_BLUE_BGR,
+        shoe=SHOE_WHITE_BGR,
+    )
+    obs = _observation(bbox)
+    cache = appearance.AppearanceMaskCache()
+    fast_context = cache.prepare(frame, cal, shot_start_s=0.0, timestamp=0.0)
+
+    shapes: list[tuple[int, int]] = []
+    real = appearance.cv2.cvtColor
+
+    def recorder(src: np.ndarray, code: int, *args: object, **kwargs: object):
+        shapes.append(src.shape[:2])
+        return real(src, code, *args, **kwargs)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(appearance.cv2, "cvtColor", recorder)
+
+    features = extract_appearance(frame, obs, cal, context=fast_context)
+
+    xi0, yi0, xi1, yi1 = _clipped_crop(bbox)
+    assert shapes == [(yi1 - yi0, xi1 - xi0)]
+    assert features.shirt_hsv is not None

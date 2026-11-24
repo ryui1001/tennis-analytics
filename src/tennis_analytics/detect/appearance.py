@@ -68,6 +68,97 @@ class AppearanceContext:
         )
 
 
+@dataclass(frozen=True)
+class FastAppearanceContext:
+    """Court/line masks and surface colour with no full-frame HSV array.
+
+    ``hsv`` is always ``None``: ``extract_appearance`` converts only the bbox
+    crop it actually reads, which is what keeps a 4K frame affordable when
+    every frame of a shot pays for the masks only once.
+    """
+
+    hsv: None
+    court_u8: np.ndarray
+    line_u8: np.ndarray
+    surface_hsv: tuple[float, float, float] | None
+
+
+class AppearanceMaskCache:
+    """Per-shot court/line masks and surface colour, reused across frames.
+
+    The masks depend only on the calibration's *rounded* pixel geometry, so
+    consecutive frames of one drifting shot whose projection rounds identically
+    share one pair of arrays. The surface colour is measured on a strided
+    sample of the court's bounding box and reused for ``SURFACE_REUSE_S``
+    within the same shot: lighting moves slowly, and a full-resolution median
+    per frame is not worth the last decimal.
+    """
+
+    SURFACE_REUSE_S = 0.5
+    SURFACE_STRIDE = 2
+
+    def __init__(self) -> None:
+        self._masks: dict[tuple, tuple[np.ndarray, np.ndarray]] = {}
+        self._surface_shot: float | None = None
+        self._surface_time: float | None = None
+        self._surface: tuple[float, float, float] | None = None
+
+    def prepare(
+        self,
+        frame_bgr: np.ndarray,
+        cal: Calibration,
+        *,
+        shot_start_s: float,
+        timestamp: float,
+    ) -> FastAppearanceContext:
+        """Return the frame's masks and surface colour, reusing what still fits."""
+        key = _rounded_court_geometry(cal)
+        entry = self._masks.get(key)
+        if entry is None:
+            if len(self._masks) >= 4:
+                self._masks.clear()
+            entry = _court_and_line_masks_u8(cal, frame_bgr.shape)
+            self._masks[key] = entry
+        court_u8, line_u8 = entry
+
+        reusable = (
+            self._surface is not None
+            and self._surface_shot == shot_start_s
+            and self._surface_time is not None
+            and abs(timestamp - self._surface_time) <= self.SURFACE_REUSE_S
+        )
+        if not reusable:
+            self._surface = (
+                _court_surface_colour_strided(
+                    frame_bgr, court_u8, line_u8, self.SURFACE_STRIDE
+                )
+                if court_u8.any()
+                else None
+            )
+            self._surface_shot = shot_start_s
+            self._surface_time = timestamp
+        return FastAppearanceContext(
+            hsv=None, court_u8=court_u8, line_u8=line_u8, surface_hsv=self._surface
+        )
+
+
+def _rounded_court_geometry(cal: Calibration) -> tuple:
+    """Hashable rounded-pixel identity of a calibration's court projection."""
+    parts: list[object] = []
+    polygon = to_image_pixels(cal, COURT_CORNERS_M)
+    if np.all(np.isfinite(polygon)):
+        parts.append(tuple(np.round(polygon).astype(np.int64).ravel().tolist()))
+    else:
+        parts.append(None)
+    ends_list: list[tuple] = []
+    for line in court_markings():
+        ends = to_image_pixels(cal, np.array([line.p0, line.p1], dtype=float))
+        if np.all(np.isfinite(ends)):
+            ends_list.append(tuple(np.round(ends).astype(np.int64).ravel().tolist()))
+    parts.append(tuple(ends_list))
+    return tuple(parts)
+
+
 def prepare_appearance_context(
     frame_bgr: np.ndarray, cal: Calibration
 ) -> AppearanceContext:
@@ -89,7 +180,7 @@ def extract_appearance(
     obs: PersonObservation,
     cal: Calibration,
     *,
-    context: AppearanceContext | None = None,
+    context: AppearanceContext | FastAppearanceContext | None = None,
 ) -> AppearanceFeatures:
     """Return the appearance features for ``obs``'s bbox, or ``None`` per feature.
 
@@ -112,7 +203,10 @@ def extract_appearance(
 
     if context is None:
         context = prepare_appearance_context(frame_bgr, cal)
-    hsv_crop = context.hsv[yi0:yi1, xi0:xi1]
+    if context.hsv is None:
+        hsv_crop = cv2.cvtColor(frame_bgr[yi0:yi1, xi0:xi1], cv2.COLOR_BGR2HSV)
+    else:
+        hsv_crop = context.hsv[yi0:yi1, xi0:xi1]
     court_crop = context.court_u8[yi0:yi1, xi0:xi1] > 0
     exclude_crop = context.line_u8[yi0:yi1, xi0:xi1] > 0
     if context.surface_hsv is not None and court_crop.any():
@@ -248,12 +342,7 @@ def _court_and_line_masks_u8(
             if np.all(np.isfinite(ends)):
                 endpoints.append(ends)
         if endpoints:
-            layer = np.zeros((height, width), dtype=np.uint8)
             thickness = max(3, round(width * 0.01))
-            for ends in endpoints:
-                p0 = (round(ends[0][0]), round(ends[0][1]))
-                p1 = (round(ends[1][0]), round(ends[1][1]))
-                cv2.line(layer, p0, p1, 255, thickness)
             radius = max(2, round(width * 0.004))
             kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
             xs = np.concatenate([ends[:, 0] for ends in endpoints])
@@ -264,7 +353,15 @@ def _court_and_line_masks_u8(
             by0 = max(0, int(np.floor(ys.min())) - pad)
             by1 = min(height, int(np.ceil(ys.max())) + pad + 1)
             if bx1 > bx0 and by1 > by0:
-                line_u8[by0:by1, bx0:bx1] = cv2.dilate(layer[by0:by1, bx0:bx1], kernel)
+                # The layer is allocated at the padded endpoint box, not the
+                # frame: every drawn pixel lies inside it, so the crop holds
+                # the full frame's content and the dilation sees the same zeros.
+                layer = np.zeros((by1 - by0, bx1 - bx0), dtype=np.uint8)
+                for ends in endpoints:
+                    p0 = (round(ends[0][0]) - bx0, round(ends[0][1]) - by0)
+                    p1 = (round(ends[1][0]) - bx0, round(ends[1][1]) - by0)
+                    cv2.line(layer, p0, p1, 255, thickness)
+                line_u8[by0:by1, bx0:bx1] = cv2.dilate(layer, kernel)
     except (ValueError, cv2.error):
         pass
     return court_u8, line_u8
@@ -287,6 +384,32 @@ def _court_surface_colour_u8(
     return _uint8_hist_median_3ch(roi_hsv, roi_mask, n)
 
 
+def _court_surface_colour_strided(
+    frame_bgr: np.ndarray,
+    court_u8: np.ndarray,
+    line_u8: np.ndarray,
+    stride: int,
+) -> tuple[float, float, float] | None:
+    """Median HSV of the court surface from a strided sample of its bounding box.
+
+    The surface colour gates a 40-unit colour test, so a median over every
+    other pixel of the court's bounding box answers it as well as the full
+    median while converting a fraction of the frame.
+    """
+    x, y, w, h = cv2.boundingRect(court_u8)
+    if w == 0 or h == 0:
+        return None
+    roi_court = court_u8[y : y + h, x : x + w][::stride, ::stride]
+    roi_line = line_u8[y : y + h, x : x + w][::stride, ::stride]
+    roi_mask = cv2.bitwise_and(roi_court, cv2.bitwise_not(roi_line))
+    n = int(cv2.countNonZero(roi_mask))
+    if n == 0:
+        return None
+    crop = frame_bgr[y : y + h, x : x + w][::stride, ::stride]
+    roi_hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    return _uint8_hist_median_3ch(roi_hsv, roi_mask, n)
+
+
 def _court_surface_colour(
     hsv: np.ndarray, court_region: np.ndarray, line_mask: np.ndarray
 ) -> tuple[float, float, float] | None:
@@ -297,10 +420,15 @@ def _court_surface_colour(
 
 
 def _hsv_distance(hsv: np.ndarray, target: tuple[float, float, float]) -> np.ndarray:
-    """Per-pixel distance to a target HSV, treating hue as a circle over 0..180."""
-    hue = hsv[:, :, 0].astype(np.float64)
-    hue_delta = np.abs(hue - target[0])
-    hue_delta = np.minimum(hue_delta, 180.0 - hue_delta)
-    sat_delta = hsv[:, :, 1].astype(np.float64) - target[1]
-    val_delta = hsv[:, :, 2].astype(np.float64) - target[2]
-    return np.sqrt(hue_delta**2 + sat_delta**2 + val_delta**2)
+    """Per-pixel float32 distance to a target HSV, hue circular over 0..180.
+
+    8-bit channels span at most ~372 units of distance, far inside float32's
+    exact-integer range, so the wider type would only double the bandwidth of
+    the one test that runs on every bbox pixel.
+    """
+    hue = hsv[:, :, 0].astype(np.float32)
+    hue_delta = np.abs(hue - np.float32(target[0]))
+    hue_delta = np.minimum(hue_delta, np.float32(180.0) - hue_delta)
+    sat_delta = hsv[:, :, 1].astype(np.float32) - np.float32(target[1])
+    val_delta = hsv[:, :, 2].astype(np.float32) - np.float32(target[2])
+    return np.sqrt(hue_delta * hue_delta + sat_delta * sat_delta + val_delta * val_delta)

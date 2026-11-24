@@ -415,3 +415,42 @@ def test_prefetch_frames_reraises_source_errors() -> None:
 
     with pytest.raises(ValueError, match="decode failed"):
         list(module._prefetch_frames(broken()))
+
+
+def test_prefetch_and_batch_sizes_match_the_gpu_pipeline() -> None:
+    """A deeper queue and larger batch keep the A6000 fed between decodes."""
+    module = _load_export_module()
+    assert module.PREFETCH_QUEUE_SIZE == 32
+    assert module.BATCH_FRAMES == 16
+
+
+def test_detect_batch_rejecting_cals_falls_back_to_per_frame_detect(
+    tmp_path: Path,
+) -> None:
+    """A mock ``detect_batch(frames)`` raises TypeError on the cals argument.
+
+    The export must notice once and keep exporting through ``detect`` rather
+    than dying on the first batch.
+    """
+    video = _prepare(tmp_path)
+    plan = _two_person_plan()
+    out_seq = tmp_path / "out-seq"
+    out_fallback = tmp_path / "out-fallback"
+    seq = _run(video, out_seq, tmp_path / "cache", plan)
+    assert seq.returncode == 0, seq.stderr
+    fallback = _run(
+        video,
+        out_fallback,
+        tmp_path / "cache",
+        plan,
+        backend="s3_typeerror_stub",
+        module="fixtures.s3_typeerror_stub_backend",
+    )
+    assert fallback.returncode == 0, fallback.stderr
+    assert (
+        (out_fallback / video.stem / "observations.csv").read_text(encoding="utf-8")
+        == (out_seq / video.stem / "observations.csv").read_text(encoding="utf-8")
+    )
+    report = _report(out_fallback / video.stem)
+    assert report["frames_kept"] == GRID_FRAMES
+    assert report["detections"] == 2 * GRID_FRAMES
