@@ -617,3 +617,64 @@ def test_load_models_skips_to_cuda_for_engine_weights(
     assert len(moved) == 1
     assert moved[0][1] == "cuda"
     assert moved[0][0].endswith("yolo11s-pose.pt")
+
+
+def test_sole_contact_extrapolates_from_joints_when_the_bbox_is_clipped() -> None:
+    """Feet off-frame: the bbox bottom is not the sole, the joints say where it is.
+
+    Knee at y=650 (0.50 m of standing height) and hip at y=450 (0.93 m) fix
+    the person's scale at 200/0.43 px/m, so the ground line sits at
+    650 + 0.50 * scale - below the frame edge, which is exactly the point.
+    """
+    from tennis_analytics.detect.yolo_pose import (
+        SOLE_EXTRAPOLATION_CONF,
+        _sole_contact,
+    )
+
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    bbox = (600.0, 400.0, 700.0, 719.0)
+    key_px = {"left_knee": (640.0, 650.0), "left_hip": (650.0, 450.0)}
+    key_conf = {"left_knee": 0.6, "left_hip": 0.6}
+
+    (u, v), conf = _sole_contact(frame, key_px, key_conf, bbox)
+
+    scale = 200.0 / 0.43
+    assert conf == pytest.approx(SOLE_EXTRAPOLATION_CONF)
+    assert v == pytest.approx(650.0 + 0.5 * scale, abs=1e-6)
+    assert u == pytest.approx(640.0 - 0.05 * (v - 650.0), abs=1e-6)
+    assert v > 719.0  # off-frame contact is reported, not clamped to the edge
+
+
+def test_sole_extrapolation_confidence_is_0_22() -> None:
+    from tennis_analytics.detect.yolo_pose import SOLE_EXTRAPOLATION_CONF
+
+    assert SOLE_EXTRAPOLATION_CONF == 0.22
+
+
+def test_clipped_bbox_without_two_trusted_joints_keeps_the_bbox_fallback() -> None:
+    import tennis_analytics.detect.yolo_pose as yp
+
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    bbox = (600.0, 400.0, 700.0, 719.0)
+    key_px = {"left_knee": (640.0, 650.0), "left_hip": (650.0, 450.0)}
+    key_conf = {"left_knee": 0.6, "left_hip": 0.1}  # hip below ANKLE_PRESENT_CONF
+
+    (u, v), conf = yp._sole_contact(frame, key_px, key_conf, bbox)
+
+    assert (u, v) == pytest.approx((650.0, 719.0))
+    assert conf == pytest.approx(yp.BBOX_FALLBACK_CONTACT_CONF)
+
+
+def test_unclipped_bbox_without_ankles_still_uses_the_bbox_bottom() -> None:
+    """The bottom edge is trustworthy when the frame does not cut the person."""
+    import tennis_analytics.detect.yolo_pose as yp
+
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    bbox = (600.0, 300.0, 700.0, 500.0)
+    key_px = {"left_knee": (640.0, 460.0), "left_hip": (650.0, 350.0)}
+    key_conf = {"left_knee": 0.6, "left_hip": 0.6}
+
+    (u, v), conf = yp._sole_contact(frame, key_px, key_conf, bbox)
+
+    assert (u, v) == pytest.approx((650.0, 500.0))
+    assert conf == pytest.approx(yp.BBOX_FALLBACK_CONTACT_CONF)

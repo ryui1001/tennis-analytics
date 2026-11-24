@@ -56,6 +56,26 @@ ANKLE_INDICES = (15, 16)
 ANKLE_PRESENT_CONF = 0.2
 ANKLE_SOLE_OFFSET_RATIO = 0.06
 BBOX_FALLBACK_CONTACT_CONF = 0.3
+SOLE_EXTRAPOLATION_CONF = 0.22
+"""Confidence for a ground contact fitted from upper-body joints.
+
+When the bbox bottom is cut off by the frame edge the bottom centre is not a
+sole, and no ankle is trusted; the visible knee/hip/shoulder joints still
+say where the ground line is, but only as a low-confidence extrapolation.
+"""
+
+_FRAME_BOTTOM_SOLE_MARGIN_PX = 4.0
+"""How close to the frame's bottom edge counts as the bbox being clipped."""
+
+_JOINT_STAND_HEIGHT_M = {
+    "left_shoulder": 1.42,
+    "right_shoulder": 1.42,
+    "left_hip": 0.93,
+    "right_hip": 0.93,
+    "left_knee": 0.50,
+    "right_knee": 0.50,
+}
+"""Metres above the sole each joint sits at, for a standing adult."""
 GPU_MEMORY_CAP_BYTES = 3 * 1024**3
 
 _CROP_PAD_X = 0.20
@@ -372,13 +392,53 @@ def _project_keypoints(
     return key_px, key_conf
 
 
+def _extrapolated_sole(
+    key_px: dict[str, tuple[float, float]],
+    key_conf: dict[str, float],
+) -> tuple[float, float] | None:
+    """Fit the ground line from visible knee/hip/shoulder joints, or refuse.
+
+    Each joint sits at a known fraction of standing height, so two or more
+    of them at different heights fix this person's pixels-per-metre and the
+    ground line below them: ``y_j ≈ ground_y - scale * height_j``. The x
+    follows the same least-squares body axis down to the ground. A fit that
+    is not a standing person (wrong sign, absurd scale, ground above the
+    lowest joint) is refused, never reported.
+    """
+    xs: list[float] = []
+    ys: list[float] = []
+    heights: list[float] = []
+    for name, height_m in _JOINT_STAND_HEIGHT_M.items():
+        if name in key_px and key_conf.get(name, 0.0) >= ANKLE_PRESENT_CONF:
+            px, py = key_px[name]
+            xs.append(px)
+            ys.append(py)
+            heights.append(height_m)
+    if len(ys) < 2 or max(heights) - min(heights) < 0.3:
+        return None
+    y = np.asarray(ys)
+    x = np.asarray(xs)
+    h = np.asarray(heights)
+    fit = np.linalg.lstsq(np.column_stack([-h, np.ones_like(h)]), y, rcond=None)[0]
+    scale, ground_y = float(fit[0]), float(fit[1])
+    if not 10.0 <= scale <= 5000.0 or ground_y < float(np.max(y)):
+        return None
+    axis = np.linalg.lstsq(np.column_stack([y, np.ones_like(y)]), x, rcond=None)[0]
+    return float(axis[0] * ground_y + axis[1]), ground_y
+
+
 def _sole_contact(
     frame_bgr: np.ndarray,
     key_px: dict[str, tuple[float, float]],
     key_conf: dict[str, float],
     bbox: tuple[float, float, float, float],
 ) -> tuple[tuple[float, float], float]:
-    """Ground contact from visible ankles, else the bbox bottom fallback."""
+    """Ground contact from visible ankles, else the bbox bottom fallback.
+
+    One case beats the plain fallback: a bbox clipped by the frame's bottom
+    edge has no trustworthy bottom, so the sole is extrapolated from the
+    visible body joints instead - at a confidence that says so.
+    """
     _, y0, _, y1 = bbox
     ankles = [
         key_px[COCO_KEY_NAMES[i]]
@@ -390,6 +450,10 @@ def _sole_contact(
         sole_y = min(y1, mean_ankle_y + ANKLE_SOLE_OFFSET_RATIO * (y1 - y0))
         est = estimate_contact(frame_bgr, ankles, sole_y)
         return est.px, est.conf
+    if y1 >= frame_bgr.shape[0] - _FRAME_BOTTOM_SOLE_MARGIN_PX:
+        extrapolated = _extrapolated_sole(key_px, key_conf)
+        if extrapolated is not None:
+            return extrapolated, SOLE_EXTRAPOLATION_CONF
     return bbox_bottom_center(bbox), BBOX_FALLBACK_CONTACT_CONF
 
 

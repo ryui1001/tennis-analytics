@@ -628,3 +628,71 @@ def test_a_long_step_is_kept_when_no_unmatched_slot_is_much_closer() -> None:
 
     assert filtered.matches == ((0, 0),)
     assert filtered.unmatched_slots == (1,)
+
+
+# --------------------------------------------------------------------------
+# stationary crowd and the deep continuation zone
+# --------------------------------------------------------------------------
+
+
+def test_stationary_crowd_outside_the_lines_is_filtered_before_the_anchor() -> None:
+    """A spectator holding one spot for 10 s never reaches the anchor search."""
+    times = _times(20.0)
+    observations = _meshes(_calm_runners(), times)
+    spectator = AppearanceSample(
+        height_m=1.60,
+        width_m=0.40,
+        shirt_hsv=(30.0, 60.0, 60.0),
+        short_hsv=BLACK_SHORTS,
+        shoe_hsv=(90.0, 50.0, 50.0),
+    )
+    for t_s in times:
+        if t_s >= 10.0:  # stands at (6.5, 14.0): outside the lines, in the zone
+            observations.append(
+                TrackObservation(
+                    t_s=t_s,
+                    det_index=9,
+                    shot_start_s=0.0,
+                    contact_m=(6.5, 14.0),
+                    confidence=0.7,
+                    contact_conf=0.7,
+                    appearance=spectator,
+                )
+            )
+
+    result = run_tracking(observations)
+
+    assert result.quality["stationary_filtered"] >= 10
+    assert {row.player_id for row in result.rows} == {1, 2, 3, 4}
+    assert all(row.track_state == "tracked" for row in result.rows)
+
+
+def _deep_runners() -> list[_Runner]:
+    """Runner 4 chases a ball deep past the court-zone edge and stops there."""
+
+    def deep(t_s: float) -> tuple[float, float]:
+        return 2.5, min(6.0 + 0.8 * t_s, 19.0)
+
+    return [
+        _Runner(_straight((-2.0, -4.0), (0.2, 0.0))),
+        _Runner(_straight((1.5, -5.5), (-0.15, 0.0)), shoe=SHOE_B),
+        _Runner(_straight((-1.0, 3.0), (0.0, 0.2)), shirt=BLUE_SHIRT),
+        _Runner(deep, shirt=BLUE_SHIRT, shoe=SHOE_B),
+    ]
+
+
+def test_deep_slot_keeps_tracking_beyond_the_court_zone() -> None:
+    """Past y = 17.385 the court meshes run dry; the continuation zone does not.
+
+    The runner leaves the court zone around t = 14.2 s. Without the deep-slot
+    continuation meshes the slot would go lost shortly after; with them it
+    keeps updating from the wider ring all the way to y = 19 m.
+    """
+    observations = _meshes(_deep_runners(), _times(20.0))
+
+    result = run_tracking(observations)
+
+    deep_id = _id_near(result, 2.5, 6.4, 0.5)
+    late = _row_for(result, deep_id, 19.5)
+    assert late.track_state == "tracked"
+    assert late.y_m is not None and abs(late.y_m - 19.0) < 0.5

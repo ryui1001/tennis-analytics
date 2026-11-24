@@ -66,7 +66,12 @@ class AppearanceSample:
 
 @dataclass(frozen=True)
 class TrackObservation:
-    """One cached detection: when, where in court metres (or not measured), how sure."""
+    """One cached detection: when, where in court metres (or not measured), how sure.
+
+    ``bbox_px`` and ``contact_px`` carry the image-space evidence behind the
+    metres; they default to ``None`` so hand-built observations (tests, other
+    producers) stay valid, and an empty pixel contact cell loads as ``None``.
+    """
 
     t_s: float
     det_index: int
@@ -75,6 +80,8 @@ class TrackObservation:
     confidence: float
     contact_conf: float
     appearance: AppearanceSample
+    bbox_px: tuple[float, float, float, float] | None = None
+    contact_px: tuple[float, float] | None = None
 
 
 class ObservationFileError(ValueError):
@@ -173,10 +180,13 @@ def _row_to_observation(row: Sequence[str], line_no: int) -> TrackObservation:
         det_index = int(det_text)
     except ValueError as error:
         raise ObservationFileError(line_no, f"det_index is not an integer: {det_text!r}") from error
-    # The pixel contact is not part of TrackObservation, but a garbage cell in
-    # it still means the cache is corrupt.
-    _optional_number(row, line_no, "contact_u")
-    _optional_number(row, line_no, "contact_v")
+    # The pixel columns are evidence now, but a garbage cell in one still
+    # means the cache is corrupt: every number is parsed even where it is
+    # only kept for the debug overlay.
+    contact_u = _optional_number(row, line_no, "contact_u")
+    contact_v = _optional_number(row, line_no, "contact_v")
+    if (contact_u is None) != (contact_v is None):
+        raise ObservationFileError(line_no, "contact_u and contact_v must be both empty or both set")
     x_m = _optional_number(row, line_no, "x_m")
     y_m = _optional_number(row, line_no, "y_m")
     if (x_m is None) != (y_m is None):
@@ -195,4 +205,11 @@ def _row_to_observation(row: Sequence[str], line_no: int) -> TrackObservation:
             short_hsv=_band(row, line_no, "short_h"),
             shoe_hsv=_band(row, line_no, "shoe_h"),
         ),
+        bbox_px=(
+            _number(row, line_no, "x0"),
+            _number(row, line_no, "y0"),
+            _number(row, line_no, "x1"),
+            _number(row, line_no, "y1"),
+        ),
+        contact_px=None if contact_u is None else (contact_u, contact_v),
     )
