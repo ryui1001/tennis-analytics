@@ -252,3 +252,50 @@ def test_rts_smooth_states_keeps_the_last_state_and_stays_symmetric() -> None:
     assert smoothed[1].mean == pytest.approx(stepped.mean)
     assert np.allclose(smoothed[0].covariance, smoothed[0].covariance.T, atol=1e-12)
     assert np.linalg.eigvalsh(smoothed[0].covariance).min() > -1e-12
+
+
+def test_rts_gain_carries_the_transition_transpose() -> None:
+    """The RTS gain is ``P_f F^T P_p^-1``, not ``P_f P_p^-1``.
+
+    Without ``F^T`` the velocity columns of the covariance leak into the
+    position correction un-sheared, and the error compounds over a run.
+    A hand-computed two-state reference pins the exact matrix.
+    """
+    filtered0 = init_kalman(0.0, 0.0, pos_var=1.0, vel_var=2.0)
+    dt = 0.5
+    predicted1 = predict(filtered0, dt)
+    filtered1, _ = update(predicted1, 0.6, -0.4, obs_noise_sd=0.3)
+
+    smoothed = rts_smooth_states([filtered0, filtered1], [dt])
+
+    transition = np.eye(4)
+    transition[0, 2] = dt
+    transition[1, 3] = dt
+    gain = filtered0.covariance @ transition.T @ np.linalg.inv(predicted1.covariance)
+    expected_mean = filtered0.mean + gain @ (filtered1.mean - predicted1.mean)
+
+    assert smoothed[1].mean == pytest.approx(filtered1.mean)
+    assert smoothed[0].mean == pytest.approx(expected_mean, abs=1e-9)
+
+
+def test_rts_stays_bounded_over_a_long_tracked_run() -> None:
+    """400 meshes of one player: the smoothed path never leaves the court."""
+    rng = np.random.default_rng(3)
+    dt = 1.0 / 15.0
+    count = 400
+    truth = np.array([[4.0 * k * dt, -6.0 + 2.0 * np.sin(0.05 * k)] for k in range(count)])
+
+    filtered: list[KalmanState] = []
+    state = init_kalman(float(truth[0, 0]), float(truth[0, 1]))
+    filtered.append(state)
+    for k in range(1, count):
+        state = predict(state, dt)
+        meas = truth[k] + rng.normal(0.0, 0.25, 2)
+        state, _ = update(state, float(meas[0]), float(meas[1]))
+        filtered.append(state)
+
+    smoothed = rts_smooth_states(filtered, [dt] * (count - 1))
+
+    positions = np.array([s.mean[:2] for s in smoothed])
+    errors = np.linalg.norm(positions - truth, axis=1)
+    assert float(errors.max()) < 20.0

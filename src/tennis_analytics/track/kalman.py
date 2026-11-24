@@ -193,9 +193,10 @@ def rts_smooth_states(
         return []
     smoothed = list(filtered)
     for index in range(len(filtered) - 2, -1, -1):
+        transition = _transition(dt_s[index])
         predicted = predict(filtered[index], dt_s[index], process_noise_sd=process_noise_sd)
-        # C = P_f P_p^-1: how much of the smoothed future belongs here.
-        gain = filtered[index].covariance @ np.linalg.inv(predicted.covariance)
+        # C = P_f F^T P_p^-1: how much of the smoothed future belongs here.
+        gain = filtered[index].covariance @ transition.T @ np.linalg.inv(predicted.covariance)
         mean = filtered[index].mean + gain @ (smoothed[index + 1].mean - predicted.mean)
         covariance = (
             filtered[index].covariance
