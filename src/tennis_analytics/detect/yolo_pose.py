@@ -13,6 +13,7 @@ so callers that only do geometry or court calibration never pay torch's import c
 from __future__ import annotations
 
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -79,22 +80,66 @@ def _ensure_cuda_cap() -> str:
     return "cuda"
 
 
+def _resolve_weights_path(weights: str) -> str:
+    """A path Ultralytics can open, resolving repo-relative names robustly.
+
+    Relative names are tried against the working directory first and then
+    against the repository root, so a script launched from anywhere finds
+    ``weights/yolo11s.pt``. An unknown name is returned unchanged so
+    Ultralytics can still resolve its own model aliases (``yolo11n.pt``).
+    """
+    path = Path(weights).expanduser()
+    if path.is_file():
+        return str(path.resolve())
+    candidate = Path(__file__).resolve().parents[3] / weights
+    if candidate.is_file():
+        return str(candidate)
+    return weights
+
+
+def _is_engine(weights: str) -> bool:
+    """True for a TensorRT engine path, which already lives on the GPU."""
+    return str(weights).lower().endswith(".engine")
+
+
 def _load_models(
     det_weights: str, pose_weights: str, device: str
 ) -> tuple[Any, Any]:
     from ultralytics import YOLO
 
-    det_model = YOLO(det_weights)
-    pose_model = YOLO(pose_weights)
+    det_model = YOLO(_resolve_weights_path(det_weights))
+    pose_model = YOLO(_resolve_weights_path(pose_weights))
     if device == "cuda":
         torch = _import_torch()
         try:
-            det_model.to("cuda")
-            pose_model.to("cuda")
+            # An .engine is a compiled GPU artifact; .to() would raise.
+            if not _is_engine(det_weights):
+                det_model.to("cuda")
+            if not _is_engine(pose_weights):
+                pose_model.to("cuda")
         except torch.cuda.OutOfMemoryError:
             det_model.to("cpu")
             pose_model.to("cpu")
     return det_model, pose_model
+
+
+def _aligned_imgsz(
+    frame_shape: tuple[int, ...], target_long_side: int, stride: int = 32
+) -> int:
+    """The stride-aligned inference size for ``frame_shape`` near the target.
+
+    Ultralytics resizes the long side to ``imgsz`` and rounds the short side
+    up to a multiple of the network stride, so a fixed-shape TensorRT engine
+    only sees the size it was built for when ``imgsz`` itself is a multiple
+    of ``stride``. The result is the nearest such multiple to the target,
+    never upscaling past the frame's own long side by more than rounding.
+    """
+    height, width = int(frame_shape[0]), int(frame_shape[1])
+    long_side = max(height, width)
+    if long_side <= 0:
+        raise ValueError("frame shape must be positive")
+    target = min(float(target_long_side), float(long_side))
+    return int(max(stride, round(target / stride) * stride))
 
 
 def _bbox_near_court(
@@ -135,6 +180,52 @@ def _bbox_near_court(
     )
 
 
+def _bboxes_near_court_mask(
+    bboxes: Sequence[tuple[float, float, float, float]],
+    cal: Calibration,
+    *,
+    margin_x_m: float = 2.5,
+    margin_y_m: float = 5.0,
+) -> np.ndarray:
+    """Vectorized near-court gate for every detection of one frame.
+
+    The same four candidate points per bbox as :func:`_bbox_near_court`, all
+    projected in a single call. A bbox whose projection is non-finite is
+    kept; when the projector itself refuses (a point on the horizon), each
+    bbox is asked alone so one bad point cannot silence the gate for the
+    whole frame.
+    """
+    if len(bboxes) == 0:
+        return np.zeros(0, dtype=bool)
+    arr = np.asarray(bboxes, dtype=float).reshape(-1, 4)
+    x0, y0, x1, y1 = arr[:, 0], arr[:, 1], arr[:, 2], arr[:, 3]
+    mid_x = (x0 + x1) / 2.0
+    points = np.concatenate(
+        [
+            np.stack([mid_x, y1], axis=1),
+            np.stack([mid_x, y1 - 0.25 * (y1 - y0)], axis=1),
+            np.stack([x0, y1], axis=1),
+            np.stack([x1, y1], axis=1),
+        ],
+        axis=0,
+    )
+    x_limit = HALF_WIDTH_M + COURT_MARGIN_X_M + margin_x_m
+    y_limit = HALF_LENGTH_M + COURT_MARGIN_Y_M + margin_y_m
+    try:
+        metres = np.asarray(to_court_meters(cal, points), dtype=float)
+    except (ValueError, FloatingPointError):
+        return np.array(
+            [_bbox_near_court(tuple(bbox), cal, margin_m=margin_x_m) for bbox in bboxes],
+            dtype=bool,
+        )
+    # The points are stacked candidate-major (four groups of N), so undo that
+    # layout before asking whether any candidate of a bbox lands near court.
+    metres = metres.reshape(4, len(bboxes), 2).transpose(1, 0, 2)
+    finite = np.all(np.isfinite(metres), axis=(1, 2))
+    inside = (np.abs(metres[:, :, 0]) <= x_limit) & (np.abs(metres[:, :, 1]) <= y_limit)
+    return np.any(inside, axis=1) | ~finite
+
+
 def _extract_result_detections(result: Any) -> list[dict[str, Any]]:
     """Extract raw bbox + conf dicts from one Ultralytics detection result."""
     boxes = result.boxes
@@ -165,11 +256,18 @@ def _extract_result_detections(result: Any) -> list[dict[str, Any]]:
 
 
 def _run_detection(
-    det_model: Any, frame_bgr: np.ndarray, imgsz: int, conf: float
+    det_model: Any,
+    frame_bgr: np.ndarray,
+    imgsz: int,
+    conf: float,
+    half: bool | None = None,
 ) -> list[dict[str, Any]]:
     """Run person-only detection (COCO class 0) and return raw bboxes + confs."""
+    extra: dict[str, Any] = {} if half is None else {"half": half}
+    if det_model is not None:
+        imgsz = _aligned_imgsz(frame_bgr.shape, imgsz)
     results = det_model.predict(
-        frame_bgr, imgsz=imgsz, conf=conf, classes=[0], verbose=False
+        frame_bgr, imgsz=imgsz, conf=conf, classes=[0], verbose=False, **extra
     )
     detections: list[dict[str, Any]] = []
     for result in results:
@@ -181,22 +279,35 @@ _DEFAULT_RUN_DETECTION = _run_detection
 
 
 def _run_detection_batch(
-    det_model: Any, frames_bgr: Sequence[np.ndarray], imgsz: int, conf: float
+    det_model: Any,
+    frames_bgr: Sequence[np.ndarray],
+    imgsz: int,
+    conf: float,
+    half: bool | None = None,
 ) -> list[list[dict[str, Any]]]:
     """Run person detection for every frame of a chunk, one result list each.
 
     When ``_run_detection`` is unpatched and a real ``det_model`` is present,
     the chunk runs in a single batched ``det_model.predict`` call (falling back
-    to per-frame calls on OOM). When ``_run_detection`` is monkeypatched by a
-    test, it delegates per frame through the seam.
+    to per-frame calls on OOM), at the imgsz aligned to the frames' shape so a
+    fixed-shape TensorRT engine sees the size it was built for. When
+    ``_run_detection`` is monkeypatched by a test, it delegates per frame
+    through the seam.
     """
     if not frames_bgr:
         return []
     if _run_detection is _DEFAULT_RUN_DETECTION and det_model is not None:
         torch = _import_torch()
+        extra: dict[str, Any] = {} if half is None else {"half": half}
+        aligned = _aligned_imgsz(frames_bgr[0].shape, imgsz)
         try:
             results = det_model.predict(
-                list(frames_bgr), imgsz=imgsz, conf=conf, classes=[0], verbose=False
+                list(frames_bgr),
+                imgsz=aligned,
+                conf=conf,
+                classes=[0],
+                verbose=False,
+                **extra,
             )
             return [_extract_result_detections(result) for result in results]
         except torch.cuda.OutOfMemoryError:
@@ -205,18 +316,32 @@ def _run_detection_batch(
 
 
 def _run_crop_pose_batch(
-    pose_model: Any, crops: Sequence[np.ndarray], imgsz: int
+    pose_model: Any,
+    crops: Sequence[np.ndarray],
+    imgsz: int,
+    half: bool | None = None,
+    max_batch: int = 64,
 ) -> list[np.ndarray | None]:
-    """Run pose estimation on a batch of person crops, returning (17, 3) arrays."""
+    """Run pose estimation on person crops, returning ``(17, 3)`` arrays.
+
+    The crops run in chunks of ``max_batch``: a full frame of detections at
+    once would spike GPU memory far past the per-process cap for no gain in
+    throughput.
+    """
     if not crops:
         return []
-    results = pose_model.predict(list(crops), imgsz=imgsz, conf=0.1, verbose=False)
+    extra: dict[str, Any] = {} if half is None else {"half": half}
     outputs: list[np.ndarray | None] = []
-    for result in results:
-        if result.keypoints is not None and len(result.keypoints.data) > 0:
-            outputs.append(result.keypoints.data[0].cpu().numpy())
-        else:
-            outputs.append(None)
+    for start in range(0, len(crops), max_batch):
+        chunk = list(crops[start : start + max_batch])
+        results = pose_model.predict(
+            chunk, imgsz=imgsz, conf=0.1, verbose=False, **extra
+        )
+        for result in results:
+            if result.keypoints is not None and len(result.keypoints.data) > 0:
+                outputs.append(result.keypoints.data[0].cpu().numpy())
+            else:
+                outputs.append(None)
     return outputs
 
 
@@ -280,25 +405,31 @@ class YoloPoseBackend:
         det_imgsz: int = 1920,
         pose_imgsz: int = 320,
         det_conf: float = 0.25,
+        half: bool | None = None,
     ) -> None:
         self._det_imgsz = det_imgsz
         self._pose_imgsz = pose_imgsz
         self._det_conf = det_conf
+        # None keeps Ultralytics' own device-based choice; True/False forces it.
+        self._half = half
         self._device = _ensure_cuda_cap()
         self._det_model, self._pose_model = _load_models(
             det_weights, pose_weights, self._device
         )
 
     def detect(self, frame_bgr: np.ndarray) -> list[PersonObservation]:
+        extra: dict[str, Any] = {} if self._half is None else {"half": self._half}
         detections = _run_detection(
-            self._det_model, frame_bgr, self._det_imgsz, self._det_conf
+            self._det_model, frame_bgr, self._det_imgsz, self._det_conf, **extra
         )
         if not detections:
             return []
 
         crop_rects = [_crop_box(det["bbox"], frame_bgr.shape) for det in detections]
         crops = [frame_bgr[cy0:cy1, cx0:cx1] for cx0, cy0, cx1, cy1 in crop_rects]
-        pose_rows = _run_crop_pose_batch(self._pose_model, crops, self._pose_imgsz)
+        pose_rows = _run_crop_pose_batch(
+            self._pose_model, crops, self._pose_imgsz, **extra
+        )
 
         observations: list[PersonObservation] = []
         for det, (cx0, cy0, _, _), kps in zip(
@@ -326,7 +457,7 @@ class YoloPoseBackend:
         frames_bgr: Sequence[np.ndarray],
         cals: Sequence[Calibration | None] | None = None,
         *,
-        batch_size: int = 4,
+        batch_size: int = 16,
     ) -> list[list[PersonObservation]]:
         """Detect and pose a run of frames, batching the crops across each chunk.
 
@@ -337,6 +468,7 @@ class YoloPoseBackend:
         """
         if batch_size < 1:
             raise ValueError("batch_size must be at least 1")
+        extra: dict[str, Any] = {} if self._half is None else {"half": self._half}
         cal_list: list[Calibration | None] = (
             list(cals) if cals is not None else [None] * len(frames_bgr)
         )
@@ -348,7 +480,7 @@ class YoloPoseBackend:
             chunk = list(frames_bgr[start : start + batch_size])
             chunk_cals = cal_list[start : start + batch_size]
             det_rows = _run_detection_batch(
-                self._det_model, chunk, self._det_imgsz, self._det_conf
+                self._det_model, chunk, self._det_imgsz, self._det_conf, **extra
             )
 
             crops: list[np.ndarray] = []
@@ -356,13 +488,21 @@ class YoloPoseBackend:
             for fi, (frame, cal, detections) in enumerate(
                 zip(chunk, chunk_cals, det_rows, strict=True)
             ):
+                if cal is None:
+                    near = np.ones(len(detections), dtype=bool)
+                else:
+                    near = _bboxes_near_court_mask(
+                        [det["bbox"] for det in detections], cal
+                    )
                 for di, det in enumerate(detections):
-                    if cal is None or _bbox_near_court(det["bbox"], cal):
+                    if near[di]:
                         cx0, cy0, cx1, cy1 = _crop_box(det["bbox"], frame.shape)
                         crops.append(frame[cy0:cy1, cx0:cx1])
                         pending.append((fi, di, cx0, cy0))
             pose_rows = (
-                _run_crop_pose_batch(self._pose_model, crops, self._pose_imgsz)
+                _run_crop_pose_batch(
+                    self._pose_model, crops, self._pose_imgsz, **extra
+                )
                 if crops
                 else []
             )

@@ -422,3 +422,198 @@ def test_detect_batch_matches_per_frame_detect(monkeypatch: pytest.MonkeyPatch) 
     single = [backend.detect(frame) for frame in frames]
 
     assert batched == single
+
+
+def test_aligned_imgsz_is_the_stride_multiple_nearest_the_target() -> None:
+    """A fixed-shape TensorRT engine only accepts the size it was built for."""
+    from tennis_analytics.detect.yolo_pose import _aligned_imgsz
+
+    assert _aligned_imgsz((1080, 1920), 1920) == 1920
+    assert _aligned_imgsz((2160, 3840), 1920) == 1920
+    assert _aligned_imgsz((1080, 1920), 1900) == 1888
+    assert _aligned_imgsz((1000, 1900), 1920) == 1888
+    assert _aligned_imgsz((1080, 1920), 1920, stride=64) == 1920
+
+
+def test_aligned_imgsz_never_upscales_past_the_frame() -> None:
+    from tennis_analytics.detect.yolo_pose import _aligned_imgsz
+
+    assert _aligned_imgsz((720, 1280), 1920) == 1280
+    assert _aligned_imgsz((1920, 1080), 1920) == 1920  # portrait: long side wins
+
+
+class _FakeResult:
+    boxes = None
+    keypoints = None
+
+
+def test_real_detection_paths_align_imgsz(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the real-model path aligns; the patched test seam stays untouched."""
+    import tennis_analytics.detect.yolo_pose as yp
+
+    seen: list[int] = []
+
+    class FakeDetModel:
+        def predict(self, frames, **kwargs):
+            seen.append(kwargs["imgsz"])
+            return [_FakeResult() for _ in frames]
+
+    rows = yp._run_detection_batch(FakeDetModel(), [_blank_frame()], 1920, 0.25)
+    assert rows == [[]]
+    assert seen == [1920]
+
+    yp._run_detection_batch(FakeDetModel(), [_blank_frame(720, 1280)], 1920, 0.25)
+    assert seen == [1920, 1280]
+
+    yp._run_detection(FakeDetModel(), _blank_frame(2160, 3840), 1920, 0.25)
+    assert seen == [1920, 1280, 1920]
+
+
+def test_half_is_passed_to_the_models_only_when_requested(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tennis_analytics.detect.yolo_pose as yp
+
+    seen_kwargs: list[dict] = []
+
+    class FakeBoxes:
+        def __len__(self) -> int:
+            return 1
+
+        @property
+        def xyxy(self):
+            return np.array([[100.0, 200.0, 180.0, 400.0]])
+
+        @property
+        def conf(self):
+            return np.array([0.9])
+
+    class FakeResult:
+        def __init__(self) -> None:
+            self.boxes = FakeBoxes()
+            self.keypoints = None
+
+    class FakeModel:
+        def predict(self, frames, **kwargs):
+            seen_kwargs.append(kwargs)
+            # detect() passes one ndarray, detect_batch() a list of them
+            count = 1 if isinstance(frames, np.ndarray) else len(frames)
+            return [FakeResult() for _ in range(count)]
+
+    monkeypatch.setattr(yp, "_ensure_cuda_cap", lambda: "cpu")
+    monkeypatch.setattr(
+        yp, "_load_models", lambda *args, **kwargs: (FakeModel(), FakeModel())
+    )
+
+    backend = yp.YoloPoseBackend()
+    backend.detect(_blank_frame())
+    assert len(seen_kwargs) == 2  # detection + pose
+    assert all("half" not in kwargs for kwargs in seen_kwargs)
+
+    seen_kwargs.clear()
+    backend = yp.YoloPoseBackend(half=True)
+    backend.detect(_blank_frame())
+    assert len(seen_kwargs) == 2
+    assert all(kwargs.get("half") is True for kwargs in seen_kwargs)
+
+
+def test_detect_batch_defaults_to_sixteen_frames() -> None:
+    import inspect
+
+    import tennis_analytics.detect.yolo_pose as yp
+
+    default = inspect.signature(yp.YoloPoseBackend.detect_batch).parameters[
+        "batch_size"
+    ].default
+    assert default == 16
+
+
+def test_crop_pose_batch_chunks_at_max_batch() -> None:
+    """150 crops must not become one 150-image GPU batch."""
+    import tennis_analytics.detect.yolo_pose as yp
+
+    sizes: list[int] = []
+
+    class FakePoseModel:
+        def predict(self, crops, **kwargs):
+            sizes.append(len(crops))
+            return [_FakeResult() for _ in crops]
+
+    crops = [np.zeros((8, 8, 3), dtype=np.uint8) for _ in range(150)]
+    outputs = yp._run_crop_pose_batch(FakePoseModel(), crops, 320)
+
+    assert sizes == [64, 64, 22]
+    assert len(outputs) == 150
+
+
+def test_bboxes_near_court_mask_matches_the_single_bbox_gate() -> None:
+    from tennis_analytics.detect.yolo_pose import (
+        _bbox_near_court,
+        _bboxes_near_court_mask,
+    )
+
+    cal = _scale_calibration()
+    bboxes = [_IN_COURT_BBOX, _FAR_SPECTATOR_BBOX, _IN_COURT_BBOX]
+
+    mask = _bboxes_near_court_mask(bboxes, cal)
+
+    assert mask.tolist() == [True, False, True]
+    assert mask.tolist() == [
+        _bbox_near_court(bbox, cal) for bbox in bboxes
+    ]
+    assert _bboxes_near_court_mask([], cal).tolist() == []
+
+
+def test_bboxes_near_court_mask_keeps_bboxes_it_cannot_project() -> None:
+    """One horizon point must not silence the gate for the whole frame."""
+    from tennis_analytics.detect.yolo_pose import _bboxes_near_court_mask
+
+    on_horizon = (900.0, 350.0, 980.0, 500.0)
+    mask = _bboxes_near_court_mask([on_horizon, _IN_COURT_BBOX], _horizon_calibration())
+    assert mask.tolist()[0] is True
+
+    nan_bbox = (900.0, float("nan"), 980.0, 650.0)
+    assert _bboxes_near_court_mask([nan_bbox], _scale_calibration()).tolist() == [True]
+
+
+def test_resolve_weights_path_finds_repo_weights_and_passes_aliases_through() -> None:
+    from pathlib import Path
+
+    import tennis_analytics.detect.yolo_pose as yp
+
+    repo_root = Path(yp.__file__).resolve().parents[3]
+    assert yp._resolve_weights_path("weights/yolo11s.pt") == str(
+        repo_root / "weights" / "yolo11s.pt"
+    )
+    assert yp._resolve_weights_path("yolo11n.pt") == "yolo11n.pt"
+    absolute = str(repo_root / "weights" / "yolo11s.pt")
+    assert yp._resolve_weights_path(absolute) == absolute
+
+
+def test_load_models_skips_to_cuda_for_engine_weights(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A TensorRT engine already lives on the GPU; .to('cuda') would raise."""
+    import sys
+    import types
+
+    import tennis_analytics.detect.yolo_pose as yp
+
+    moved: list[tuple[str, str]] = []
+
+    class FakeModel:
+        def __init__(self, weights: str) -> None:
+            self.weights = weights
+
+        def to(self, device: str) -> None:
+            moved.append((self.weights, device))
+
+    fake_ultralytics = types.ModuleType("ultralytics")
+    fake_ultralytics.YOLO = FakeModel
+    monkeypatch.setitem(sys.modules, "ultralytics", fake_ultralytics)
+
+    yp._load_models("weights/yolo11s.engine", "weights/yolo11s-pose.pt", "cuda")
+
+    assert len(moved) == 1
+    assert moved[0][1] == "cuda"
+    assert moved[0][0].endswith("yolo11s-pose.pt")

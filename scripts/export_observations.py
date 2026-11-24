@@ -51,7 +51,11 @@ from tennis_analytics.detect.base import (
     get_backend,
     with_court_position,
 )
-from tennis_analytics.io.video import iter_frames_filtered, probe
+from tennis_analytics.io.video import (
+    iter_frames_filtered,
+    iter_frames_nvdec_segments,
+    probe,
+)
 from tennis_analytics.pose.shot_calibration import (
     cached_shot_calibration,
     cached_shot_drift,
@@ -182,6 +186,13 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=0,
         help="stop after this many thinned grid frames, 0 = no limit (dry runs and tests)",
+    )
+    parser.add_argument(
+        "--decoder",
+        choices=("auto", "opencv", "nvdec"),
+        default="opencv",
+        help="frame decoder: opencv (default), nvdec via ffmpeg (falls back "
+        "to opencv when ffmpeg or CUDA is absent), or auto",
     )
     args = parser.parse_args(argv)
 
@@ -349,15 +360,24 @@ def main(argv: list[str] | None = None) -> int:
                 )
         pending.clear()
 
-    frames = _prefetch_frames(
-        iter_frames_filtered(
+    grid_step_s = stride / info.fps
+    if args.decoder == "opencv":
+        grid_frames: Iterator[tuple[float, np.ndarray | None]] = iter_frames_filtered(
             video,
             start_s=0.0,
             stop_s=info.duration_s,
-            step_s=stride / info.fps,
+            step_s=grid_step_s,
             keep_time=keep_time,
         )
-    )
+    else:  # nvdec and auto both try the hardware path, which falls back cleanly
+        grid_frames = iter_frames_nvdec_segments(
+            video,
+            start_s=0.0,
+            stop_s=info.duration_s,
+            step_s=grid_step_s,
+            keep_time=keep_time,
+        )
+    frames = _prefetch_frames(grid_frames)
     try:
         for timestamp, frame in frames:
             if args.limit_frames and frames_scanned >= args.limit_frames:
@@ -395,6 +415,7 @@ def main(argv: list[str] | None = None) -> int:
         "fps": info.fps,
         "stride": stride,
         "target_hz": args.target_hz,
+        "decoder": args.decoder,
         "drift": {"enabled": True, "step_s": DRIFT_STEP_S},
         "frames_scanned": frames_scanned,
         "frames_kept": frames_kept,

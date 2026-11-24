@@ -252,3 +252,80 @@ def test_iter_frames_filtered_rejects_bad_window(tmp_path) -> None:
         list(iter_frames_filtered(
             path, start_s=0.0, stop_s=1.0, step_s=0.0, keep_time=lambda t: True
         ))
+
+
+def test_kept_segments_groups_contiguous_grid_runs() -> None:
+    segments = video_module._kept_segments(
+        0, 9, 1.0, lambda t: 2.0 <= t <= 3.0 or t >= 8.0
+    )
+    assert segments == [(2, 3), (8, 9)]
+    assert video_module._kept_segments(0, 4, 1.0, lambda t: False) == []
+
+
+def test_map_decoded_to_grid_serves_first_frame_at_or_after_target() -> None:
+    decoded = [(0.0, "a"), (0.1, "b"), (0.2, "c")]
+    pairs = list(
+        video_module._map_decoded_to_grid(decoded, [0.0, 0.15, 0.2, 0.25])
+    )
+    assert pairs == [(0.0, "a"), (0.15, "c"), (0.2, "c")]
+
+
+def test_iter_frames_nvdec_segments_falls_back_without_ffmpeg(
+    tmp_path, monkeypatch
+) -> None:
+    path = tmp_path / "clip.mp4"
+    _make_video(path)
+    monkeypatch.setattr(video_module.shutil, "which", lambda name: None)
+    keep = lambda t: 1.0 <= t < 2.0
+    nvdec = list(
+        video_module.iter_frames_nvdec_segments(
+            path, start_s=0.0, stop_s=2.5, step_s=0.5, keep_time=keep
+        )
+    )
+    filtered = list(
+        iter_frames_filtered(
+            path, start_s=0.0, stop_s=2.5, step_s=0.5, keep_time=keep
+        )
+    )
+    assert [t for t, _ in nvdec] == [t for t, _ in filtered]
+    assert [frame is None for _, frame in nvdec] == [
+        frame is None for _, frame in filtered
+    ]
+
+
+def test_iter_frames_nvdec_segments_falls_back_when_the_decode_fails(
+    tmp_path, monkeypatch
+) -> None:
+    path = tmp_path / "clip.mp4"
+    _make_video(path)
+    monkeypatch.setattr(video_module, "_nvdec_available", lambda: True)
+
+    def broken(*args, **kwargs):
+        raise OSError("ffmpeg died")
+
+    monkeypatch.setattr(video_module, "_decode_segment_nvdec", broken)
+    keep = lambda t: 1.0 <= t < 2.0
+    nvdec = list(
+        video_module.iter_frames_nvdec_segments(
+            path, start_s=0.0, stop_s=2.5, step_s=0.5, keep_time=keep
+        )
+    )
+    filtered = list(
+        iter_frames_filtered(
+            path, start_s=0.0, stop_s=2.5, step_s=0.5, keep_time=keep
+        )
+    )
+    assert [t for t, _ in nvdec] == [t for t, _ in filtered]
+    assert [frame is None for _, frame in nvdec] == [
+        frame is None for _, frame in filtered
+    ]
+    assert all(frame is not None for t, frame in nvdec if 1.0 <= t < 2.0)
+
+
+def test_iter_frames_nvdec_segments_rejects_bad_window(tmp_path) -> None:
+    path = tmp_path / "clip.mp4"
+    _make_video(path)
+    with pytest.raises(ValueError):
+        list(video_module.iter_frames_nvdec_segments(
+            path, start_s=-0.5, stop_s=1.0, step_s=0.5, keep_time=lambda t: True
+        ))

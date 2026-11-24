@@ -454,3 +454,27 @@ def test_detect_batch_rejecting_cals_falls_back_to_per_frame_detect(
     report = _report(out_fallback / video.stem)
     assert report["frames_kept"] == GRID_FRAMES
     assert report["detections"] == 2 * GRID_FRAMES
+
+
+def test_decoder_flag_defaults_to_opencv_and_nvdec_falls_back_cleanly(
+    tmp_path: Path,
+) -> None:
+    """``--decoder nvdec`` without ffmpeg must still export the same cache.
+
+    The scene video is static, so any decoder that finds the same frames
+    writes the same rows; what this pins is that the nvdec path degrades to
+    the OpenCV iterator instead of failing when ffmpeg is absent.
+    """
+    video = _prepare(tmp_path)
+    plan = _two_person_plan()
+    out_default = tmp_path / "out-default"
+    out_nvdec = tmp_path / "out-nvdec"
+    default = _run(video, out_default, tmp_path / "cache", plan)
+    assert default.returncode == 0, default.stderr
+    assert _report(out_default / video.stem)["decoder"] == "opencv"
+    nvdec = _run(video, out_nvdec, tmp_path / "cache", plan, "--decoder", "nvdec")
+    assert nvdec.returncode == 0, nvdec.stderr
+    assert (
+        (out_nvdec / video.stem / "observations.csv").read_text(encoding="utf-8")
+        == (out_default / video.stem / "observations.csv").read_text(encoding="utf-8")
+    )
