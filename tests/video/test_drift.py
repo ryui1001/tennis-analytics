@@ -226,3 +226,135 @@ def test_measure_drift_track_prepares_the_anchor_once(
     assert len(corner_calls) == 1, (
         f"goodFeaturesToTrack ran {len(corner_calls)} times for one anchor"
     )
+
+
+SHOT_DENSE = Shot(start_s=0.0, end_s=12.0, duration_s=12.0, stability_score=1.0)
+
+
+def _patch_dense_track(
+    monkeypatch: pytest.MonkeyPatch, shifts: list[float | None], *, fine_step: float
+) -> tuple[list[int], list[tuple[float, float, float]]]:
+    """A decode seam that honours the requested window, for coarse-pass tests.
+
+    Frames are 1920 px wide so the coarse corner budget is the plain
+    ``COARSE_MAX_CORNER_PX``, and each frame's brightness carries its
+    *fine*-grid index (the coarse pass reads the same frames at a coarser
+    step), which is the index ``shifts`` is written against.
+    """
+    estimated: list[int] = []
+    windows: list[tuple[float, float, float]] = []
+
+    def fake_window(path, *, start_s, stop_s, step_s):
+        windows.append((start_s, stop_s, step_s))
+        k_min = math.ceil((start_s - 1e-9) / step_s)
+        k_max = math.floor((stop_s + 1e-9) / step_s)
+        for k in range(k_min, k_max + 1):
+            fine_k = round(k * step_s / fine_step)
+            yield k * step_s, np.full((8, 1920, 3), fine_k % 256, np.uint8)
+
+    def fake_estimate(anchor_frame, frame):
+        k = int(frame[0, 0, 0])
+        estimated.append(k)
+        shift = shifts[k]
+        if shift is None:
+            raise ValueError("not enough trackable features to estimate drift")
+        return _similarity(0.0, 1.0, shift, 0.0)
+
+    monkeypatch.setattr(
+        drift, "frame_at", lambda path, t_s: np.full((8, 1920, 3), 99, np.uint8)
+    )
+    monkeypatch.setattr(drift, "iter_frames_window", fake_window)
+    monkeypatch.setattr(drift, "estimate_drift", fake_estimate)
+    return estimated, windows
+
+
+def test_dense_track_interpolates_still_intervals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """25 grid points on a still camera: only the ~3 s coarse points decode."""
+    estimated, _ = _patch_dense_track(monkeypatch, [0.0] * 25, fine_step=0.5)
+
+    samples = drift.measure_drift_track(VIDEO, SHOT_DENSE, step_s=0.5)
+
+    assert [sample.t_s for sample in samples] == pytest.approx(
+        [k * 0.5 for k in range(25)]
+    )
+    assert all(sample.ok for sample in samples)
+    assert sorted(set(estimated)) == [0, 6, 12, 18, 24]
+    for sample in samples:
+        assert sample.matrix == pytest.approx(np.eye(3), abs=1e-9)
+
+
+def test_dense_track_measures_every_point_when_coarse_samples_disagree(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """1.2 px of drift per 3 s exceeds the 0.6 px corner budget: measure all."""
+    estimated, _ = _patch_dense_track(monkeypatch, [0.2 * k for k in range(25)], fine_step=0.5)
+
+    samples = drift.measure_drift_track(VIDEO, SHOT_DENSE, step_s=0.5)
+
+    assert sorted(set(estimated)) == list(range(25))
+    assert all(sample.ok for sample in samples)
+
+
+def test_interpolated_matrices_lie_between_their_coarse_brackets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """0.4 px per 3 s is inside the budget, so the middle is the midpoint."""
+    estimated, _ = _patch_dense_track(monkeypatch, [0.4 * (k // 6) for k in range(25)], fine_step=0.5)
+
+    samples = drift.measure_drift_track(VIDEO, SHOT_DENSE, step_s=0.5)
+
+    assert sorted(set(estimated)) == [0, 6, 12, 18, 24]
+    expected = _similarity(0.0, 1.0, 0.2, 0.0)
+    assert samples[3].matrix == pytest.approx(expected, abs=1e-9)
+
+
+def test_dense_track_measures_only_the_intervals_that_need_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Still for 6 s then moving: interpolate the still, measure the motion."""
+    shifts = [0.0] * 13 + [float(k - 12) for k in range(13, 25)]
+    estimated, _ = _patch_dense_track(monkeypatch, shifts, fine_step=0.5)
+
+    samples = drift.measure_drift_track(VIDEO, SHOT_DENSE, step_s=0.5)
+
+    # Coarse points 0/6/12 all read 0.0 -> interiors 1-5 and 7-11 interpolate;
+    # 12->18 and 18->24 disagree by 6 px -> every interior point is measured.
+    assert sorted(set(estimated)) == [
+        0, 6, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+    ]
+    assert all(sample.ok for sample in samples)
+
+
+def test_failed_coarse_point_falls_back_to_fine_measurement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refused coarse point makes both intervals around it untrusted."""
+    shifts = [0.0] * 25
+    shifts[12] = None
+    estimated, _ = _patch_dense_track(monkeypatch, shifts, fine_step=0.5)
+
+    samples = drift.measure_drift_track(VIDEO, SHOT_DENSE, step_s=0.5)
+
+    assert sorted(set(estimated)) == [
+        0, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 24,
+    ]
+    assert samples[12].ok is False
+    assert samples[12].matrix == pytest.approx(np.eye(3))
+
+
+def test_short_or_coarse_grid_tracks_are_measured_point_by_point(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The coarse pass needs > 20 points at a step under 1.5 s to be worth it."""
+    estimated, _ = _patch_dense_track(monkeypatch, [0.0] * 13, fine_step=1.0)
+    samples = drift.measure_drift_track(VIDEO, SHOT_DENSE, step_s=1.0)
+    assert len(samples) == 13
+    assert sorted(set(estimated)) == list(range(13))
+
+    estimated, _ = _patch_dense_track(monkeypatch, [0.0] * 25, fine_step=1.5)
+    shot_long = Shot(start_s=0.0, end_s=36.0, duration_s=36.0, stability_score=1.0)
+    samples = drift.measure_drift_track(VIDEO, shot_long, step_s=1.5)
+    assert len(samples) == 25
+    assert sorted(set(estimated)) == list(range(25))
