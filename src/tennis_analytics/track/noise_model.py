@@ -76,7 +76,9 @@ def _fit_pixel_to_metres(rows: Sequence[TrackObservation]) -> np.ndarray | None:
         design[row_a] = [u, v, 1.0, 0.0, 0.0, 0.0, -x_m * u, -x_m * v, -x_m]
         design[row_a + 1] = [0.0, 0.0, 0.0, u, v, 1.0, -y_m * u, -y_m * v, -y_m]
     try:
-        _, singular_values, vh = np.linalg.svd(design)
+        # Economy SVD: a real shot holds hundreds of thousands of pairs, and
+        # the default full_matrices=True would allocate a (2N)x(2N) U matrix.
+        _, singular_values, vh = np.linalg.svd(design, full_matrices=False)
     except np.linalg.LinAlgError:
         return None
     if singular_values[-2] <= 1e-10 * singular_values[0]:

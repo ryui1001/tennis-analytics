@@ -158,3 +158,30 @@ def test_each_shot_is_fitted_from_its_own_correspondences() -> None:
     near_cov = covs[(0.0, 0)]
     far_cov = covs[(10.0, 0)]
     assert np.trace(near_cov) > np.trace(far_cov)
+
+
+def test_the_dlt_fit_asks_numpy_for_the_economy_svd(monkeypatch) -> None:
+    """A real shot holds hundreds of thousands of pairs. The default
+    ``full_matrices=True`` allocates a (2N)x(2N) U matrix - 1.3 TiB at the
+    426k pairs of ``sample1-near-1080p30-full`` - so the fit must request
+    the economy decomposition explicitly."""
+    from tennis_analytics.track import noise_model
+
+    calls: list[bool] = []
+    real_svd = np.linalg.svd
+
+    def spy_svd(a, full_matrices=True, compute_uv=True):
+        calls.append(bool(full_matrices))
+        return real_svd(a, full_matrices=full_matrices, compute_uv=compute_uv)
+
+    monkeypatch.setattr(noise_model.np.linalg, "svd", spy_svd)
+    H = np.array([[0.2, 0.0, 0.0], [0.0, 0.2, 0.0], [0.0, 0.0, 1.0]])
+    observations = _observations(
+        H, [(100.0, 200.0), (300.0, 200.0), (500.0, 400.0), (700.0, 600.0), (200.0, 500.0)]
+    )
+
+    covs = estimate_observation_covariances(observations)
+
+    assert len(covs) == len(observations)
+    assert calls, "the DLT fit no longer goes through svd"
+    assert not any(calls), "svd must be called with full_matrices=False"
