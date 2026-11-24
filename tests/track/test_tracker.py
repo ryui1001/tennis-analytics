@@ -696,3 +696,33 @@ def test_deep_slot_keeps_tracking_beyond_the_court_zone() -> None:
     late = _row_for(result, deep_id, 19.5)
     assert late.track_state == "tracked"
     assert late.y_m is not None and abs(late.y_m - 19.0) < 0.5
+
+
+def test_pixel_bearing_observations_track_with_the_modelled_noise() -> None:
+    """Rows carrying pixels get a per-shot noise model; tracking still holds.
+
+    The cache's pixel/metres pairs let the noise model refit the shot's own
+    mapping (here a plain 10 px/m affine), so every fusion is weighted by a
+    court covariance instead of the scalar default. The crossing pair must
+    still come through with ids following the runners.
+    """
+    from dataclasses import replace
+
+    times = _times(6.0)
+    observations = [
+        replace(
+            obs,
+            contact_px=(obs.contact_m[0] * 10.0 + 640.0, obs.contact_m[1] * 10.0 + 360.0),
+        )
+        if obs.contact_m is not None
+        else obs
+        for obs in _meshes(_crossing_runners(), times)
+    ]
+
+    result = run_tracking(observations)
+
+    assert {row.player_id for row in result.rows} == {1, 2, 3, 4}
+    assert all(row.track_state == "tracked" for row in result.rows)
+    left_id = _id_near(result, -3.0, -3.2, 0.5)
+    end = _row_for(result, left_id, 5.5)
+    assert end.x_m is not None and end.x_m > 0.0  # id followed the runner across

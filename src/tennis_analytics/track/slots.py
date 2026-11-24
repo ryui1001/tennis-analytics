@@ -217,6 +217,8 @@ def apply_assignment(
     slots: Sequence[PlayerSlot],
     observations: Sequence[TrackObservation],
     assignment: AssignmentResult,
+    *,
+    obs_covs: Mapping[tuple[float, int], np.ndarray] | None = None,
 ) -> list[PlayerSlot]:
     """Fuse the assignment into the slots.
 
@@ -225,6 +227,8 @@ def apply_assignment(
     slot stays where its prediction left it and drops to ``predicted``; a
     ``lost`` slot is never reopened here — only :func:`reacquire_lost_slots`
     brings a lost player back, because that needs the pair comparison below.
+    ``obs_covs``, when given, weights each fused observation by the noise
+    model's court covariance for that row.
 
     When a second slot of the *same team* could have taken the same observation
     within ``AMBIGUITY_SCORE_MARGIN``, the update is kept but reported:
@@ -252,7 +256,12 @@ def apply_assignment(
                 updated.append(replace(slot, track_state=STATE_PREDICTED))
             continue
 
-        state, _ = update(slot.state, obs.contact_m[0], obs.contact_m[1])
+        state, _ = update(
+            slot.state,
+            obs.contact_m[0],
+            obs.contact_m[1],
+            obs_cov=None if obs_covs is None else obs_covs.get((obs.t_s, obs.det_index)),
+        )
         spd = math.hypot(float(state.mean[2]), float(state.mean[3]))
         if spd > MAX_PLAYER_SPEED_M_S:
             mean = state.mean.copy()
@@ -283,6 +292,7 @@ def reacquire_lost_slots(
     observations: Sequence[TrackObservation],
     *,
     margin: float = AMBIGUITY_SCORE_MARGIN,
+    obs_covs: Mapping[tuple[float, int], np.ndarray] | None = None,
 ) -> list[PlayerSlot]:
     """Try to bring ``lost`` slots back with the observations nobody took.
 
@@ -394,7 +404,14 @@ def reacquire_lost_slots(
                 obs.contact_m[0], obs.contact_m[1], pos_var=_REACQUIRE_RESET_INIT_VAR_M2
             )
         else:
-            state, _ = update(slot.state, obs.contact_m[0], obs.contact_m[1])
+            state, _ = update(
+                slot.state,
+                obs.contact_m[0],
+                obs.contact_m[1],
+                obs_cov=None
+                if obs_covs is None
+                else obs_covs.get((obs.t_s, obs.det_index)),
+            )
         confidence = obs.confidence * obs.contact_conf
         if doubtful:
             confidence *= AMBIGUITY_CONFIDENCE_FACTOR

@@ -27,7 +27,7 @@ cost matrix and always land in ``unmatched_observations``. With four slots
 fixed, a fifth person (an umpire) can never take a slot.
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -93,11 +93,15 @@ def assign_slots(
     app_weight: float = DEFAULT_APP_WEIGHT,
     gate: float = DEFAULT_MAHALANOBIS_GATE,
     net_penalty: float = NET_CROSS_SOFT_PENALTY,
+    obs_covs: Mapping[tuple[float, int], np.ndarray] | None = None,
 ) -> AssignmentResult:
     """Pair slots with observations one-to-one, minimising the total cost.
 
     Empty inputs are handled without exceptions: no slots leaves every
     observation unmatched, no observations leaves every slot unmatched.
+    ``obs_covs``, when given, replaces the scalar observation noise for the
+    Mahalanobis term of the rows the noise model could place (keyed by
+    ``(t_s, det_index)``); rows it missed keep the scalar default.
     """
     all_obs_indices = tuple(range(len(observations)))
 
@@ -122,7 +126,8 @@ def assign_slots(
     for row, slot in enumerate(slots):
         predicted_y = float(slot.state.mean[1])
         for column, (obs_index, x_m, y_m, obs) in enumerate(eligible):
-            pos_cost = mahalanobis_distance(slot.state, x_m, y_m)
+            obs_cov = None if obs_covs is None else obs_covs.get((obs.t_s, obs.det_index))
+            pos_cost = mahalanobis_distance(slot.state, x_m, y_m, obs_cov=obs_cov)
             if pos_cost > gate:
                 continue  # leave the cell at BIG: this pair must not be chosen
             if slot.last_observation is None:

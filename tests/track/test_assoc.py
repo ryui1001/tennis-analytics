@@ -7,6 +7,7 @@ exceeds the gate is never assigned, and a fifth person (an umpire) can never
 take one of the four slots.
 """
 
+import numpy as np
 import pytest
 
 from tennis_analytics.track.assoc import (
@@ -238,3 +239,31 @@ def test_no_observations_leaves_every_slot_unmatched() -> None:
     assert result.matches == ()
     assert result.unmatched_slots == (2, 5)
     assert result.unmatched_observations == ()
+
+
+# --------------------------------------------------------------------------
+# per-observation covariance
+# --------------------------------------------------------------------------
+
+
+def test_a_box_the_default_noise_gates_in_passes_with_a_noisier_shot() -> None:
+    """1.5 m is outside the gate for a sharp shot but inside a blurry one."""
+    slot = _slot(0, 0.0, 0.0)
+    obs = _observation(1.5, 0.0)
+
+    default = assign_slots([slot], [obs])
+    blurry = assign_slots([slot], [obs], obs_covs={(obs.t_s, obs.det_index): 4.0 * np.eye(2)})
+
+    assert default.matches == ()
+    assert blurry.matches == ((0, 0),)
+
+
+def test_a_sharp_observation_covariance_gates_what_the_default_in_passes() -> None:
+    slot = _slot(0, 0.0, 0.0)
+    obs = _observation(1.0, 0.0)
+
+    default = assign_slots([slot], [obs])
+    sharp = assign_slots([slot], [obs], obs_covs={(obs.t_s, obs.det_index): 1e-4 * np.eye(2)})
+
+    assert default.matches == ((0, 0),)
+    assert sharp.matches == ()

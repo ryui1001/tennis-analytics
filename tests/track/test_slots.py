@@ -953,3 +953,25 @@ def test_team_pair_reacquisition_distinguishes_roles_across_walk_and_talk() -> N
     assert reacquired[0].last_observation is cand_net
     # Slot 1 (Baseline anchor) must reacquire cand_base, NOT cand_net
     assert reacquired[1].last_observation is cand_base
+
+
+# --------------------------------------------------------------------------
+# per-observation covariance
+# --------------------------------------------------------------------------
+
+
+def test_apply_assignment_fuses_with_the_observation_covariance() -> None:
+    """A trusted box snaps the state onto it; a noisy one barely moves it."""
+    slots = [_slot(0, 0.0, 0.0)]
+    observations = [_observation(1.0, 0.0)]
+    key = (observations[0].t_s, observations[0].det_index)
+
+    trusted = apply_assignment(
+        slots, observations, assign_slots(slots, observations), obs_covs={key: 1e-8 * np.eye(2)}
+    )
+    doubtful = apply_assignment(
+        slots, observations, assign_slots(slots, observations), obs_covs={key: 1e6 * np.eye(2)}
+    )
+
+    assert float(trusted[0].state.mean[0]) > 0.9
+    assert float(doubtful[0].state.mean[0]) < 0.1

@@ -27,9 +27,17 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+import numpy as np
+
 from tennis_analytics.track.anchor import AnchorNotFoundError, SlotInit, find_anchor
 from tennis_analytics.track.assoc import AssignmentResult, assign_slots
-from tennis_analytics.track.kalman import DEFAULT_PROCESS_NOISE_SD_M, predict
+from tennis_analytics.track.kalman import (
+    DEFAULT_PROCESS_NOISE_SD_M,
+    KalmanState,
+    predict,
+    rts_smooth_states,
+)
+from tennis_analytics.track.noise_model import estimate_observation_covariances
 from tennis_analytics.track.non_players import filter_stationary_non_players
 from tennis_analytics.track.observation import TrackObservation, filter_court_zone
 from tennis_analytics.track.output import (
@@ -115,6 +123,7 @@ def run_tracking(
     times = sorted(continuation_meshes)
     anchor_t = anchor.slots[0].initial_observation.t_s
     mesh_step_s = _mesh_step(times)
+    covariances = estimate_observation_covariances(with_contact)
 
     records: dict[float, tuple[PlayerSlot, ...]] = {}
     switch_events, unassigned_in_zone = _scan_both_ways(
@@ -122,12 +131,13 @@ def run_tracking(
         times,
         meshes,
         continuation_meshes,
+        covariances,
         anchor_t,
         records,
         mesh_step_s,
     )
 
-    rows = _build_rows(records, times, output_step_s)
+    rows = _build_rows(records, times, output_step_s, anchor_t)
     ambiguous, lost, reacquisitions = _interval_reports(records)
     quality: dict[str, Any] = {
         "anchor": {
@@ -178,6 +188,7 @@ def _scan_both_ways(
     times: Sequence[float],
     meshes: Mapping[float, list[TrackObservation]],
     continuation_meshes: Mapping[float, list[TrackObservation]],
+    covariances: Mapping[tuple[float, int], np.ndarray],
     anchor_t: float,
     records: dict[float, tuple[PlayerSlot, ...]],
     mesh_step_s: float,
@@ -193,6 +204,7 @@ def _scan_both_ways(
         forward_times,
         meshes,
         continuation_meshes,
+        covariances,
         records,
         mesh_step_s,
     )
@@ -206,6 +218,7 @@ def _scan_both_ways(
         backward_times,
         meshes,
         continuation_meshes,
+        covariances,
         records,
         mesh_step_s,
     )
@@ -275,6 +288,7 @@ def _scan(
     ordered_times: Sequence[float],
     meshes: Mapping[float, list[TrackObservation]],
     continuation_meshes: Mapping[float, list[TrackObservation]],
+    covariances: Mapping[tuple[float, int], np.ndarray],
     records: dict[float, tuple[PlayerSlot, ...]],
     mesh_step_s: float,
 ) -> tuple[list[dict[str, float]], int]:
@@ -285,6 +299,8 @@ def _scan(
     the positions while the no-observation clock still runs forward. When a
     live slot stands deep, its mesh is taken from the continuation zone so
     the player chasing a ball past the court-zone edge keeps being seen.
+    ``covariances`` weights each fused observation by the noise model's
+    court covariance where it could place the row.
     """
     watcher = _EndSwitchWatcher(mesh_step_s)
     records[start_t] = tuple(slots)
@@ -304,13 +320,13 @@ def _scan(
         live = [slot for slot in slots if slot.track_state != STATE_LOST]
         if any(_is_deep(slot) for slot in live):
             mesh = continuation_meshes.get(t_s, mesh)
-        assignment = assign_slots(live, mesh, gate=_TRACKER_MAHALANOBIS_GATE)
+        assignment = assign_slots(live, mesh, gate=_TRACKER_MAHALANOBIS_GATE, obs_covs=covariances)
         assignment = _filter_swallowed_matches(live, mesh, assignment)
         unassigned_count += len(assignment.unmatched_observations)
-        slots = apply_assignment(slots, mesh, assignment)
+        slots = apply_assignment(slots, mesh, assignment, obs_covs=covariances)
         if assignment.unmatched_observations:
             unassigned = [mesh[index] for index in assignment.unmatched_observations]
-            slots = reacquire_lost_slots(slots, unassigned, mesh)
+            slots = reacquire_lost_slots(slots, unassigned, mesh, obs_covs=covariances)
         records[t_s] = tuple(slots)
         watcher.observe(t_s, _ys_of(slots))
         prev_t = t_s
@@ -374,8 +390,18 @@ def _build_rows(
     records: Mapping[float, tuple[PlayerSlot, ...]],
     times: Sequence[float],
     step_s: float,
+    anchor_t: float,
 ) -> tuple[TrackRow, ...]:
-    """Four rows per grid second, extrapolating the nearest mesh's slot state."""
+    """Four rows per grid second, extrapolating the nearest mesh's slot state.
+
+    Each player's runs of consecutive ``tracked`` meshes are RTS-smoothed
+    first - the forward side in scan order, the backward side in its own
+    (reversed) scan order - so a row reports the best estimate the whole
+    scan held at that moment, not only what the causal filter knew then.
+    Predicted and lost meshes keep their raw states: there is no measurement
+    to refine.
+    """
+    smoothed = _smoothed_tracked_states(records, anchor_t)
     t_first, t_last = times[0], times[-1]
     count = math.floor((t_last - t_first) / step_s + _TIME_TOLERANCE_S) + 1
     rows: list[TrackRow] = []
@@ -383,8 +409,66 @@ def _build_rows(
         t_s = t_first + index * step_s
         mesh_t = _nearest_mesh(times, t_s)
         for slot in records[mesh_t]:
-            rows.append(_row_at(t_s, mesh_t, slot))
+            rows.append(_row_at(t_s, mesh_t, slot, smoothed.get((mesh_t, slot.player_id))))
     return tuple(rows)
+
+
+def _smoothed_tracked_states(
+    records: Mapping[float, tuple[PlayerSlot, ...]],
+    anchor_t: float,
+) -> dict[tuple[float, int], KalmanState]:
+    """RTS-smooth every run of consecutive tracked meshes, per player."""
+    times = sorted(records)
+    forward = [t_s for t_s in times if t_s >= anchor_t - _TIME_TOLERANCE_S]
+    backward = [t_s for t_s in times if t_s < anchor_t - _TIME_TOLERANCE_S]
+    player_ids = sorted({slot.player_id for slots in records.values() for slot in slots})
+
+    smoothed: dict[tuple[float, int], KalmanState] = {}
+    for player_id in player_ids:
+        for run_times, reversed_scan in ((forward, False), (backward, True)):
+            for run in _tracked_runs(run_times, player_id, records):
+                states = [_slot_of(records[t_s], player_id).state for t_s in run]
+                dts = [b - a for a, b in itertools.pairwise(run)]
+                if reversed_scan:
+                    states = states[::-1]
+                    dts = [-d for d in dts[::-1]]
+                result = rts_smooth_states(
+                    states, dts, process_noise_sd=TRACKER_PROCESS_NOISE_SD_M
+                )
+                if reversed_scan:
+                    result = result[::-1]
+                for t_s, state in zip(run, result, strict=True):
+                    smoothed[(t_s, player_id)] = state
+    return smoothed
+
+
+def _tracked_runs(
+    times: Sequence[float],
+    player_id: int,
+    records: Mapping[float, tuple[PlayerSlot, ...]],
+) -> list[list[float]]:
+    """Maximal runs of at least two meshes where this player was ``tracked``.
+
+    ``times`` is the scan grid in the direction the scan ran, so adjacency
+    in the list is adjacency in time.
+    """
+    runs: list[list[float]] = []
+    current: list[float] = []
+    for t_s in times:
+        slot = _slot_of(records[t_s], player_id)
+        if slot is not None and slot.track_state == STATE_TRACKED:
+            current.append(t_s)
+        else:
+            if len(current) >= 2:
+                runs.append(current)
+            current = []
+    if len(current) >= 2:
+        runs.append(current)
+    return runs
+
+
+def _slot_of(slots: Sequence[PlayerSlot], player_id: int) -> PlayerSlot | None:
+    return next((slot for slot in slots if slot.player_id == player_id), None)
 
 
 def _nearest_mesh(times: Sequence[float], t_s: float) -> float:
@@ -393,7 +477,12 @@ def _nearest_mesh(times: Sequence[float], t_s: float) -> float:
     return min(candidates, key=lambda mesh: (abs(mesh - t_s), mesh))
 
 
-def _row_at(grid_t: float, mesh_t: float, slot: PlayerSlot) -> TrackRow:
+def _row_at(
+    grid_t: float,
+    mesh_t: float,
+    slot: PlayerSlot,
+    smoothed_state: KalmanState | None = None,
+) -> TrackRow:
     if slot.track_state == STATE_LOST:
         # A position with no claim to it: who is missing, but no coordinates.
         return TrackRow(
@@ -405,7 +494,8 @@ def _row_at(grid_t: float, mesh_t: float, slot: PlayerSlot) -> TrackRow:
             confidence=0.0,
             track_state=STATE_LOST,
         )
-    state = predict(slot.state, grid_t - mesh_t)
+    base = smoothed_state if smoothed_state is not None else slot.state
+    state = predict(base, grid_t - mesh_t)
     confidence = slot.confidence
     if slot.track_state != STATE_TRACKED:
         # Predicted: the longer the position has stood on the Kalman alone,
