@@ -34,6 +34,24 @@ MERGE_GAP_SAMPLES = 4
 MIN_PAIRS_PER_WINDOW = 30
 """Smallest window, in sampled pairs, that is worth its own worker process."""
 
+DEFAULT_MOTION_THRESHOLD = 4.0
+"""Threshold for Full HD and below; also the sentinel for "caller left it default"."""
+
+UHD_MOTION_THRESHOLD = 20.0
+"""Threshold applied above 1080p when the caller left the default.
+
+Motion magnitude is measured in pixels, so the same handheld shake and the
+same moving players produce proportionally larger values the more pixels a
+frame has: ``sample2`` at 2160p carries rally intervals around 10-15 that
+4.0 shreds into fragments, while the camera-still intervals stay well under
+20.0. A threshold passed explicitly is never rescaled (one exactly equal to
+the default is indistinguishable from leaving it).
+"""
+
+DEFAULT_HARD_CUT_THRESHOLD = 50.0
+"""Motion magnitude above which an interval is a camera pan/cut, not a wobble."""
+
+
 
 @dataclass(frozen=True)
 class Shot:
@@ -70,19 +88,32 @@ def _stationary_runs(stationary: list[bool]) -> list[tuple[int, int]]:
 
 
 def _merge_runs(
-    runs: list[tuple[int, int]], trusted: list[bool], max_gap: int
+    runs: list[tuple[int, int]],
+    trusted: list[bool],
+    max_gap: int,
+    magnitudes: list[float] | None = None,
+    max_gap_motion: float | None = None,
 ) -> list[tuple[int, int]]:
     """Join runs separated by at most ``max_gap`` non-stationary samples.
 
     An interval whose motion could not be measured (a cut) is a hard
-    boundary: merging never bridges one.
+    boundary: merging never bridges one. Gaps containing a large camera pan
+    jump (at or above ``max_gap_motion``) also break the merge.
     """
     if not runs:
         return []
     merged = [list(runs[0])]
     for start, end in runs[1:]:
         gap = range(merged[-1][1] + 1, start)
-        if len(gap) <= max_gap and all(trusted[i] for i in gap):
+        if (
+            len(gap) <= max_gap
+            and all(trusted[i] for i in gap)
+            and (
+                magnitudes is None
+                or max_gap_motion is None
+                or all(magnitudes[i] < max_gap_motion for i in gap)
+            )
+        ):
             merged[-1][1] = end
         else:
             merged.append([start, end])
@@ -149,8 +180,8 @@ def detect_static_shots(
     *,
     min_duration_s: float = 5.0,
     sample_interval_s: float = 0.5,
-    max_shots: int = 15,
-    motion_threshold: float = 4.0,
+    max_shots: int = 30,
+    motion_threshold: float = DEFAULT_MOTION_THRESHOLD,
     workers: int | None = None,
 ) -> list[Shot]:
     """Return the static shots of ``video_path``, ordered by start time.
@@ -159,6 +190,11 @@ def detect_static_shots(
     ``sample_interval_s`` seconds, treating an interval as stationary while
     the smoothed motion magnitude stays under
     ``motion_threshold``. Fewer than two samples yield no shots.
+
+    The default ``motion_threshold`` adapts to the frame height: videos
+    above 1080p get :data:`UHD_MOTION_THRESHOLD`, because pixel motion
+    scales with resolution and a fixed 4.0 fragments every 4K rally. An
+    explicitly passed threshold is used as given.
 
     ``workers`` defaults to ``min(16, cpus)`` and splits the series into
     windows of at least ``MIN_PAIRS_PER_WINDOW`` pairs, each measured in a
@@ -176,6 +212,8 @@ def detect_static_shots(
         raise ValueError("workers must be at least 1")
 
     info = probe(Path(video_path))
+    if motion_threshold == DEFAULT_MOTION_THRESHOLD and info.height > 1080:
+        motion_threshold = UHD_MOTION_THRESHOLD
     sample_count = int(math.floor((info.duration_s - 1e-9) / sample_interval_s)) + 1  # noqa: RUF046
     if sample_count < 2:
         return []
@@ -183,12 +221,14 @@ def detect_static_shots(
         Path(video_path), sample_interval_s=sample_interval_s,
         pairs=sample_count - 1, workers=workers,
     )
+    hard_cut_threshold = DEFAULT_HARD_CUT_THRESHOLD * max(1.0, info.height / 1080.0)
     return _build_shots(
         timestamps,
         magnitudes,
         min_duration_s=min_duration_s,
         max_shots=max_shots,
         motion_threshold=motion_threshold,
+        hard_cut_threshold=hard_cut_threshold,
     )
 
 
@@ -250,6 +290,7 @@ def _build_shots(
     min_duration_s: float,
     max_shots: int,
     motion_threshold: float,
+    hard_cut_threshold: float | None = None,
 ) -> list[Shot]:
     """Turn a measured series into the best ``max_shots`` static shots."""
     # A cut stays a break even when smoothing would hide it: only measured
@@ -257,10 +298,18 @@ def _build_shots(
     trusted = [math.isfinite(value) for value in magnitudes]
     smoothed = _median_smooth(magnitudes, SMOOTH_WINDOW)
     stationary = [
-        value < motion_threshold and ok
-        for value, ok in zip(smoothed, trusted, strict=True)
+        value < motion_threshold
+        and (hard_cut_threshold is None or raw < hard_cut_threshold)
+        and ok
+        for value, raw, ok in zip(smoothed, magnitudes, trusted, strict=True)
     ]
-    runs = _merge_runs(_stationary_runs(stationary), trusted, MERGE_GAP_SAMPLES)
+    runs = _merge_runs(
+        _stationary_runs(stationary),
+        trusted,
+        MERGE_GAP_SAMPLES,
+        magnitudes=magnitudes,
+        max_gap_motion=hard_cut_threshold,
+    )
 
     candidates: list[Shot] = []
     for first, last in runs:

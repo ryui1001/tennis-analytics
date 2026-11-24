@@ -38,7 +38,9 @@ def test_shot_at_returns_the_containing_static_shot(static_video: Path) -> None:
 def test_shot_at_returns_none_outside_any_shot(
     static_video: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def fake_detect(video_path: Path, *, sample_interval_s: float) -> list[Shot]:
+    def fake_detect(
+        video_path: Path, *, sample_interval_s: float, max_shots: int, min_duration_s: float
+    ) -> list[Shot]:
         return [Shot(start_s=2.0, end_s=4.0, duration_s=2.0, stability_score=1.0)]
 
     monkeypatch.setattr(shot_calibration, "detect_static_shots", fake_detect)
@@ -53,11 +55,47 @@ def test_shot_at_reuses_the_cached_shot_list(
     cached_files = list(cache.glob(f"{static_video.stem}_shots*.json"))
     assert len(cached_files) == 1
 
-    def boom(video_path: Path, *, sample_interval_s: float) -> list[Shot]:
+    def boom(video_path: Path, *, sample_interval_s: float, max_shots: int, min_duration_s: float) -> list[Shot]:
         raise AssertionError("the shot scan ran again despite the cache")
 
     monkeypatch.setattr(shot_calibration, "detect_static_shots", boom)
     assert shot_at(static_video, 3.5, cache_dir=cache) is not None
+
+
+def test_scan_shots_asks_for_the_rally_friendly_parameters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A multi-shot rally video needs every rally, not the fifteen longest.
+
+    ``sample2`` holds more than fifteen static intervals and some run under
+    the five-second default, so the scan seam must be driven with the wider
+    cap and the shorter minimum the calibration caches are built for.
+    """
+    captured: dict[str, float | int] = {}
+
+    def fake_detect(video_path: Path, **kwargs: float) -> list[Shot]:
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr(shot_calibration, "detect_static_shots", fake_detect)
+
+    shots = shot_calibration.scan_shots(tmp_path / "clip.mp4", 0.5, None)
+
+    assert shots == []
+    assert captured == {"sample_interval_s": 0.5, "max_shots": 30, "min_duration_s": 4.0}
+
+
+def test_shot_calibration_path_mirrors_the_drift_path(tmp_path: Path) -> None:
+    """The calibration file sits beside its drift track, sharing the shot stem."""
+    video = tmp_path / "sample.mp4"
+    cache = tmp_path / "cache"
+    shot = Shot(start_s=12.5, end_s=20.0, duration_s=7.5, stability_score=0.9)
+
+    cal_path = shot_calibration.shot_calibration_path(video, shot, cache)
+    drift_path = shot_calibration.shot_drift_path(video, shot, cache)
+
+    assert cal_path == cache / "sample_shot_12.5_20.0.json"
+    assert drift_path == cache / "sample_shot_12.5_20.0_drift.json"
 
 
 def test_cached_shot_calibration_writes_then_reuses_the_file(
@@ -498,6 +536,105 @@ def test_calibration_for_time_applies_a_written_drift_track(tmp_path: Path) -> N
     assert corrected is not None and plain is not None
     assert corrected.H == pytest.approx(_translate(10.0, -3.0) @ representative.H)
     assert not np.allclose(corrected.H, plain.H)
+
+
+def test_calibration_for_time_does_not_reparse_the_cached_drift_track(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cached drift track is parsed from disk once per file version.
+
+    Every frame of a shot asks ``calibration_for_time``; re-reading and
+    re-parsing the (multi-megabyte) drift JSON per frame is exactly what
+    the cache must prevent - while a rewritten file must still be picked
+    up, or a re-measured track would be invisible.
+    """
+    video = tmp_path / "sample.mp4"
+    cache = tmp_path / "cache"
+    _seed_shot_cache(cache, video)
+    drift_path = cache / f"{video.stem}_shot_1.0_3.0_drift.json"
+    shot_calibration.save_drift_track(
+        [DriftSample(t_s=1.0, matrix=np.eye(3), ok=True),
+         DriftSample(t_s=3.0, matrix=_translate(10.0, -3.0), ok=True)],
+        drift_path, video="sample.mp4", anchor_t=2.0, step_s=0.3,
+    )
+    drift_reads = 0
+    real_read_text = Path.read_text
+
+    def counting_read_text(self: Path, *args: object, **kwargs: object) -> str:
+        nonlocal drift_reads
+        if Path(self) == drift_path:
+            drift_reads += 1
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counting_read_text)
+
+    first = shot_calibration.calibration_for_time(video, 2.0, cache_dir=cache)
+    assert first is not None
+    assert drift_reads >= 1
+    after_first = drift_reads
+    for _ in range(5):
+        again = shot_calibration.calibration_for_time(video, 2.0, cache_dir=cache)
+        assert again is not None
+        assert again.H == pytest.approx(first.H)
+    assert drift_reads == after_first, "the cached drift JSON was re-parsed"
+
+    monkeypatch.setattr(Path, "read_text", real_read_text)
+    shot_calibration.save_drift_track(
+        [DriftSample(t_s=1.0, matrix=_translate(20.0, 4.0), ok=True),
+         DriftSample(t_s=3.0, matrix=_translate(20.0, 4.0), ok=True)],
+        drift_path, video="sample.mp4", anchor_t=2.0, step_s=0.3,
+    )
+
+    updated = shot_calibration.calibration_for_time(video, 2.0, cache_dir=cache)
+    representative = load_calibration(cache / f"{video.stem}_shot_1.0_3.0.json")
+
+    assert updated is not None
+    assert updated.H == pytest.approx(_translate(20.0, 4.0) @ representative.H)
+
+
+def test_calibration_for_time_reads_cached_shots_and_calibration_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The shot list and the pooled calibration are read once per version too."""
+    video = tmp_path / "sample.mp4"
+    cache = tmp_path / "cache"
+    _seed_shot_cache(cache, video)
+    shots_path = cache / f"{video.stem}_shots_step0.5.json"
+    cal_path = cache / f"{video.stem}_shot_1.0_3.0.json"
+    reads = {shots_path.name: 0, cal_path.name: 0}
+    real_read_text = Path.read_text
+
+    def counting_read_text(self: Path, *args: object, **kwargs: object) -> str:
+        name = Path(self).name
+        if name in reads:
+            reads[name] += 1
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counting_read_text)
+
+    for _ in range(3):
+        plain = shot_calibration.calibration_for_time(
+            video, 2.0, cache_dir=cache, use_drift=False
+        )
+        assert plain is not None
+    assert reads == {shots_path.name: 1, cal_path.name: 1}
+
+    monkeypatch.setattr(Path, "read_text", real_read_text)
+    rewritten = Calibration(
+        H=np.diag([3.0, 3.0, 1.0]),
+        reproj_error_px=1.0,
+        inlier_lines=9,
+        support=0.98,
+        court_coverage=0.6,
+        confidence="high",
+        source_frames=[11],
+    )
+    save_calibration(rewritten, cal_path, video=video.name)
+
+    plain = shot_calibration.calibration_for_time(video, 2.0, cache_dir=cache, use_drift=False)
+
+    assert plain is not None
+    assert plain.H == pytest.approx(np.diag([3.0, 3.0, 1.0]))
 
 
 def test_calibration_for_time_falls_back_when_no_drift_is_trusted(tmp_path: Path) -> None:

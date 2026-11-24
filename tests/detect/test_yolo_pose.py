@@ -10,11 +10,53 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from tennis_analytics.court.calibration import Calibration
 from tennis_analytics.detect.base import available_backends, get_backend
 
 
 def _blank_frame(height: int = 1080, width: int = 1920) -> np.ndarray:
     return np.full((height, width, 3), 200, dtype=np.uint8)
+
+
+def _scale_calibration(m_per_px: float = 0.05) -> Calibration:
+    """Court metre ``(x, y)`` -> pixel ``(960 + x/m, 540 + y/m)``, no distortion."""
+    scale = 1.0 / m_per_px
+    return Calibration(
+        H=np.array([[scale, 0.0, 960.0], [0.0, scale, 540.0], [0.0, 0.0, 1.0]]),
+        reproj_error_px=1.0,
+        inlier_lines=6,
+        support=0.99,
+        court_coverage=0.5,
+        confidence="high",
+        source_frames=[1],
+        k1=0.0,
+        image_shape=(1080, 1920),
+    )
+
+
+def _horizon_calibration() -> Calibration:
+    """A calibration whose image-to-court horizon sits inside the frame at v = 500."""
+    inverse = np.array(
+        [[0.01, 0.0, -0.3], [0.0, 0.01, -0.2], [0.0, 0.002, -1.0]], dtype=float
+    )
+    return Calibration(
+        H=np.linalg.inv(inverse),
+        reproj_error_px=1.0,
+        inlier_lines=6,
+        support=0.99,
+        court_coverage=0.5,
+        confidence="high",
+        source_frames=[1],
+        k1=0.0,
+        image_shape=(1080, 1920),
+    )
+
+
+# Feet on the court near the image centre, and a stand-up spectator far right
+# of the court (x_m 39.5..44.5 against a ~10 m limit): the two cases the
+# near-court gate must tell apart.
+_IN_COURT_BBOX = (940.0, 400.0, 980.0, 560.0)
+_FAR_SPECTATOR_BBOX = (1750.0, 100.0, 1850.0, 300.0)
 
 
 def test_importing_the_module_registers_the_backend_name() -> None:
@@ -258,3 +300,125 @@ def test_gpu_memory_fraction_is_capped_before_inference(
     assert calls[0][0] == pytest.approx(yp.GPU_MEMORY_CAP_BYTES / (12 * 1024**3))
     assert calls[0][1] == 0
     assert backend.stats()["peak_gpu_mb"] == pytest.approx(100.0)
+
+
+def test_bbox_near_court_accepts_court_bboxes_and_rejects_far_spectators() -> None:
+    from tennis_analytics.detect.yolo_pose import _bbox_near_court
+
+    cal = _scale_calibration()
+    assert _bbox_near_court(_IN_COURT_BBOX, cal) is True
+    assert _bbox_near_court(_FAR_SPECTATOR_BBOX, cal) is False
+
+
+def test_bbox_near_court_falls_back_to_true_when_projection_breaks() -> None:
+    """A bbox the calibration cannot project must keep its pose, not lose it."""
+    from tennis_analytics.detect.yolo_pose import _bbox_near_court
+
+    # Bottom edge exactly on the horizon (w = 0): the projection raises.
+    assert _bbox_near_court((900.0, 350.0, 980.0, 500.0), _horizon_calibration()) is True
+    # A bbox the caller cannot even hand to the projector.
+    assert _bbox_near_court((900.0, float("nan"), 980.0, 650.0), _scale_calibration()) is True
+
+
+def test_detect_batch_skips_pose_for_far_spectators(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Out-of-court spectators keep their detection but pay no pose inference."""
+    import tennis_analytics.detect.yolo_pose as yp
+
+    monkeypatch.setattr(yp, "_ensure_cuda_cap", lambda: "cpu")
+    monkeypatch.setattr(yp, "_load_models", lambda *args, **kwargs: (None, None))
+    monkeypatch.setattr(
+        yp,
+        "_run_detection",
+        lambda model, frame, imgsz, conf: [
+            {"bbox": _IN_COURT_BBOX, "conf": 0.9},
+            {"bbox": _FAR_SPECTATOR_BBOX, "conf": 0.7},
+        ],
+    )
+    kps = np.zeros((17, 3), dtype=float)
+    kps[15] = [30.0, 150.0, 0.8]
+    kps[16] = [50.0, 152.0, 0.8]
+    crop_counts: list[int] = []
+
+    def pose_batch(model, crops, imgsz):
+        crop_counts.append(len(crops))
+        return [kps for _ in crops]
+
+    monkeypatch.setattr(yp, "_run_crop_pose_batch", pose_batch)
+
+    backend = yp.YoloPoseBackend()
+    frames = [_blank_frame(), _blank_frame()]
+    rows = backend.detect_batch(frames, [_scale_calibration(), _scale_calibration()])
+
+    assert len(rows) == 2
+    assert crop_counts == [2], "one pose batch per chunk, only the in-court crops"
+    for observations in rows:
+        assert len(observations) == 2
+        in_court, spectator = observations
+        assert in_court.key_px, "the in-court bbox must still get pose keypoints"
+        assert spectator.key_px == {}
+        assert spectator.key_conf == {}
+        assert spectator.contact_px == pytest.approx((1800.0, 300.0))
+        assert spectator.contact_conf == pytest.approx(yp.BBOX_FALLBACK_CONTACT_CONF)
+        assert spectator.confidence == pytest.approx(0.7)
+
+
+def test_detect_batch_without_cals_runs_pose_on_every_bbox(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No calibration means no gate: every bbox keeps its pose stage."""
+    import tennis_analytics.detect.yolo_pose as yp
+
+    monkeypatch.setattr(yp, "_ensure_cuda_cap", lambda: "cpu")
+    monkeypatch.setattr(yp, "_load_models", lambda *args, **kwargs: (None, None))
+    monkeypatch.setattr(
+        yp,
+        "_run_detection",
+        lambda model, frame, imgsz, conf: [
+            {"bbox": _IN_COURT_BBOX, "conf": 0.9},
+            {"bbox": _FAR_SPECTATOR_BBOX, "conf": 0.7},
+        ],
+    )
+    kps = np.zeros((17, 3), dtype=float)
+    crop_counts: list[int] = []
+
+    def pose_batch(model, crops, imgsz):
+        crop_counts.append(len(crops))
+        return [kps for _ in crops]
+
+    monkeypatch.setattr(yp, "_run_crop_pose_batch", pose_batch)
+
+    backend = yp.YoloPoseBackend()
+    rows = backend.detect_batch([_blank_frame(), _blank_frame()], batch_size=1)
+
+    assert len(rows) == 2
+    assert crop_counts == [2, 2], "batch_size=1 chunks per frame, both bboxes cropped"
+
+
+def test_detect_batch_matches_per_frame_detect(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Batching must not change a single observation."""
+    import tennis_analytics.detect.yolo_pose as yp
+
+    monkeypatch.setattr(yp, "_ensure_cuda_cap", lambda: "cpu")
+    monkeypatch.setattr(yp, "_load_models", lambda *args, **kwargs: (None, None))
+    monkeypatch.setattr(
+        yp,
+        "_run_detection",
+        lambda model, frame, imgsz, conf: [
+            {"bbox": _IN_COURT_BBOX, "conf": 0.9},
+            {"bbox": _FAR_SPECTATOR_BBOX, "conf": 0.7},
+        ],
+    )
+    kps = np.zeros((17, 3), dtype=float)
+    kps[15] = [30.0, 150.0, 0.8]
+    kps[16] = [50.0, 152.0, 0.8]
+    monkeypatch.setattr(
+        yp, "_run_crop_pose_batch", lambda model, crops, imgsz: [kps for _ in crops]
+    )
+
+    backend = yp.YoloPoseBackend()
+    frames = [_blank_frame(), _blank_frame()]
+
+    batched = backend.detect_batch(frames)
+    single = [backend.detect(frame) for frame in frames]
+
+    assert batched == single

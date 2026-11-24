@@ -103,6 +103,18 @@ def test_estimate_drift_rejects_motion_beyond_cap() -> None:
         estimate_drift(anchor, moved)
 
 
+def test_estimate_drift_accepts_scaled_displacement_on_4k() -> None:
+    # On 4K (2160x3840), a 90px displacement is ~2.3% of the frame width,
+    # which exceeds the 1080p cap of 64px but is well within 4K static drift.
+    anchor = _noise((2160, 3840))
+    truth = _similarity(0.0, 1.0, 90.0, 0.0)
+    moved = cv2.warpAffine(anchor, truth[:2], (3840, 2160))
+
+    estimate = estimate_drift(anchor, moved)
+    assert _max_map_error_px(estimate, truth, _probe_points(3840, 2160)) < 1.5
+
+
+
 VIDEO = Path("/nonexistent/sample.mp4")
 SHOT = Shot(start_s=0.0, end_s=2.0, duration_s=2.0, stability_score=1.0)
 
@@ -176,3 +188,41 @@ def test_explicit_anchor_time_is_used(monkeypatch: pytest.MonkeyPatch) -> None:
     drift.measure_drift_track(VIDEO, SHOT, anchor_t=0.5, step_s=0.5)
 
     assert calls["anchor_t"] == [0.5]
+
+
+def test_measure_drift_track_prepares_the_anchor_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The anchor's corners are detected once per track, not once per frame.
+
+    Real noise frames are used here (not the fake estimator) so the corner
+    detector actually runs: re-detecting on the unchanging anchor for every
+    grid frame is the cost this test pins down.
+    """
+    anchor = _noise((480, 640))
+    grid_frames = [
+        cv2.warpAffine(anchor, _similarity(0.0, 1.0, shift, 0.0)[:2], (640, 480))
+        for shift in (0.0, 2.0, -1.0, 1.0)
+    ]
+    corner_calls: list[tuple[int, int]] = []
+    real_goodFeaturesToTrack = cv2.goodFeaturesToTrack
+
+    def counting_goodFeaturesToTrack(img: np.ndarray, **kwargs: object) -> object:
+        corner_calls.append(img.shape[:2])
+        return real_goodFeaturesToTrack(img, **kwargs)
+
+    monkeypatch.setattr(drift.cv2, "goodFeaturesToTrack", counting_goodFeaturesToTrack)
+    monkeypatch.setattr(drift, "frame_at", lambda path, t_s: anchor)
+    monkeypatch.setattr(
+        drift,
+        "iter_frames_window",
+        lambda path, *, start_s, stop_s, step_s: enumerate(grid_frames),
+    )
+
+    samples = drift.measure_drift_track(VIDEO, SHOT, step_s=0.5)
+
+    assert len(samples) == len(grid_frames)
+    assert [sample.ok for sample in samples] == [True] * len(grid_frames)
+    assert len(corner_calls) == 1, (
+        f"goodFeaturesToTrack ran {len(corner_calls)} times for one anchor"
+    )

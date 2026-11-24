@@ -74,26 +74,47 @@ def estimate_contact(
     height, width = image_bgr.shape[:2]
     if u < 0.0 or u >= width or person_bottom_px >= height or person_bottom_px < 0.0:
         return ContactEstimate(None, 0.0, "off_frame")
-    grey = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
-    if _in_cast_shadow(grey, u, float(person_bottom_px)):
+    if _in_cast_shadow(image_bgr, u, float(person_bottom_px)):
         return ContactEstimate(None, 0.0, "in_shadow")
     conf = _CONTACT_CONF_TWO_ANKLES if len(ankles_px) >= 2 else _CONTACT_CONF_ONE_ANKLE
     return ContactEstimate((u, float(person_bottom_px)), conf, "ok")
 
 
-def _in_cast_shadow(grey: np.ndarray, u: float, bottom: float) -> bool:
+def _in_cast_shadow(image_bgr: np.ndarray, u: float, bottom: float) -> bool:
+    # Only the pixels this decision can read are converted: the court-ring
+    # ROI first, and the body strip below the feet only once the patch
+    # actually looks darker than the court. Grayscale conversion is
+    # per-pixel, so converting a slice equals slicing the full conversion.
+    height, width = image_bgr.shape[:2]
     u_int = round(u)
     v_int = round(bottom)
-    patch = grey[max(v_int - _PATCH_HALF, 0):v_int + _PATCH_HALF + 1,
-                 max(u_int - _PATCH_HALF, 0):u_int + _PATCH_HALF + 1]
+    roi_top = max(0, v_int - _COURT_RING_FAR_PX)
+    roi_left = max(0, u_int - _COURT_SIDE_FAR_PX)
+    grey = cv2.cvtColor(
+        image_bgr[
+            roi_top:min(height, v_int + _COURT_RING_FAR_PX + 1),
+            roi_left:min(width, u_int + _COURT_SIDE_FAR_PX + 1),
+        ],
+        cv2.COLOR_BGR2GRAY,
+    )
+    lu = u_int - roi_left
+    lv = v_int - roi_top
+    patch = grey[max(lv - _PATCH_HALF, 0):lv + _PATCH_HALF + 1,
+                 max(lu - _PATCH_HALF, 0):lu + _PATCH_HALF + 1]
     if patch.size == 0:
         return False
-    court = _court_brightness(grey, u_int, v_int)
+    court = _court_brightness(grey, lu, lv)
     if court <= 0.0:
         return False
     if float(np.median(patch)) / court >= SHADOW_DARKNESS_RATIO:
         return False
-    return _strip_touching_body(grey, u_int, v_int, court, bottom)
+    region_top = max(int(bottom) - int(_BODY_EDGE_MARGIN_PX), 0)
+    column_left = max(u_int - _BODY_HORIZON_HALF_PX, 0)
+    strip = cv2.cvtColor(
+        image_bgr[region_top:height, column_left:min(u_int + _BODY_HORIZON_HALF_PX, width)],
+        cv2.COLOR_BGR2GRAY,
+    )
+    return _strip_touching_body(strip, u_int, bottom, court, region_top, column_left)
 
 
 def _court_brightness(grey: np.ndarray, u: int, v: int) -> float:
@@ -114,20 +135,20 @@ def _court_brightness(grey: np.ndarray, u: int, v: int) -> float:
 
 
 def _strip_touching_body(
-    grey: np.ndarray, u: int, v: int, court: float, bottom: float
+    strip: np.ndarray,
+    u: int,
+    bottom: float,
+    court: float,
+    region_top: int,
+    column_left: int,
 ) -> bool:
-    height, width = grey.shape
-    region_top = max(int(bottom) - int(_BODY_EDGE_MARGIN_PX), 0)
-    column_left = max(u - _BODY_HORIZON_HALF_PX, 0)
     row_in_region = int(bottom) - region_top
     column_in_region = u - column_left
-    region = grey[
-        region_top:height,
-        column_left:min(u + _BODY_HORIZON_HALF_PX, width),
-    ]
-    mask = (region < _COMPONENT_DARK_RATIO * court).astype(np.uint8)
-    if mask[row_in_region, column_in_region] == 0:
+    # A bright candidate pixel can never join the dark component, so refuse
+    # it before paying for the mask and the connected-component labelling.
+    if strip[row_in_region, column_in_region] >= _COMPONENT_DARK_RATIO * court:
         return False
+    mask = (strip < _COMPONENT_DARK_RATIO * court).astype(np.uint8)
     n_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
     if n_labels <= 1:
         return False
