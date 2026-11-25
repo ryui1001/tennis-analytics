@@ -21,6 +21,14 @@ HALF_SINGLES_WIDTH_M = SINGLES_WIDTH_M / 2
 # distance; an earlier revision of this constant mistook it for the y value.
 SERVICE_LINE_Y_M = SERVICE_LINE_FROM_NET_M
 
+# Soft tennis keeps one uniform net height across the whole width: the white
+# tape runs post to post at 1.07 m, with none of the hard-court sag to 0.914 m
+# at the centre. The two widths are the painted line and the tape's apparent
+# thickness, which the corridor measurements use as their expected line width.
+NET_HEIGHT_M = 1.07
+COURT_LINE_WIDTH_M = 0.05
+NET_TAPE_WIDTH_M = 0.07
+
 # The four court corners as one shared, read-only template, ordered near-left,
 # near-right, far-right, far-left. Solvers, evaluators and drawing code index
 # this order directly, so it must not change.
@@ -122,6 +130,82 @@ def court_keypoints() -> tuple[CourtKeypoint, ...]:
 
 
 def sample_segment(p0: tuple[float, float], p1: tuple[float, float], n: int) -> np.ndarray:
+    """Return ``n`` points evenly spaced from ``p0`` to ``p1``, endpoints included."""
+    if n < 2:
+        raise ValueError("n must be at least 2")
+    start = np.asarray(p0, dtype=float)
+    end = np.asarray(p1, dtype=float)
+    t = np.linspace(0.0, 1.0, n)[:, None]
+    return start + t * (end - start)
+
+
+@dataclass(frozen=True)
+class CourtLine3D:
+    """A straight court marking in three dimensions, given by its two endpoints.
+
+    Painted lines lie on the ground (``z = 0``); the net tape is the one marking
+    that stands above it. ``width_m`` is the marking's real width, which a
+    projection turns into the expected apparent line width in pixels.
+    """
+
+    name: str
+    p0: tuple[float, float, float]
+    p1: tuple[float, float, float]
+    width_m: float = COURT_LINE_WIDTH_M
+
+
+@dataclass(frozen=True)
+class CourtKeypoint3D:
+    """A named court intersection in three dimensions."""
+
+    name: str
+    xyz_m: tuple[float, float, float]
+
+
+def court_markings_3d(*, include_net: bool = True) -> tuple[CourtLine3D, ...]:
+    """Return every painted line at ``z = 0``, and the net tape on top.
+
+    The nine ground lines are the ones :func:`court_markings` returns, lifted
+    into three dimensions so a 3D camera rig can project them; the tenth is the
+    net's white band, which a low camera sees splitting the court in two.
+    """
+    lines = tuple(
+        CourtLine3D(line.name, (line.p0[0], line.p0[1], 0.0), (line.p1[0], line.p1[1], 0.0))
+        for line in court_markings()
+    )
+    if not include_net:
+        return lines
+    return lines + (
+        CourtLine3D(
+            "net_top",
+            (-HALF_WIDTH_M, 0.0, NET_HEIGHT_M),
+            (HALF_WIDTH_M, 0.0, NET_HEIGHT_M),
+            width_m=NET_TAPE_WIDTH_M,
+        ),
+    )
+
+
+def court_keypoints_3d(*, include_net: bool = True) -> tuple[CourtKeypoint3D, ...]:
+    """Return the 14 ground intersections, plus the two net top corners.
+
+    The first 14 follow :func:`court_keypoints` in the same fixed order, so
+    code that indexes the 2D list keeps working on the 3D one.
+    """
+    points = tuple(
+        CourtKeypoint3D(keypoint.name, (keypoint.xy_m[0], keypoint.xy_m[1], 0.0))
+        for keypoint in court_keypoints()
+    )
+    if not include_net:
+        return points
+    return points + (
+        CourtKeypoint3D("net_top_left", (-HALF_WIDTH_M, 0.0, NET_HEIGHT_M)),
+        CourtKeypoint3D("net_top_right", (HALF_WIDTH_M, 0.0, NET_HEIGHT_M)),
+    )
+
+
+def sample_segment_3d(
+    p0: tuple[float, float, float], p1: tuple[float, float, float], n: int
+) -> np.ndarray:
     """Return ``n`` points evenly spaced from ``p0`` to ``p1``, endpoints included."""
     if n < 2:
         raise ValueError("n must be at least 2")
