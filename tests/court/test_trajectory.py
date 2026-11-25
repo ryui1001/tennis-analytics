@@ -438,3 +438,165 @@ def test_streaming_exclude_bboxes_hides_a_player_from_the_corridors():
     assert error_excluded * 3.0 < error_unexcluded, (
         f"exclusion did not help: {error_excluded:.2f} vs {error_unexcluded:.2f} px"
     )
+
+
+# ---------------------------------------------------------------------------
+# 4K resolution scaling and closed-loop streaming (sample2-wide-2160p60)
+# ---------------------------------------------------------------------------
+
+SHAPE_4K = (2160, 3840)
+FOCAL_4K = FOCAL_PX * (SHAPE_4K[1] / 640.0)  # same FOV as the 640 px rig, 6x scale
+
+
+def _rig_4k() -> SegmentRig:
+    return SegmentRig(
+        segment_id=0,
+        start_s=0.0,
+        end_s=10.0,
+        camera_pos_m=CAM_POS_M,
+        base_focal_px=FOCAL_4K,
+        k1=0.0,
+        image_shape=SHAPE_4K,
+    )
+
+
+def test_4k_streaming_recovers_a_wide_anchor_offset():
+    """On a 3840 px wide frame the 16 px corridor is only +-8 px in 1080p
+    angle: a lone anchor 24 px (4K) off centre in pitch falls out of it, the
+    one-shot corridor readings freeze wrong targets and the segment coasts.
+    Scaling the corridor by ``max(1.0, width / 1920)`` = 2.0 catches the
+    lines, and the closed-loop nudge pulls the running rotation onto them
+    from the very next frame."""
+    rng = np.random.default_rng(23)
+    rig = _rig_4k()
+    pose_true = _pose(_look_at_rotvec(CAM_POS_M, TARGET_M), t_s=0.0)
+    clean = _render(rig, pose_true)
+
+    anchor = _shaken(pose_true, [24.0 / FOCAL_4K, 0.0, 0.0])
+    n_frames = 8
+    times = [i / FPS for i in range(n_frames)]
+    frames = [_noisy(clean, rng, 4.0) for _ in times]
+    anchors = [_pose(anchor.rotvec_rad, t_s=0.0)]
+
+    streamed = track_segment_rotations_streaming(
+        ((t, frame, []) for t, frame in zip(times, frames, strict=True)), rig, anchors
+    )
+
+    # The first frame is still measured against the bad anchor and may coast;
+    # every frame after the nudge must lock.
+    locked = sum(1 for pose in streamed if pose.state == POSE_LOCKED)
+    assert locked > 0.8 * len(streamed), f"only {locked}/{len(streamed)} frames locked"
+    medians = [float(_corner_errors(pose_true, pose).mean()) for pose in streamed]
+    corner_median = float(np.median(medians))
+    assert corner_median < 0.5, f"corner median error {corner_median:.2f} px"
+
+
+def test_4k_lock_gate_scales_with_resolution():
+    """A bundle rig whose focal is 2 % off leaves a ~7.4 px median corridor
+    offset on 4K frames — 3.7 px in 1080p angle, well inside the 6 px lock
+    gate there — yet the unscaled 6 px gate calls every frame coasting. The
+    gate must scale with the frame width so both trackers still lock."""
+    rng = np.random.default_rng(23)
+    rig = _rig_4k()
+    pose_true = _pose(_look_at_rotvec(CAM_POS_M, TARGET_M), t_s=0.0)
+    clean = _render(rig, pose_true)
+    rig_mis = SegmentRig(
+        segment_id=0,
+        start_s=0.0,
+        end_s=10.0,
+        camera_pos_m=CAM_POS_M,
+        base_focal_px=FOCAL_4K * 1.02,
+        k1=0.0,
+        image_shape=SHAPE_4K,
+    )
+
+    n_frames = 6
+    times = [i / FPS for i in range(n_frames)]
+    frames = [(t, _noisy(clean, rng, 4.0)) for t in times]
+    anchors = [_pose(pose_true.rotvec_rad, t_s=0.0), _pose(pose_true.rotvec_rad, t_s=times[-1])]
+
+    batch = track_segment_rotations(frames, rig_mis, anchors)
+    streamed = track_segment_rotations_streaming(
+        ((t, frame, []) for t, frame in zip(times, [f for _, f in frames], strict=True)),
+        rig_mis,
+        anchors,
+    )
+
+    for name, poses in [("batch", batch), ("streaming", streamed)]:
+        locked = sum(1 for pose in poses if pose.state == POSE_LOCKED)
+        assert locked == n_frames, f"{name}: only {locked}/{n_frames} frames locked at 4K"
+    medians = [float(_corner_errors(pose_true, pose).mean()) for pose in batch + streamed]
+    corner_median = float(np.median(medians))
+    assert corner_median < 2.0, f"corner median error {corner_median:.2f} px"
+
+
+def test_effective_corridor_window_scales_with_frame_width(monkeypatch):
+    """Both trackers must hand ``half_window_px * max(1.0, width / 1920)``
+    to the corridor: 32 px on a 3840 px wide frame, 16 px on 640 px."""
+    from tennis_analytics.court import trajectory
+
+    seen: list[int] = []
+    real_measure = trajectory.measure_corridor_profiles
+
+    def spy(gray_frames, rig, poses, **kwargs):
+        seen.append(int(kwargs["half_window_px"]))
+        return real_measure(gray_frames, rig, poses, **kwargs)
+
+    monkeypatch.setattr(trajectory, "measure_corridor_profiles", spy)
+
+    pose = _pose(_look_at_rotvec(CAM_POS_M, TARGET_M), t_s=0.0)
+    anchors = [_pose(pose.rotvec_rad, t_s=0.0)]
+    times = [0.0, 1 / FPS]
+
+    big_frame = np.zeros(SHAPE_4K, dtype=np.uint8)
+    trajectory.track_segment_rotations([(t, big_frame) for t in times], _rig_4k(), anchors)
+    trajectory.track_segment_rotations_streaming(
+        ((t, big_frame, []) for t in times), _rig_4k(), anchors
+    )
+    assert set(seen) == {32}, f"4K corridor windows: {sorted(set(seen))}"
+
+    seen.clear()
+    small_frame = np.zeros(SHAPE, dtype=np.uint8)
+    trajectory.track_segment_rotations([(t, small_frame) for t in times], _rig(), anchors)
+    trajectory.track_segment_rotations_streaming(
+        ((t, small_frame, []) for t in times), _rig(), anchors
+    )
+    assert set(seen) == {16}, f"640 px corridor windows: {sorted(set(seen))}"
+
+
+def test_streaming_closed_loop_survives_odometry_drift(monkeypatch):
+    """Open-loop odometry from a lone anchor drifts out of the corridor on a
+    long segment. A 0.015 deg/frame pitch bias puts the chain ~4.5 deg
+    (~41 px) off by frame 300 and past the +-16 px corridor around frame
+    118; the per-frame closed-loop nudge must keep the predicted pose on the
+    lines so every frame still locks."""
+    from tennis_analytics.court import trajectory
+
+    rig = _rig()
+    pose_true = _pose(_look_at_rotvec(CAM_POS_M, TARGET_M), t_s=0.0)
+    clean = _render(rig, pose_true)
+
+    n_frames = 300
+    times = [i / FPS for i in range(n_frames)]
+    rng = np.random.default_rng(31)
+    frames = [_noisy(clean, rng, 4.0) for _ in times]
+    anchors = [_pose(pose_true.rotvec_rad, t_s=0.0)]
+
+    bias = cv2.Rodrigues(np.array([np.radians(0.015), 0.0, 0.0]))[0]
+    real_estimate = trajectory._estimate_interframe_rotation
+
+    def biased_estimate(prev_gray, curr_gray, rig_, prev_pose, curr_pose, **kwargs):
+        dR, conf = real_estimate(prev_gray, curr_gray, rig_, prev_pose, curr_pose, **kwargs)
+        return bias @ dR, conf
+
+    monkeypatch.setattr(trajectory, "_estimate_interframe_rotation", biased_estimate)
+
+    streamed = track_segment_rotations_streaming(
+        ((t, frame, []) for t, frame in zip(times, frames, strict=True)), rig, anchors
+    )
+
+    locked = sum(1 for pose in streamed if pose.state == POSE_LOCKED)
+    assert locked > 0.9 * len(streamed), f"only {locked}/{len(streamed)} frames locked"
+    medians = [float(_corner_errors(pose_true, pose).mean()) for pose in streamed]
+    corner_median = float(np.median(medians))
+    assert corner_median < 2.0, f"corner median error {corner_median:.2f} px"

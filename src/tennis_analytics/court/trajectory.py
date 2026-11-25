@@ -102,6 +102,22 @@ ABSENT_MIN_S = 2.0
 # on a flat corridor sits at ~1e-6 of that, a genuine (even blurred) line at
 # 0.3 and up.
 SUPPORT_MIN_WEIGHT = 0.1
+# Reference frame width the corridor and lock thresholds are tuned on. A
+# wider frame sees the same angle in proportionally more pixels, so both
+# trackers scale their effective corridor and lock gate by width / 1920 —
+# otherwise a 4K corridor is only half as wide in angle and a 7.9 px 4K
+# reprojection fails a gate that 3.9 px would pass at 1080p.
+SCALE_REF_WIDTH_PX = 1920.0
+# Closed-loop streaming: a frame's own corridors nudge the running rotation
+# when at least this fraction of the court reads back with ridge contrast.
+CLOSED_LOOP_MIN_SUPPORT = 0.35
+# Relative Levenberg damping on the closed-loop 3x3 solve.
+CLOSED_LOOP_RIDGE = 1e-4
+
+
+def _resolution_scale(rig: SegmentRig) -> float:
+    """Pixel-count factor of this rig's frame against the 1920 px reference."""
+    return max(1.0, float(rig.image_shape[1]) / SCALE_REF_WIDTH_PX)
 
 
 def _as_gray(frame: np.ndarray) -> np.ndarray:
@@ -630,6 +646,9 @@ def track_segment_rotations(
     frames; and each frame is finally labelled ``POSE_LOCKED`` /
     ``POSE_COASTING`` / ``POSE_ABSENT``. Every returned pose carries its
     marginal rotation covariance ``rot_cov`` read off the same factorisation.
+    The corridor and the lock gate scale with the frame width against the
+    1920 px reference, so a 4K segment gets the same angular corridor as a
+    1080p one.
 
     A segment with no anchor pose cannot be tracked and raises — there is no
     honest rotation to start from.
@@ -638,6 +657,11 @@ def track_segment_rotations(
         return []
     if not anchor_poses:
         raise ValueError("track_segment_rotations needs at least one anchor pose")
+    # The corridor and the lock gate are tuned at 1920 px wide; on a wider
+    # frame the same angle spans proportionally more pixels, so both scale
+    # with the frame width.
+    effective_half_window = max(2, round(half_window_px * _resolution_scale(rig)))
+    effective_lock_median_error_px = lock_median_error_px * _resolution_scale(rig)
     times = [float(t) for t, _ in frames]
     grays = [_as_gray(frame) for _, frame in frames]
     n = len(frames)
@@ -679,7 +703,7 @@ def track_segment_rotations(
             for t in range(n)
         ]
         measurements = _measure_in_batches(
-            grays, rig, poses, batch_frames, half_window_px, samples_per_line
+            grays, rig, poses, batch_frames, effective_half_window, samples_per_line
         )
         observations = _freeze_observations(measurements, n, n_markings, samples_per_line)
         diag, off1, off2, grad = _assemble(
@@ -710,7 +734,7 @@ def track_segment_rotations(
         for t in range(n)
     ]
     measurements = _measure_in_batches(
-        grays, rig, poses, batch_frames, half_window_px, samples_per_line
+        grays, rig, poses, batch_frames, effective_half_window, samples_per_line
     )
     observations = _freeze_observations(measurements, n, n_markings, samples_per_line)
     supports, line_counts, median_errors, rms_errors = _quality_stats(
@@ -733,7 +757,7 @@ def track_segment_rotations(
         sigma_accel_rad_sqrt_s3=sigma_accel_rad_sqrt_s3,
         huber_f_scale=huber_f_scale,
         lock_support=lock_support,
-        lock_median_error_px=lock_median_error_px,
+        lock_median_error_px=effective_lock_median_error_px,
         absent_support=absent_support,
         absent_min_s=absent_min_s,
     )
@@ -829,6 +853,45 @@ def _finalise(
     ]
 
 
+def _frame_support(measurements: Sequence, n_markings: int) -> float:
+    """Corridor support of one frame, on the same scale as ``_quality_stats``."""
+    total = 0.0
+    for meas in measurements:
+        good = np.isfinite(meas.deltas_px) & (meas.weights >= SUPPORT_MIN_WEIGHT)
+        total += float(good.sum()) / len(meas.deltas_px)
+    return total / max(n_markings, 1)
+
+
+def _closed_loop_nudge(
+    rig: SegmentRig,
+    observation: dict[str, np.ndarray],
+    R_curr: np.ndarray,
+    t_s: float,
+    huber_f_scale: float,
+) -> np.ndarray:
+    """One damped 3x3 Gauss-Newton step of the running rotation toward the
+    frame's own frozen corridor targets.
+
+    Odometry alone integrates open-loop and drifts; nudging ``R_curr`` every
+    frame the corridors hold closes the loop, so the predicted line positions
+    stay within a pixel or two of the white lines however long the segment
+    is. A step of ``MAX_STEP_RAD`` or more is a runaway, not a refinement,
+    and is skipped; the Levenberg term just keeps a thin-support solve sane.
+    """
+    theta = matrix_to_rodrigues(R_curr)
+    raw, J = _frame_residual_jacobian(rig, observation, theta, t_s, rig.segment_id, False)
+    w = observation["weights"] * np.minimum(
+        1.0, huber_f_scale / np.maximum(np.abs(raw), 1e-9)
+    )
+    J3 = J[:, :3]
+    A = J3.T @ (w[:, np.newaxis] * J3)
+    A[np.diag_indices(3)] += CLOSED_LOOP_RIDGE * max(float(np.trace(A)) / 3.0, 1e-12)
+    step = np.linalg.solve(A, -(J3.T @ (w * raw)))
+    if float(np.linalg.norm(step)) >= MAX_STEP_RAD:
+        return R_curr
+    return rodrigues_to_matrix(step) @ R_curr
+
+
 def track_segment_rotations_streaming(
     frames: Iterable[tuple[float, np.ndarray, Sequence[tuple[float, float, float, float]]]],
     rig: SegmentRig,
@@ -857,13 +920,20 @@ def track_segment_rotations_streaming(
     that frame; they reach :func:`measure_corridor_profiles` unchanged, which
     is what stops a white kit or a shadow riding a line from posing as it.
 
-    The corridor of each frame is measured against the pose the odometry chain
-    predicts from the latest anchor at or before that time, and every reading
-    is frozen into a fixed observed point on the spot. Once the stream ends,
-    the anchors are integrated through the full chain for the initial
-    trajectory and the banded solve refines it against the frozen targets —
-    the same block-tridiagonal system the batch tracker solves, only fed from
-    the stream instead of a second look at the frames.
+    The corridor of each frame is measured against a closed-loop running
+    rotation: the odometry chain propagates it from the latest anchor at or
+    before that time, and the frame's own corridor residuals nudge it back
+    onto the lines (one damped 3x3 Gauss-Newton step) whenever enough of the
+    court reads back — so the prediction stays within a pixel or two of the
+    white lines however long the segment is, where open-loop integration from
+    anchors tens of seconds apart would drift out of the corridor. Every
+    reading is frozen into a fixed observed point on the spot. Once the
+    stream ends, the anchors are integrated through the full chain for the
+    initial trajectory and the banded solve refines it against the frozen
+    targets — the same block-tridiagonal system the batch tracker solves,
+    only fed from the stream instead of a second look at the frames. As in
+    the batch tracker, the corridor and the lock gate scale with the frame
+    width against the 1920 px reference.
 
     A segment with no anchor pose cannot be tracked and raises; an empty
     stream returns an empty list.
@@ -872,6 +942,8 @@ def track_segment_rotations_streaming(
         raise ValueError(
             "track_segment_rotations_streaming needs at least one anchor pose"
         )
+    effective_half_window = max(2, round(half_window_px * _resolution_scale(rig)))
+    effective_lock_median_error_px = lock_median_error_px * _resolution_scale(rig)
     n_markings = len(court_markings_3d(include_net=True))
     zero_pose = FrameCameraPose(t_s=0.0, segment_id=rig.segment_id, rotvec_rad=(0.0, 0.0, 0.0))
     anchor_times = [float(pose.t_s) for pose in anchor_poses]
@@ -882,6 +954,7 @@ def track_segment_rotations_streaming(
     odom_conf: list[float] = []
     measurements: list = []
     chain = np.eye(3)
+    R_curr = anchor_rots[0].copy()
     chain_at_anchor: list[np.ndarray | None] = [None] * len(anchor_poses)
     previous_gray: np.ndarray | None = None
 
@@ -894,32 +967,37 @@ def track_segment_rotations_streaming(
             odom_dR.append(dR)
             odom_conf.append(conf)
             chain = dR @ chain
+            R_curr = dR @ R_curr
         previous_gray = gray
 
-        # Predict from the latest anchor at or before this time; frames before
-        # the first anchor assume the stream starts in its pose. The banded
-        # solve below re-integrates the anchors exactly, so a wrong assumption
-        # here only costs the corridor search a wider window.
+        # Predict from the closed-loop running rotation, re-anchored at the
+        # latest anchor at or before this time; frames before the first anchor
+        # assume the stream starts in its pose. The banded solve below
+        # re-integrates the anchors exactly, so a wrong assumption here only
+        # costs the corridor search a wider window.
         k = 0
         for j, anchor_t in enumerate(anchor_times):
             if t + 1e-9 >= anchor_t:
                 k = j
         if chain_at_anchor[k] is None:
             chain_at_anchor[k] = chain.copy()
-        predicted = chain @ chain_at_anchor[k].T @ anchor_rots[k]
+            R_curr = anchor_rots[k].copy()
         pose = FrameCameraPose(
             t_s=float(t),
             segment_id=rig.segment_id,
-            rotvec_rad=tuple(float(value) for value in matrix_to_rodrigues(predicted)),
+            rotvec_rad=tuple(float(value) for value in matrix_to_rodrigues(R_curr)),
         )
         batch = measure_corridor_profiles(
             gray,
             rig,
             pose,
             exclude_bboxes_per_frame=[list(exclude_bboxes)],
-            half_window_px=half_window_px,
+            half_window_px=effective_half_window,
             samples_per_line=samples_per_line,
         )
+        if _frame_support(batch, n_markings) >= CLOSED_LOOP_MIN_SUPPORT:
+            observation = _freeze_observations(batch, 1, n_markings, samples_per_line)[0]
+            R_curr = _closed_loop_nudge(rig, observation, R_curr, float(t), huber_f_scale)
         index = len(times)
         for meas in batch:
             measurements.append(replace(meas, frame_index=index))
@@ -982,7 +1060,7 @@ def track_segment_rotations_streaming(
         sigma_accel_rad_sqrt_s3=sigma_accel_rad_sqrt_s3,
         huber_f_scale=huber_f_scale,
         lock_support=lock_support,
-        lock_median_error_px=lock_median_error_px,
+        lock_median_error_px=effective_lock_median_error_px,
         absent_support=absent_support,
         absent_min_s=absent_min_s,
     )
