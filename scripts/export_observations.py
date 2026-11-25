@@ -123,7 +123,11 @@ SHOT_SCAN_STEP_S = 0.5
 
 # Anchor sampling step for the one-pass rig refinement: the corridor bundle
 # needs only a handful of well-spread frames, and 1 Hz is what S1 records at.
+# A long segment widens the step so the pool never exceeds ANCHOR_MAX_FRAMES:
+# loading a 10-minute 4K segment at 1 Hz is tens of gigabytes for a refinement
+# that reads at most ~48 of them (the same cap ``ensure_court_track`` uses).
 ANCHOR_STEP_S = 1.0
+ANCHOR_MAX_FRAMES = 48
 
 # Frames decoded ahead of inference, and kept frames per ``detect_batch`` call.
 PREFETCH_QUEUE_SIZE = 32
@@ -513,9 +517,10 @@ def _one_pass_track(
     """Build the v2 track and the rows in one detection pass per segment.
 
     Stage 1 (``discover_rig_segments`` + ``refine_segment_rig``) samples the
-    video at 1 Hz; then each refined segment is decoded exactly once at the
-    thinned rate, and every frame feeds both the detector and the streaming
-    corridor tracker — the detected player boxes reach the tracker as
+    video at 1 Hz, widened on a long segment so at most ``ANCHOR_MAX_FRAMES``
+    anchors are ever held in RAM; then each refined segment is decoded exactly
+    once at the thinned rate, and every frame feeds both the detector and the
+    streaming corridor tracker — the detected player boxes reach the tracker as
     ``exclude_bboxes`` so a white kit riding a line never poses as it. The
     tracker's frames are measured and dropped on the spot, so the pass holds
     only the small buffered observations; once the stream's poses are solved,
@@ -533,12 +538,13 @@ def _one_pass_track(
     built: list[TrackSegment] = []
     for segment in segments:
         rig_init, pose_init = segment.rig_init
+        anchor_step_s = max(ANCHOR_STEP_S, (segment.end_s - segment.start_s) / ANCHOR_MAX_FRAMES)
         anchor_frames = list(
             iter_frames_window(
                 video,
                 start_s=segment.start_s,
                 stop_s=segment.end_s,
-                step_s=ANCHOR_STEP_S,
+                step_s=anchor_step_s,
             )
         )
         rig, anchors = refine_segment_rig(anchor_frames, rig_init, pose_init)

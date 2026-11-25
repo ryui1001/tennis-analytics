@@ -9,6 +9,7 @@ never touch a GPU or the real shot scanner.
 
 import importlib.util
 import json
+import math
 import os
 import subprocess
 import sys
@@ -787,3 +788,85 @@ def test_one_pass_masks_detected_bboxes_and_decodes_the_segment_once(
         assert float(row["y_m"]) == pytest.approx(y_m, abs=1e-3)
         assert height is not None
         assert float(row["height_m"]) == pytest.approx(height, abs=1e-3)
+
+
+def test_one_pass_anchor_sampling_caps_a_long_segment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``one_pass`` Stage 1 must not load a long segment's anchors at 1 Hz.
+
+    The 45 GB regression: a 588 s segment sampled at ``ANCHOR_STEP_S`` = 1.0
+    handed ``refine_segment_rig`` ~589 4K frames, which needs at most ~48 well
+    spread ones. The step must widen with the segment exactly as
+    ``ensure_court_track`` does, so the anchor pool stays capped at 49 frames.
+    """
+    video = _prepare(tmp_path)
+    cache = tmp_path / "cache"
+    out = tmp_path / "out"
+    long_end_s = 588.0
+    monkeypatch.setenv("S3_STUB_PLAN", json.dumps(_two_person_plan()))
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "tests"))
+
+    module = _load_export_module()
+    rig = _track_rig()
+    pose_init = _track_pose(0.0)
+    anchors = [_track_pose(0.0), _track_pose(DURATION_S)]
+
+    from tennis_analytics.court.bundle import RigSegment
+
+    monkeypatch.setattr(module, "build_initializer", lambda mode: object())
+    monkeypatch.setattr(
+        module,
+        "discover_rig_segments",
+        lambda video_, initializer: [RigSegment(0, 0.0, long_end_s, 1.0, (rig, pose_init))],
+    )
+
+    window_steps: list[float] = []
+    anchor_counts: list[int] = []
+
+    def fake_window(path, *, start_s, stop_s, step_s):
+        # The same grid iter_frames_window walks, on a video long enough to
+        # cover the whole requested window.
+        window_steps.append(float(step_s))
+        k_min = math.ceil((start_s - 1e-9) / step_s)
+        k_max = math.floor((stop_s + 1e-9) / step_s)
+        return iter(
+            [
+                (k * step_s, np.zeros((FRAME_HEIGHT, FRAME_WIDTH, 3), np.uint8))
+                for k in range(k_min, k_max + 1)
+            ]
+        )
+
+    monkeypatch.setattr(module, "iter_frames_window", fake_window)
+
+    def fake_refine(frames, rig_, pose_):
+        anchor_counts.append(len(frames))
+        return rig_, anchors
+
+    monkeypatch.setattr(module, "refine_segment_rig", fake_refine)
+
+    def fake_streaming(source, rig_, anchor_poses, **kwargs):
+        return [_track_pose(t) for t, _frame, _bboxes in source]
+
+    monkeypatch.setattr(module, "track_segment_rotations_streaming", fake_streaming)
+
+    code = module.main(
+        [
+            "--video",
+            str(video),
+            "--backend",
+            "s3_stub",
+            "--backend-module",
+            STUB_MODULE,
+            "--out",
+            str(out),
+            "--cache-dir",
+            str(cache),
+            "--court-mode",
+            "one_pass",
+        ]
+    )
+    assert code == 0
+
+    assert window_steps == [pytest.approx(long_end_s / 48.0)]
+    assert anchor_counts == [49]

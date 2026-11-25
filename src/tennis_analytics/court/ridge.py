@@ -52,6 +52,10 @@ MAX_APPARENT_WIDTH_PX = 14.0
 BBOX_INFLATE_PX = 4.0
 # Below this batch size the GPU round trip costs more than it saves.
 TORCH_MIN_BATCH = 8
+# Frames per grid_sample call: a 2160p frame is ~18 MB in float32 and the
+# grid and output scale with it, so the whole batch must never sit on the GPU
+# at once — one chunk at a time keeps VRAM flat however long the segment is.
+TORCH_CHUNK_FRAMES = 16
 # Peak match-filter response, in grey levels, that earns full weight.
 PEAK_FULL_TRUST_GREY_LEVELS = 40.0
 # Half-length of the 3D probe that turns a marking into image tangents.
@@ -236,22 +240,33 @@ def _sample_profiles_cv2(frame: np.ndarray, coords: np.ndarray) -> np.ndarray:
 
 
 def _sample_profiles_torch(frames: np.ndarray, coords: np.ndarray) -> np.ndarray:
-    """Bilinear corridor sampling for a whole batch with ``grid_sample``."""
+    """Bilinear corridor sampling for a batch with ``grid_sample``, chunk-wise.
+
+    Only ``TORCH_CHUNK_FRAMES`` frames and their grid occupy the GPU at any
+    moment; each chunk's profiles come back to CPU before the next one goes
+    up, and the chunks are concatenated there, so VRAM stays flat no matter
+    how large the batch is.
+    """
     import torch
 
     _, height, width = frames.shape
-    source = torch.from_numpy(np.ascontiguousarray(frames, dtype=np.float32))[:, None]
-    grid = np.empty(coords.shape, dtype=np.float32)
-    grid[..., 0] = (coords[..., 0] + 0.5) * (2.0 / width) - 1.0
-    grid[..., 1] = (coords[..., 1] + 0.5) * (2.0 / height) - 1.0
-    grid_tensor = torch.from_numpy(np.ascontiguousarray(grid))
-    if torch.cuda.is_available():
-        source = source.cuda()
-        grid_tensor = grid_tensor.cuda()
-    sampled = torch.nn.functional.grid_sample(
-        source, grid_tensor, mode="bilinear", padding_mode="border", align_corners=False
-    )
-    return sampled[:, 0].double().cpu().numpy()
+    chunks: list[np.ndarray] = []
+    for start in range(0, frames.shape[0], TORCH_CHUNK_FRAMES):
+        part = frames[start : start + TORCH_CHUNK_FRAMES]
+        part_coords = coords[start : start + TORCH_CHUNK_FRAMES]
+        source = torch.from_numpy(np.ascontiguousarray(part, dtype=np.float32))[:, None]
+        grid = np.empty(part_coords.shape, dtype=np.float32)
+        grid[..., 0] = (part_coords[..., 0] + 0.5) * (2.0 / width) - 1.0
+        grid[..., 1] = (part_coords[..., 1] + 0.5) * (2.0 / height) - 1.0
+        grid_tensor = torch.from_numpy(np.ascontiguousarray(grid))
+        if torch.cuda.is_available():
+            source = source.cuda()
+            grid_tensor = grid_tensor.cuda()
+        sampled = torch.nn.functional.grid_sample(
+            source, grid_tensor, mode="bilinear", padding_mode="border", align_corners=False
+        )
+        chunks.append(sampled[:, 0].double().cpu().numpy())
+    return np.concatenate(chunks)
 
 
 def _matched_filter(

@@ -409,6 +409,71 @@ def test_batched_corridor_matches_single_frame():
     assert compared >= 8 * 40
 
 
+def test_torch_sampling_keeps_gpu_batches_small(monkeypatch):
+    """A large batch must reach grid_sample in chunks of at most 16 frames.
+
+    The 4K regression: one call fed the whole batch — source, grid and the
+    sampled output — to the GPU at once, and a 40-frame 2160p batch blew past
+    the VRAM budget. The chunked result must still equal the independent cv2
+    sampler to float32 noise.
+    """
+    pytest.importorskip("torch")
+    import torch.nn.functional
+
+    rig = _rig()
+    pose_true = _pose(_look_at_rotvec(CAM_POS_M, TARGET_M))
+    frame = _render_frame(rig, pose_true)
+    batch = 40
+    poses = [_pitched(pose_true, 0.4 + 0.01 * i) for i in range(batch)]
+    frames = np.stack([frame] * batch)
+    markings = court_markings_3d(include_net=True)
+    coords = np.stack(
+        [
+            np.concatenate(
+                [
+                    ridge._corridor_coordinates(g[1], g[2], HALF_WINDOW_PX)
+                    for g in (
+                        ridge._marking_geometry(rig, pose, marking, 24) for marking in markings
+                    )
+                ],
+                axis=0,
+            )
+            for pose in poses
+        ]
+    )
+    coords = np.nan_to_num(coords, nan=0.0, posinf=0.0, neginf=0.0)
+
+    real_grid_sample = torch.nn.functional.grid_sample
+    seen_batches: list[int] = []
+
+    def spy_grid_sample(source, grid, **kwargs):
+        seen_batches.append(int(source.shape[0]))
+        return real_grid_sample(source, grid, **kwargs)
+
+    monkeypatch.setattr(torch.nn.functional, "grid_sample", spy_grid_sample)
+    chunked = ridge._sample_profiles_torch(frames, coords)
+
+    assert seen_batches, "grid_sample was never called"
+    assert sum(seen_batches) == batch
+    assert max(seen_batches) <= 16, f"grid_sample saw a {max(seen_batches)}-frame batch"
+
+    # The chunked path must answer exactly what the same sampler answers one
+    # frame at a time.
+    for index in range(batch):
+        alone = ridge._sample_profiles_torch(frames[index : index + 1], coords[index : index + 1])
+        np.testing.assert_allclose(chunked[index], alone[0], atol=1e-9)
+
+    # ... and agree with the independent cv2 sampler to float32 grid noise:
+    # normalising u > 1000 to [-1, 1] costs ~0.01 grey levels, far below the
+    # 0.15 px the measurement itself must hold.
+    for index in range(batch):
+        np.testing.assert_allclose(
+            chunked[index],
+            ridge._sample_profiles_cv2(frames[index], coords[index]),
+            atol=2e-2,
+        )
+
+
 def test_backend_selection(monkeypatch):
     """grid_sample only for B >= 8 with torch+CUDA; everything else uses cv2."""
     assert ridge._resolve_backend(1) == "cv2"
