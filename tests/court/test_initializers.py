@@ -38,6 +38,7 @@ from tennis_analytics.court.initializers import (
     YoloKeypointCourtInitializer,
     build_initializer,
 )
+from tennis_analytics.court.lines import InfiniteLine
 from tennis_analytics.court.rig import (
     FrameCameraPose,
     SegmentRig,
@@ -370,3 +371,83 @@ def test_build_initializer_auto_without_weights_falls_back_to_geometric(tmp_path
 def test_build_initializer_rejects_an_unknown_mode() -> None:
     with pytest.raises(ValueError):
         build_initializer("crystal-ball")
+
+
+# ---------------------------------------------------------------------------
+# regressions for the three real-video first-lock bugs (2026-11-25)
+# ---------------------------------------------------------------------------
+
+
+def test_ridge_mask_gets_the_colour_clean_image(monkeypatch) -> None:
+    """A gray->BGR round trip neutralises the chroma gate of the ridge mask.
+
+    ``_candidate_homographies`` must hand the clean *colour* image to
+    ``white_ridge_mask``: after a gray round trip every pixel reads as
+    neutral, so saturated banners and coloured surfaces pass as white
+    lines and the line pool drowns in background edges.
+    """
+    rig, pose = _setup(STRAIGHT_CAM)
+    gray = initializers._to_gray(_render_frame(rig, pose))
+    frame = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+    frame[:, :, 1] = np.clip(frame[:, :, 1].astype(int) + 30, 0, 255).astype(np.uint8)
+
+    real = initializers.white_ridge_mask
+    seen: list[np.ndarray] = []
+
+    def spy(image):
+        seen.append(np.asarray(image))
+        return real(image)
+
+    monkeypatch.setattr(initializers, "white_ridge_mask", spy)
+    GeometricCourtInitializerV2().propose([(0.0, frame)])
+    assert seen, "the initializer must build a ridge mask"
+    lab = cv2.cvtColor(seen[0], cv2.COLOR_BGR2LAB)
+    assert np.abs(lab[:, :, 1:3].astype(int) - 128).max() > 10, (
+        "the mask must see the colour image, not a gray round trip"
+    )
+
+
+def test_line_pool_keeps_the_default_clustering_tolerance(monkeypatch) -> None:
+    """A 12 deg angle tolerance merges the two sidelines into one cluster.
+
+    The pool the solver sees must come from the validated default
+    tolerances; widening them was what collapsed the line families on
+    real frames.
+    """
+    rig, pose = _setup(STRAIGHT_CAM)
+    frame = _render_frame(rig, pose)
+
+    real = initializers.cluster_collinear
+    seen: list[dict] = []
+
+    def spy(segments, **kwargs):
+        seen.append(kwargs)
+        return real(segments, **kwargs)
+
+    monkeypatch.setattr(initializers, "cluster_collinear", spy)
+    assert GeometricCourtInitializerV2().propose([(0.0, frame)])
+    assert seen, "the initializer must cluster segments into lines"
+    for kwargs in seen:
+        assert kwargs.get("angle_tol_deg", 3.0) <= 5.0
+
+
+def test_horizontal_family_without_cross_ratio_falls_back_to_pairs() -> None:
+    """Four horizontals that match no ratio still offer heaviest-line pairs.
+
+    A worn court shows the two baselines but neither service line, so the
+    four-line cross-ratio test has nothing to match. The two heaviest
+    lines are then the best guess at an outer pair, and every theoretical
+    pairing is offered for the corridor score to arbitrate.
+    """
+    lines = [
+        InfiniteLine(normal=np.array([0.0, 1.0]), offset=-v, weight=w)
+        for v, w in [(100.0, 400.0), (200.0, 300.0), (300.0, 200.0), (400.0, 100.0)]
+    ]
+    assignments = initializers._assign_horizontals(lines, 1280, 720)
+    assert assignments, "a thin family must still offer pair assignments"
+    for pair_lines, ys in assignments:
+        assert len(pair_lines) == 2
+        assert ys[0] > ys[1], "v grows down, so Y must come back descending"
+    heaviest = {100.0, 200.0}
+    got = {abs(-line.offset) for pair_lines, _ in assignments for line in pair_lines}
+    assert heaviest <= got
