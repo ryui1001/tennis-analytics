@@ -16,7 +16,12 @@ design:
   court, and the horizontal family to ``Y = [-11.885, -6.4, 6.4, 11.885]``.
   Every consistent (verticals, horizontals) tuple yields a corner-homography
   candidate; ``fit_court`` results are merged in as the fallback path, which
-  is what saves a frame that shows nothing but the four outer lines.
+  is what saves a frame that shows nothing but the four outer lines. Because
+  a handheld pan blurs the median until its own ``fit_court`` loses the
+  court, the raw centre frame's ``fit_court`` results (both mask paths) join
+  the pool as well, and every candidate is scored against both grayscales —
+  the player-free median and the sharp centre frame — keeping its best
+  reading.
 * Step C: ``decompose_homography_to_rig`` throws out phantom courts (camera
   under the floor, impossible tilt) while the candidates are still being
   collected, so the cap counts only physically placeable courts, and the
@@ -661,6 +666,48 @@ def _candidate_homographies(
     return candidates, lines
 
 
+def _fit_court_candidates(
+    image_bgr: np.ndarray, image_shape: tuple[int, int]
+) -> tuple[list[tuple[np.ndarray, float, SegmentRig, FrameCameraPose]], list[InfiniteLine]]:
+    """``fit_court``'s own candidates from one image, through both mask paths.
+
+    The clean median erases players, but a handheld pan leaves it *blurred*:
+    the ridge response dies with the smeared line edges, and ``fit_court``
+    on the median misses the true court entirely — on sample2-wide-2160p60
+    @6..12s the six-second median traded the real court for a f=10850,
+    Cy=-52 m telephoto phantom. The raw centre frame is sharp and its
+    ``fit_court`` finds the exact court, so its fits join the candidate pool
+    and the corridor score on that same sharp frame decides.
+
+    Returns the physically placeable candidates and the ridge line pool, so
+    the caller can score heavy-line agreement against the same evidence.
+    """
+    mask = white_ridge_mask(image_bgr)
+    colour_mask = court_line_mask(image_bgr)
+    candidates: list[tuple[np.ndarray, float, SegmentRig, FrameCameraPose]] = []
+    ridge_pool: list[InfiniteLine] = []
+    for index, pool_mask in enumerate((mask, colour_mask)):
+        lines = cluster_collinear(detect_segments(pool_mask))
+        lines.sort(key=lambda line: line.weight, reverse=True)
+        lines = [line for line in lines if line.weight >= MIN_LINE_WEIGHT_PX]
+        if index == 0:
+            ridge_pool = lines
+        if len(lines) < 4:
+            continue
+        fit = fit_court(lines[:MAX_FIT_LINES], pool_mask)
+        if fit is None:
+            continue
+        H = np.asarray(fit.H, dtype=float)
+        if abs(H[2, 2]) <= 1e-12:
+            continue
+        H = H / H[2, 2]
+        decomposed = decompose_homography_to_rig(H, image_shape)
+        if decomposed is None:
+            continue  # phantom court: under the floor or an impossible tilt
+        candidates.append((H, 0.0, decomposed[0], decomposed[1]))
+    return candidates, ridge_pool
+
+
 # ---------------------------------------------------------------------------
 # Step C: physical gate and corridor scoring
 # ---------------------------------------------------------------------------
@@ -754,19 +801,62 @@ class GeometricCourtInitializerV2:
         # would neutralise every pixel and defeat its chroma gate.
         clean_bgr = clean if clean.ndim == 3 else cv2.cvtColor(clean, cv2.COLOR_GRAY2BGR)
 
+        middle = frames[len(frames) // 2]
+        middle_gray = _to_gray(middle)
+        middle_bgr = middle if middle.ndim == 3 else cv2.cvtColor(middle, cv2.COLOR_GRAY2BGR)
+
         proposals: list[FrameProposal] = []
         candidates, pool = _candidate_homographies(clean_bgr, gray)
+
+        # A handheld pan blurs the median until its own fit_court loses the
+        # court; the raw centre frame still holds it sharp. Its fits join the
+        # pool (deduplicated against the median's readings at the same 2 px
+        # corner distance the combinatorics use), and every candidate is then
+        # scored against both grayscales — the median's, which is player-
+        # free, and the centre frame's, whose sharp lines make the subpixel
+        # tightness and the heavy-line agreement mean what they say. The
+        # candidate keeps its best reading of the two.
+        scoring: list[tuple[np.ndarray, list[InfiniteLine]]] = [(gray, pool)]
+        if middle is not clean:
+            middle_candidates, middle_pool = _fit_court_candidates(middle_bgr, gray.shape)
+            corners = np.array(COURT_CORNERS_M, dtype=float)
+            for entry in middle_candidates:
+                projected = court_to_image(entry[0], corners, image_shape=gray.shape)
+                if not np.isfinite(projected).all():
+                    continue
+                if any(
+                    np.max(
+                        np.linalg.norm(
+                            court_to_image(other[0], corners, image_shape=gray.shape)
+                            - projected,
+                            axis=1,
+                        )
+                    )
+                    < 2.0
+                    for other in candidates
+                ):
+                    continue
+                candidates.append(entry)
+            scoring.append((middle_gray, middle_pool))
+
         for H, prior_bonus, rig, pose in candidates:
-            score = _corridor_score(gray, rig, pose)
-            if score is None:
+            best: float | None = None
+            for score_gray, score_pool in scoring:
+                score = _corridor_score(score_gray, rig, pose)
+                if score is None:
+                    continue
+                agreement = _line_agreement(rig, pose, score_pool, score_gray.shape)
+                total = score + prior_bonus + AGREEMENT_WEIGHT * agreement
+                if best is None or total > best:
+                    best = total
+            if best is None:
                 continue
-            agreement = _line_agreement(rig, pose, pool, gray.shape)
             proposals.append(
                 FrameProposal(
                     t_s=centre_time,
                     H=H,
                     k1=0.0,
-                    score=score + prior_bonus + AGREEMENT_WEIGHT * agreement,
+                    score=best,
                     rig_init=(rig, pose),
                 )
             )

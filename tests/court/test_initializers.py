@@ -571,6 +571,71 @@ def test_corridor_score_rewards_tight_fit_over_sloppy_shifted_phantom() -> None:
     )
 
 
+def test_locks_court_when_a_handheld_pan_blurs_the_median() -> None:
+    """A panning sequence whose median is blurred must still lock the court.
+
+    On ``sample2-wide-2160p60`` @6..12s the handheld pan smears the motion-
+    compensated median over six seconds: the ridge mask loses the court
+    lines, ``fit_court`` on the median misses the true court, and a
+    telephoto phantom (f=10850, Cy=-52 m) wins. The raw centre frame is
+    sharp and ``fit_court`` on it finds the exact court (f=7266.4,
+    C=(0.82, -38.0, 9.78)), so the initializer must offer the centre
+    frame's ``fit_court`` candidates and score them against the centre
+    frame's own sharp grayscale, not the median-blurred one.
+
+    The fixture emulates the pan over a textured terrace: the side frames
+    carry a blurred court shifted off the background the aligner locks on,
+    so the median loses every court line while the centre frame stays
+    sharp.
+    """
+    rig, pose = _setup(STRAIGHT_CAM)
+    court = _render_frame(rig, pose)
+    rng = np.random.default_rng(11)
+    bg = np.full(IMAGE_SHAPE + (3,), 60, dtype=np.uint8)
+    for _ in range(900):
+        u0 = int(rng.integers(0, IMAGE_SHAPE[1] - 40))
+        v0 = int(rng.integers(0, IMAGE_SHAPE[0] - 40))
+        val = int(rng.integers(180, 250))
+        cv2.rectangle(
+            bg, (u0, v0), (u0 + int(rng.integers(8, 36)), v0 + int(rng.integers(8, 36))),
+            (val, val, val), -1,
+        )
+
+    def composite(court_layer: np.ndarray, bg_shift, court_shift) -> np.ndarray:
+        height, width = IMAGE_SHAPE
+        bg_w = cv2.warpAffine(
+            bg, np.float32([[1.0, 0.0, bg_shift[0]], [0.0, 1.0, bg_shift[1]]]), (width, height)
+        )
+        ct_w = cv2.warpAffine(
+            court_layer,
+            np.float32([[1.0, 0.0, court_shift[0]], [0.0, 1.0, court_shift[1]]]),
+            (width, height),
+        )
+        tape = ct_w[:, :, 0] > 140
+        out = bg_w.copy()
+        out[tape] = ct_w[tape]
+        return out
+
+    pans = [(-6.0, -48.0), (-3.0, -20.0), (0.0, 0.0), (4.0, 26.0), (8.0, 52.0)]
+    jitters = [(-25.0, -30.0), (-10.0, -12.0), (0.0, 0.0), (14.0, 18.0), (30.0, 26.0)]
+    blurred = cv2.GaussianBlur(court, (0, 0), 3.0)
+    frames: list[tuple[float, np.ndarray]] = []
+    for index, ((px, py), (jx, jy)) in enumerate(zip(pans, jitters)):
+        if index == 2:
+            frames.append((float(index), composite(court, (0.0, 0.0), (0.0, 0.0))))
+        else:
+            frames.append((float(index), composite(blurred, (px, py), (px + jx, py + jy))))
+
+    proposals = GeometricCourtInitializerV2().propose(frames)
+
+    assert proposals, "a median that lost the court erased the lock entirely"
+    error = _corner_error_px(proposals[0], rig, pose)
+    assert error < 3.0, (
+        f"corner error {error:.2f} px: the blurred median's reading won even "
+        "though the sharp centre frame holds the exact court"
+    )
+
+
 def test_horizontal_family_without_cross_ratio_falls_back_to_pairs() -> None:
     """Four horizontals that match no ratio still offer heaviest-line pairs.
 
