@@ -39,11 +39,13 @@ import numpy as np
 from .geometry import (
     COURT_CORNERS_M,
     court_keypoints_3d,
+    court_markings_3d,
 )
 from .homography import court_to_image
 from .lines import (
     InfiniteLine,
     cluster_collinear,
+    court_line_mask,
     detect_segments,
     line_intersection,
 )
@@ -52,6 +54,7 @@ from .rig import (
     FrameCameraPose,
     SegmentRig,
     decompose_homography_to_rig,
+    pose_to_ground_homography,
 )
 from .solve import fit_court
 
@@ -107,6 +110,18 @@ MAX_CANDIDATE_LINES = 24
 MAX_FIT_LINES = 256
 MIN_LINE_WEIGHT_PX = 100.0
 MAX_CANDIDATE_HOMOGRAPHIES = 40
+
+# Outer-rectangle path: how many plausible rectangles reach the gate, and the
+# heaviest-line share a "converging" far edge may keep.
+MAX_OUTER_RECTANGLES = 16
+RECT_MIN_CONVERGENCE = 0.15
+RECT_MAX_CONVERGENCE = 0.95
+
+# Heavy-line agreement: how much of the final score comes from the projected
+# markings landing on the pool's heaviest detected lines.
+AGREEMENT_WEIGHT = 0.4
+AGREEMENT_DIST_PX = 2.0
+AGREEMENT_MIN_FRACTION = 0.5
 
 
 @dataclass(frozen=True)
@@ -430,10 +445,101 @@ def _family_splits(
     return splits
 
 
+def _outer_rectangles(
+    lines: list[InfiniteLine], width: int, height: int
+) -> list[tuple[InfiniteLine, InfiniteLine, InfiniteLine, InfiniteLine]]:
+    """Plausible outer rectangles (two baselines and two sidelines) by weight.
+
+    A low camera sees the sidelines as shallow diagonals that join no
+    vanishing family with enough support to reach the split list, even when
+    the two baselines and two sidelines are the clearest evidence in the
+    frame. Every convex, converging rectangle built from the heaviest
+    near-horizontal pair and any heavy second pair is offered here; the
+    physical gate and the corridor score arbitrate the readings.
+    """
+    if not lines:
+        return []
+    # The far baseline of a low camera is short and light - the net tape and
+    # the terrace rows outrank it - so the horizontal pick reaches deeper
+    # than the four heaviest, while the converging pick stays capped to keep
+    # the combinatorics cheap.
+    horizontal = [line for line in lines if abs(line.normal[1]) >= 0.9][:8]
+    heavy = [line for line in lines if line.weight >= 0.1 * lines[0].weight][:16]
+    margin = 200.0
+    scored: list[tuple[float, tuple]] = []
+    for h_far, h_near in itertools.permutations(horizontal, 2):
+        for v_left, v_right in itertools.combinations(heavy, 2):
+            pts = []
+            for line_h in (h_far, h_near):
+                for line_v in (v_left, v_right):
+                    p = line_intersection(line_v, line_h)
+                    if p is None or not (
+                        -margin <= p[0] <= width + margin and -margin <= p[1] <= height + margin
+                    ):
+                        pts = None
+                        break
+                    pts.append(p)
+                if pts is None:
+                    break
+            if pts is None:
+                continue
+            far_len = float(np.linalg.norm(pts[1] - pts[0]))
+            near_len = float(np.linalg.norm(pts[3] - pts[2]))
+            if far_len < 20.0 or near_len < 20.0:
+                continue
+            ratio = far_len / near_len
+            if not RECT_MIN_CONVERGENCE <= ratio <= RECT_MAX_CONVERGENCE:
+                continue
+            signs = set()
+            ring = (0, 1, 3, 2)  # pts are far-left, far-right, near-left, near-right
+            for i in range(4):
+                a, b, c = pts[ring[i - 1]], pts[ring[i]], pts[ring[(i + 1) % 4]]
+                cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0])
+                if cross == 0.0:
+                    signs = set()
+                    break
+                signs.add(cross > 0.0)
+            if len(signs) != 1:
+                continue
+            # The converging pair must be the sidelines: the baselines are
+            # parallel in the world, so their vanishing point sits at (or
+            # far beyond) the horizon, while the sidelines' lies within a
+            # few frames of the court. Without this the same four lines
+            # also read as a court rotated ninety degrees.
+            vp_v = line_intersection(v_left, v_right)
+            if vp_v is None:
+                continue
+            vp_h = line_intersection(h_far, h_near)
+            centre = np.mean(pts, axis=0)
+            if vp_h is not None and float(np.linalg.norm(vp_v - centre)) >= float(
+                np.linalg.norm(vp_h - centre)
+            ):
+                continue
+            scored.append(
+                (h_far.weight + h_near.weight + v_left.weight + v_right.weight,
+                 (v_left, v_right, h_far, h_near))
+            )
+    scored.sort(key=lambda item: -item[0])
+    seen: set = set()
+    quads: list[tuple] = []
+    for _, quad in scored:
+        key = tuple(sorted(id(line) for line in quad))
+        if key in seen:
+            continue
+        seen.add(key)
+        quads.append(quad)
+        if len(quads) >= MAX_OUTER_RECTANGLES:
+            break
+    return quads
+
+
 def _candidate_homographies(
     clean_bgr: np.ndarray, gray: np.ndarray
-) -> list[tuple[np.ndarray, float, SegmentRig, FrameCameraPose]]:
+) -> tuple[list[tuple[np.ndarray, float, SegmentRig, FrameCameraPose]], list[InfiniteLine]]:
     """Physically placeable ground->image homographies from the line evidence.
+
+    Returns the candidates and the ridge line pool they were built from, so
+    the caller can score heavy-line agreement against the same evidence.
 
     The mask is built from the clean *colour* frame: a gray->BGR round trip
     zeroes the a and b channels, so the chroma gate sees every pixel as
@@ -446,8 +552,6 @@ def _candidate_homographies(
     """
     mask = white_ridge_mask(clean_bgr)
     segments = detect_segments(mask)
-    if len(segments) < 4:
-        return []
 
     # Default clustering tolerances: a 12 deg angle tolerance merges distinct
     # lines into one, and a 12%-of-heaviest weight floor drops the short
@@ -458,8 +562,21 @@ def _candidate_homographies(
     lines = cluster_collinear(segments)
     lines.sort(key=lambda line: line.weight, reverse=True)
     lines = [line for line in lines if line.weight >= MIN_LINE_WEIGHT_PX]
-    if len(lines) < 4:
-        return []
+
+    # Ensemble input: the accepted S1 court_line_mask. On the clean median
+    # image its largest-bright-region gate drops the terrace rows, banners
+    # and roof edges that own the top of the ridge pool, and fit_court then
+    # reaches the far lines it could not otherwise see. The ridge path stays
+    # the chroma-independent guarantee; the colour prior enters only through
+    # this one ensemble member, and the physical gate and the corridor score
+    # arbitrate its candidate like every other.
+    colour_mask = court_line_mask(clean_bgr)
+    colour_lines = cluster_collinear(detect_segments(colour_mask))
+    colour_lines.sort(key=lambda line: line.weight, reverse=True)
+    colour_lines = [line for line in colour_lines if line.weight >= MIN_LINE_WEIGHT_PX]
+
+    if len(lines) < 4 and len(colour_lines) < 4:
+        return [], []
 
     height, width = gray.shape
     splits = _family_splits(lines[:MAX_CANDIDATE_LINES], float(max(width, height)))
@@ -473,9 +590,14 @@ def _candidate_homographies(
         projected = court_to_image(H, corners, image_shape=gray.shape)
         if not np.isfinite(projected).all():
             return
-        for H2, _, _, _ in candidates:
+        for index, (H2, bonus2, rig2, pose2) in enumerate(candidates):
             other = court_to_image(H2, corners, image_shape=gray.shape)
             if np.max(np.linalg.norm(other - projected, axis=1)) < 2.0:
+                # Same reading reached by two paths: keep the stronger prior,
+                # so a bare-rectangle duplicate cannot strand the bonus the
+                # vanishing-family assignment earned for it.
+                if prior_bonus > bonus2:
+                    candidates[index] = (H2, prior_bonus, rig2, pose2)
                 return
         decomposed = decompose_homography_to_rig(H, gray.shape)
         if decomposed is None:
@@ -483,41 +605,86 @@ def _candidate_homographies(
         rig, pose = decomposed
         candidates.append((H, prior_bonus, rig, pose))
 
-    # Fallback path first: the legacy solver's own candidate, which is what
-    # carries a frame whose only evidence is the four outer lines. Adding it
-    # after the combinatorics let the cap starve it on real frames. It sees
+    # Fallback path first: the legacy solver's own candidates, which are what
+    # carry a frame whose only evidence is the four outer lines. Adding them
+    # after the combinatorics let the cap starve them on real frames. They see
     # the whole pool, not just the combinatorics' heaviest lines.
-    fit = fit_court(lines[:MAX_FIT_LINES], mask)
-    if fit is not None:
-        H = np.asarray(fit.H, dtype=float)
-        if abs(H[2, 2]) > 1e-12:
-            add(H / H[2, 2], 0.0)
+    for pool, pool_mask in ((lines, mask), (colour_lines, colour_mask)):
+        if len(pool) < 4:
+            continue
+        fit = fit_court(pool[:MAX_FIT_LINES], pool_mask)
+        if fit is not None:
+            H = np.asarray(fit.H, dtype=float)
+            if abs(H[2, 2]) > 1e-12:
+                add(H / H[2, 2], 0.0)
 
-    # Either family may be the X-lines; the corridor score decides which
-    # reading of the frame is the real court. A bare rectangle is projectively
-    # ambiguous - every pair assignment explains it equally well - so the
-    # reading that places the detected lines on the court's outer boundary
-    # (the design's first-listed representative pairs) gets a small prior.
+    # Outer-rectangle path next: the four heaviest boundary lines read as a
+    # court even when the vanishing-family splits never pair the shallow
+    # sidelines of a low camera with the baselines. The rectangle alone is
+    # projectively ambiguous - the mirrored camera behind the far baseline
+    # explains it just as well - so the reading follows perspective: of the
+    # two boundary horizontals the longer run is the edge nearer the camera,
+    # and that one is the near baseline. No prior bonus: a rectangle built
+    # from detected lines carries a little sideline angle error, and the
+    # corridor score must be free to prefer the tighter fit_court reading of
+    # the same four lines.
+    for v_left, v_right, h_far, h_near in _outer_rectangles(lines, width, height):
+        for Xs in ((-5.485, 5.485), (5.485, -5.485)):
+            add(_homography_from_corners([v_left, v_right], Xs, [h_far, h_near],
+                                         (11.885, -11.885)), 0.0)
+
+    # Either family may be the X-lines; the corridor score and the heavy-line
+    # agreement decide which reading of the frame is the real court. No prior
+    # bonus: an assignment that places detected lines on the outer boundary
+    # still carries the angle error of those lines, and the bonus only ever
+    # promoted a near-duplicate of the tighter fit_court reading.
     for family_a, family_b in splits:
         for fam_x, fam_y in ((family_a, family_b), (family_b, family_a)):
             for (vsel, Xs), (hsel, Ys) in itertools.product(
                 _assign_verticals(fam_x, width, height),
                 _assign_horizontals(fam_y, width, height),
             ):
-                bonus = 0.1 if _is_outer_boundary(Xs, Ys) else 0.0
-                add(_homography_from_corners(vsel, Xs, hsel, Ys), bonus)
+                add(_homography_from_corners(vsel, Xs, hsel, Ys), 0.0)
 
-    return candidates
-
-
-def _is_outer_boundary(Xs: tuple, Ys: tuple) -> bool:
-    """True when the assignment puts detected lines on the court's boundary."""
-    return {-5.485, 5.485} <= set(Xs) and {-11.885, 11.885} <= set(Ys)
+    return candidates, lines
 
 
 # ---------------------------------------------------------------------------
 # Step C: physical gate and corridor scoring
 # ---------------------------------------------------------------------------
+
+
+def _line_agreement(
+    rig: SegmentRig, pose: FrameCameraPose, lines: list[InfiniteLine], image_shape
+) -> float:
+    """Share of the pool's heaviest weight that the projected markings land on.
+
+    Corridor support alone cannot tell a real court from a phantom whose
+    projected lines happen to cross background ridges: both find white. A
+    real court's markings coincide with the frame's heaviest detected lines
+    - the baselines and sidelines are the longest continuous white runs a
+    fixed camera sees - while a phantom lands on terrace rows and shadow
+    edges that are individually light. The score is the weight of the pool
+    lines some marking coincides with (within a couple of pixels over half
+    its samples), normalised by the four heaviest lines in the pool, so a
+    candidate that explains the boundary quartet approaches 1.0 and a
+    ridge-hopping phantom stays near zero.
+    """
+    if not lines:
+        return 0.0
+    H = pose_to_ground_homography(rig, pose)
+    H = H / H[2, 2]
+    matched: set[int] = set()
+    for marking in court_markings_3d(include_net=True):
+        pts = np.linspace(marking.p0, marking.p1, 25)[:, :2]
+        img = court_to_image(H, pts, image_shape=image_shape)
+        for index, line in enumerate(lines):
+            distance = np.abs(line.normal @ img.T + line.offset)
+            if float((distance < AGREEMENT_DIST_PX).mean()) >= AGREEMENT_MIN_FRACTION:
+                matched.add(index)
+    reference = sum(line.weight for line in lines[:4])
+    total = sum(lines[index].weight for index in matched)
+    return min(1.0, total / reference) if reference > 0.0 else 0.0
 
 
 def _corridor_score(gray: np.ndarray, rig: SegmentRig, pose: FrameCameraPose) -> float | None:
@@ -559,16 +726,18 @@ class GeometricCourtInitializerV2:
         clean_bgr = clean if clean.ndim == 3 else cv2.cvtColor(clean, cv2.COLOR_GRAY2BGR)
 
         proposals: list[FrameProposal] = []
-        for H, prior_bonus, rig, pose in _candidate_homographies(clean_bgr, gray):
+        candidates, pool = _candidate_homographies(clean_bgr, gray)
+        for H, prior_bonus, rig, pose in candidates:
             score = _corridor_score(gray, rig, pose)
             if score is None:
                 continue
+            agreement = _line_agreement(rig, pose, pool, gray.shape)
             proposals.append(
                 FrameProposal(
                     t_s=centre_time,
                     H=H,
                     k1=0.0,
-                    score=score + prior_bonus,
+                    score=score + prior_bonus + AGREEMENT_WEIGHT * agreement,
                     rig_init=(rig, pose),
                 )
             )

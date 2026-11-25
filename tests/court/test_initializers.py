@@ -88,6 +88,11 @@ def _pose(rotvec, t_s: float = 0.0) -> FrameCameraPose:
 STRAIGHT_CAM = ((0.0, -24.0, 6.0), (0.0, 1.0, 0.0), 1000.0)
 OBLIQUE_CAM = ((7.0, -22.5, 5.5), (0.0, -1.0, 0.0), 1000.0)  # ~18 deg yaw off the axis
 LOW_CAM = ((0.0, -20.0, 1.25), (0.0, -4.0, 0.2), 800.0)  # sample4-low-like
+# The real sample4 geometry scaled to the test frame: 1.6 m high, 20.4 m
+# behind the near baseline, far edge a quarter of the near edge's width. The
+# sidelines run so flat across the frame that no vanishing-family split ever
+# pairs them.
+LOW_SHALLOW_CAM = ((0.0, -20.4, 1.6), (0.0, -6.0, 0.0), 889.0)
 
 
 def _setup(view):
@@ -281,6 +286,39 @@ def test_locks_court_with_only_the_four_outer_lines() -> None:
     assert error < 3.0, f"corner error {error:.2f} px with only four lines"
 
 
+def test_locks_low_camera_whose_sidelines_run_shallow() -> None:
+    """The real sample4 geometry: the sideline pair joins no vanishing family.
+
+    At 1.6 m the sidelines cross the frame almost flat, so the family splits
+    never offer the two sidelines together and the combinatorics cannot build
+    the court. Only the outer-rectangle reading of the four boundary lines
+    can, and the mirrored reading of that rectangle must not win.
+    """
+    rig, pose = _setup(LOW_SHALLOW_CAM)
+    frame = _render_frame(rig, pose)
+
+    proposal = _best_proposal(frame)
+
+    error = _corner_error_px(proposal, rig, pose)
+    assert error < 3.0, f"corner error {error:.2f} px on the shallow-sideline low frame"
+
+
+def test_line_agreement_rewards_the_true_court_over_a_foreign_reading() -> None:
+    """Heavy-line agreement separates a real lock from a ridge-hopping pose."""
+    rig, pose = _setup(STRAIGHT_CAM)
+    frame = _render_frame(rig, pose)
+    gray = initializers._to_gray(frame)
+    _, pool = initializers._candidate_homographies(frame, gray)
+    assert pool, "the ridge pool must carry the rendered court's lines"
+
+    own = initializers._line_agreement(rig, pose, pool, gray.shape)
+    foreign_rig, foreign_pose = _setup(LOW_CAM)
+    foreign = initializers._line_agreement(foreign_rig, foreign_pose, pool, gray.shape)
+
+    assert own > 0.8, f"the true court only agreed with {own:.2f} of its heavy lines"
+    assert foreign < 0.5, f"a foreign camera pose still agreed with {foreign:.2f}"
+
+
 def test_locks_from_several_frames_with_players_walking_the_court() -> None:
     """The clean-image median feeds the pipeline: moving blobs must not stop it."""
     rig, pose = _setup(LOW_CAM)
@@ -429,6 +467,64 @@ def test_line_pool_keeps_the_default_clustering_tolerance(monkeypatch) -> None:
     assert seen, "the initializer must cluster segments into lines"
     for kwargs in seen:
         assert kwargs.get("angle_tol_deg", 3.0) <= 5.0
+
+
+def _tinted_court_with_banner(rig, pose) -> np.ndarray:
+    """A chroma-blue court surface with white tape and a bright banner band.
+
+    The banner sits outside the court and its two long edges are the
+    strongest ridges in the frame - the spectator-terrace situation that
+    drowns the ridge-only line pool on real videos.
+    """
+    height, width = IMAGE_SHAPE
+    frame = np.zeros((height, width, 3), dtype=np.uint8)
+    frame[:, :] = (50, 70, 55)  # dark surround, low chroma
+    corners, _ = project_points_3d(
+        np.array([[x, y, 0.0] for x, y in COURT_CORNERS_M]), rig, pose
+    )
+    cv2.fillPoly(frame, [corners.astype(np.int32)], (170, 110, 50))  # blue court
+    lines = _render_frame(rig, pose)
+    tape = lines[:, :, 0] > 150
+    frame[tape] = (235, 235, 235)
+    frame[40:70, :] = (230, 230, 225)  # banner band across the top
+    return frame
+
+
+def test_colour_restricted_pool_enters_the_fit_court_ensemble(monkeypatch) -> None:
+    """The accepted ``court_line_mask`` joins the fit_court ensemble.
+
+    On real frames the ridge pool's heaviest lines are terrace rows and
+    banner edges, and ``fit_court`` over that pool reads a phantom court.
+    ``court_line_mask`` keeps only lines inside the largest bright region;
+    its pool must reach ``fit_court`` as a second input while the ridge
+    path stays the chroma-independent guarantee.
+    """
+    rig, pose = _setup(STRAIGHT_CAM)
+    frame = _tinted_court_with_banner(rig, pose)
+
+    mask_calls: list[np.ndarray] = []
+    real_clm = initializers.court_line_mask
+
+    def clm_spy(image, **kwargs):
+        out = real_clm(image, **kwargs)
+        mask_calls.append(out)
+        return out
+
+    fit_pools: list[int] = []
+    real_fit = initializers.fit_court
+
+    def fit_spy(lines, mask, **kwargs):
+        fit_pools.append(len(lines))
+        return real_fit(lines, mask, **kwargs)
+
+    monkeypatch.setattr(initializers, "court_line_mask", clm_spy)
+    monkeypatch.setattr(initializers, "fit_court", fit_spy)
+
+    proposal = _best_proposal(frame)
+    assert mask_calls, "the colour-restricted mask must be built"
+    assert mask_calls[0].any(), "a chromatic court surface must seed a region"
+    assert len(fit_pools) >= 2, "fit_court must see the ridge pool and the colour pool"
+    assert _corner_error_px(proposal, rig, pose) < 3.0
 
 
 def test_horizontal_family_without_cross_ratio_falls_back_to_pairs() -> None:
