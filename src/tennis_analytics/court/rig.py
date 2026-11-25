@@ -65,6 +65,11 @@ MIN_CAMERA_HEIGHT_M = 0.7
 MAX_CAMERA_HEIGHT_M = 28.0
 MIN_CAMERA_PLAN_DISTANCE_M = 4.0
 MAX_CAMERA_PLAN_DISTANCE_M = 70.0
+# An upright camera - tripod or handheld - has image +y_c (down) pointing down
+# in world Z, i.e. R[1, 2] < 0. A decomposition answering R[1, 2] >= this bound
+# is an upside-down court: +y_c at the sky and the near and far baselines
+# swapped, the phantom sample1-near-1080p60 locked onto at R[1, 2] = +0.9877.
+UPRIGHT_R_YZ_MAX = -0.1
 # Focal lengths to try when a bare homography has to be split back into a rig,
 # as fractions of the frame width: a 0.48W lens is wider than any real court
 # lens, 3.2W longer than a handheld operator holds.
@@ -271,8 +276,9 @@ def decompose_homography_to_rig(
     rotation against the court's own corners and intersections.
 
     ``None`` means the answer is not a camera a person could have placed -
-    underground, or a hundred metres off court - which is exactly how a phantom
-    "court" painted on a banner or a terrace row announces itself.
+    underground, a hundred metres off court, or upside down with ``+y_c`` at
+    the sky - which is exactly how a phantom "court" painted on a banner or a
+    terrace row announces itself.
     """
     H = np.asarray(H, dtype=float)
     if H.shape != (3, 3):
@@ -300,6 +306,8 @@ def decompose_homography_to_rig(
         if solved is None:
             continue
         R, camera, cost = solved
+        if R[1, 2] >= UPRIGHT_R_YZ_MAX:
+            continue  # upside-down camera: +y_c points at the sky, not a rig
         if best is None or cost < best[0]:
             best = (cost, float(focal), R, camera)
 
@@ -363,6 +371,8 @@ def decompose_homography_to_rig(
     camera = np.array([cx, cy, cz])
     if not _physically_plausible(camera):
         return None
+    if rodrigues_to_matrix((rx, ry, rz))[1, 2] >= UPRIGHT_R_YZ_MAX:
+        return None  # the polish slid back into the upside-down reading
 
     rig = SegmentRig(
         segment_id=segment_id,

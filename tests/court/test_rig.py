@@ -335,6 +335,32 @@ def test_decompose_homography_to_rig_rejects_a_camera_below_the_physical_floor()
     assert decompose_homography_to_rig(H, IMAGE_SHAPE, k1=0.0) is None
 
 
+def test_decompose_homography_to_rig_rejects_an_upside_down_court() -> None:
+    """A camera whose ``+y_c`` points at the sky is not a setup a person made.
+
+    sample1-near-1080p60 once locked onto the court read upside down
+    (``R[1, 2] = +0.9877``): image ``+y_c`` (down) aimed straight up, and the
+    near and far baselines were swapped. A tripod or handheld camera stands
+    upright, so image down must point down in world ``Z`` (``R[1, 2] < 0``) and
+    a homography only an inverted camera explains must answer ``None``.
+    """
+    rig = SegmentRig(
+        segment_id=2,
+        start_s=0.0,
+        end_s=4.0,
+        camera_pos_m=(0.0, 18.0, 4.0),
+        base_focal_px=1600.0,
+        k1=0.0,
+        image_shape=IMAGE_SHAPE,
+    )
+    pose = _pose(_look_at_rotvec((0.0, 18.0, 4.0)), segment_id=2)
+    R = rodrigues_to_matrix(pose.rotvec_rad)
+    assert R[1, 2] > 0.0  # the fixture itself: +y_c points up, court inverted
+    H = pose_to_ground_homography(rig, pose)
+
+    assert decompose_homography_to_rig(H, IMAGE_SHAPE, k1=0.0) is None
+
+
 # --------------------------------------------------------------------------- #
 # rig.py: legacy Calibration bridge and covariance
 # --------------------------------------------------------------------------- #
