@@ -18,8 +18,10 @@ design:
   candidate; ``fit_court`` results are merged in as the fallback path, which
   is what saves a frame that shows nothing but the four outer lines.
 * Step C: ``decompose_homography_to_rig`` throws out phantom courts (camera
-  under the floor, impossible tilt), and the survivors are ranked by the
-  subpixel corridor support of the nine ground markings plus the net tape.
+  under the floor, impossible tilt) while the candidates are still being
+  collected, so the cap counts only physically placeable courts, and the
+  survivors are ranked by the subpixel corridor support of the nine ground
+  markings plus the net tape.
 
 ``YoloKeypointCourtInitializer`` is the optional plugin: it loads the court
 pose model only when the weights exist and frees the GPU when it is done.
@@ -95,6 +97,16 @@ HORIZONTAL_PAIRS = (
 
 CLEAN_IMAGE_WIDTH = 640
 CLEAN_MAX_FRAMES = 7
+
+# Step B line pool: every line long enough to be a marking, heaviest first.
+# The vanishing-point and cross-ratio combinatorics are quadratic in the line
+# count and only need the heaviest lines; fit_court caps its own families and
+# wants the whole pool, because on a real frame the court's own lines are not
+# the strongest edges - banners and terrace rows are.
+MAX_CANDIDATE_LINES = 24
+MAX_FIT_LINES = 256
+MIN_LINE_WEIGHT_PX = 100.0
+MAX_CANDIDATE_HOMOGRAPHIES = 40
 
 
 @dataclass(frozen=True)
@@ -219,6 +231,23 @@ def _sorted_combos(n: int, k: int) -> list[tuple[int, ...]]:
     return [tuple(range(i, i + k)) for i in range(n - k + 1)]
 
 
+def _heaviest_pairs(lines: list, theory_pairs: tuple[tuple[float, float], ...]) -> list[tuple[list, tuple]]:
+    """Pair assignments for a family cross-ratio matching could not explain.
+
+    A worn or low-contrast court often shows only two lines of a family - the
+    baselines without the service lines, say - so the four-line cross-ratio
+    test has nothing to match. The two heaviest lines are then the best guess
+    at the outer pair; every theoretical pairing is offered and the corridor
+    score rejects the readings it cannot hold.
+    """
+    order = sorted(range(len(lines)), key=lambda i: -lines[i].weight)[:4]
+    return [
+        ([lines[i], lines[j]], pair)
+        for i, j in itertools.combinations(sorted(order), 2)
+        for pair in theory_pairs
+    ]
+
+
 def _assign_verticals(v_lines: list, width: int, height: int) -> list[tuple[list, tuple]]:
     """Match detected vertical lines to theoretical X values. Returns (lines, Xs)."""
     v_row = height / 2.0
@@ -250,6 +279,8 @@ def _assign_verticals(v_lines: list, width: int, height: int) -> list[tuple[list
     else:
         for pair in VERTICAL_PAIRS:
             assignments.append((list(lines), pair))
+    if not assignments:
+        assignments.extend(_heaviest_pairs(lines, VERTICAL_PAIRS))
     return assignments
 
 
@@ -284,6 +315,11 @@ def _assign_horizontals(h_lines: list, width: int, height: int) -> list[tuple[li
     else:
         for pair in HORIZONTAL_PAIRS:
             assignments.append((list(lines), tuple(sorted(pair, reverse=True))))
+    if not assignments:
+        assignments.extend(
+            (pair_lines, tuple(sorted(ys, reverse=True)))
+            for pair_lines, ys in _heaviest_pairs(lines, HORIZONTAL_PAIRS)
+        )
     return assignments
 
 
@@ -375,52 +411,87 @@ def _family_splits(
             family_b = [line for line in rest if _point_line_distance(line, vp2[1]) <= tol_px]
         else:
             family_b = rest
-        if len(family_b) < 2:
-            continue
-        key = (
-            frozenset(id(line) for line in family_a),
-            frozenset(id(line) for line in family_b),
-        )
-        if key in seen:
-            continue
-        seen.add(key)
-        splits.append((family_a, family_b))
+        # A real frame's baselines are nearly parallel in the image, so they
+        # join no vanishing family; a terrace row can still seed a usable vp2
+        # and leave them out. Offer the whole remainder as the second family
+        # too, and let the corridor score reject the readings it cannot hold.
+        second_families = [family_b] if family_b is rest else [family_b, rest]
+        for family_b in second_families:
+            if len(family_b) < 2:
+                continue
+            key = (
+                frozenset(id(line) for line in family_a),
+                frozenset(id(line) for line in family_b),
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            splits.append((family_a, family_b))
     return splits
 
 
-def _candidate_homographies(gray: np.ndarray) -> list[np.ndarray]:
-    """All plausible ground->image homographies from the line evidence alone."""
-    height, width = gray.shape
-    mask = white_ridge_mask(cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR))
+def _candidate_homographies(
+    clean_bgr: np.ndarray, gray: np.ndarray
+) -> list[tuple[np.ndarray, float, SegmentRig, FrameCameraPose]]:
+    """Physically placeable ground->image homographies from the line evidence.
+
+    The mask is built from the clean *colour* frame: a gray->BGR round trip
+    zeroes the a and b channels, so the chroma gate sees every pixel as
+    neutral and coloured banners and court surfaces pass as "white" lines.
+
+    The physical gate runs inside ``add`` before the cap is counted, so a
+    phantom court can never fill a slot that a real one needed, and the
+    ``fit_court`` fallback is added first: it is the only path that explains
+    a bare outer rectangle, and the combinatorics must not starve it.
+    """
+    mask = white_ridge_mask(clean_bgr)
     segments = detect_segments(mask)
     if len(segments) < 4:
         return []
 
-    lines = cluster_collinear(segments, angle_tol_deg=12.0, offset_tol_px=6.0)
-    if lines:
-        heaviest = max(line.weight for line in lines)
-        lines = [line for line in lines if line.weight >= max(100.0, 0.12 * heaviest)]
+    # Default clustering tolerances: a 12 deg angle tolerance merges distinct
+    # lines into one, and a 12%-of-heaviest weight floor drops the short
+    # far-baseline and service lines that the cross-ratio matching needs.
+    # Keep every line long enough to be a marking, heaviest first; sub-100px
+    # clusters are edge noise (the two flanking ridges of a thick near line)
+    # that breaks the ratios.
+    lines = cluster_collinear(segments)
+    lines.sort(key=lambda line: line.weight, reverse=True)
+    lines = [line for line in lines if line.weight >= MIN_LINE_WEIGHT_PX]
     if len(lines) < 4:
         return []
 
-    splits = _family_splits(lines, float(max(width, height)))
-    if not splits:
-        return []
+    height, width = gray.shape
+    splits = _family_splits(lines[:MAX_CANDIDATE_LINES], float(max(width, height)))
 
     corners = np.array(COURT_CORNERS_M, dtype=float)
-    candidates: list[tuple[np.ndarray, float]] = []
+    candidates: list[tuple[np.ndarray, float, SegmentRig, FrameCameraPose]] = []
 
     def add(H: np.ndarray | None, prior_bonus: float) -> None:
-        if H is None or len(candidates) >= 40:
+        if H is None or len(candidates) >= MAX_CANDIDATE_HOMOGRAPHIES:
             return
         projected = court_to_image(H, corners, image_shape=gray.shape)
         if not np.isfinite(projected).all():
             return
-        for H2, _ in candidates:
+        for H2, _, _, _ in candidates:
             other = court_to_image(H2, corners, image_shape=gray.shape)
             if np.max(np.linalg.norm(other - projected, axis=1)) < 2.0:
                 return
-        candidates.append((H, prior_bonus))
+        decomposed = decompose_homography_to_rig(H, gray.shape)
+        if decomposed is None:
+            return  # phantom court: under the floor or an impossible tilt
+        rig, pose = decomposed
+        candidates.append((H, prior_bonus, rig, pose))
+
+    # Fallback path first: the legacy solver's own candidate, which is what
+    # carries a frame whose only evidence is the four outer lines. Adding it
+    # after the combinatorics let the cap starve it on real frames. It sees
+    # the whole pool, not just the combinatorics' heaviest lines.
+    fit = fit_court(lines[:MAX_FIT_LINES], mask)
+    if fit is not None:
+        H = np.asarray(fit.H, dtype=float)
+        if abs(H[2, 2]) > 1e-12:
+            add(H / H[2, 2], 0.0)
 
     # Either family may be the X-lines; the corridor score decides which
     # reading of the frame is the real court. A bare rectangle is projectively
@@ -436,13 +507,6 @@ def _candidate_homographies(gray: np.ndarray) -> list[np.ndarray]:
                 bonus = 0.1 if _is_outer_boundary(Xs, Ys) else 0.0
                 add(_homography_from_corners(vsel, Xs, hsel, Ys), bonus)
 
-    # Fallback path: the legacy solver's own candidate, which is what carries
-    # a frame whose only evidence is the four outer lines.
-    fit = fit_court(lines, mask)
-    if fit is not None:
-        H = np.asarray(fit.H, dtype=float)
-        if abs(H[2, 2]) > 1e-12:
-            add(H / H[2, 2], 0.0)
     return candidates
 
 
@@ -490,13 +554,12 @@ class GeometricCourtInitializerV2:
 
         clean = _build_clean_court_image(frames)
         gray = _to_gray(clean)
+        # The ridge mask needs the colour channels; a gray->BGR round trip
+        # would neutralise every pixel and defeat its chroma gate.
+        clean_bgr = clean if clean.ndim == 3 else cv2.cvtColor(clean, cv2.COLOR_GRAY2BGR)
 
         proposals: list[FrameProposal] = []
-        for H, prior_bonus in _candidate_homographies(gray):
-            decomposed = decompose_homography_to_rig(H, gray.shape)
-            if decomposed is None:
-                continue  # phantom court: under the floor or an impossible tilt
-            rig, pose = decomposed
+        for H, prior_bonus, rig, pose in _candidate_homographies(clean_bgr, gray):
             score = _corridor_score(gray, rig, pose)
             if score is None:
                 continue
