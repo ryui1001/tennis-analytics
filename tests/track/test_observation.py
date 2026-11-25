@@ -187,3 +187,37 @@ def test_court_zone_filter_reuses_evaluate_without_copying_constants() -> None:
             if alias.name.startswith("COURT_MARGIN")
         ]
         assert not offenders, f"{source} redefines or re-imports the margin constants"
+
+
+def test_bbox_and_contact_pixels_are_loaded(tmp_path: Path) -> None:
+    path = _write_cache(tmp_path, [_row()])
+
+    obs = load_observations(path)[0]
+
+    assert obs.bbox_px == (80.0, 240.0, 120.0, 440.0)
+    assert obs.contact_px == (100.0, 440.0)
+
+
+def test_empty_contact_pixels_load_as_none(tmp_path: Path) -> None:
+    row = _row(contact_u="", contact_v="", x_m="", y_m="", contact_conf="0.000")
+    path = _write_cache(tmp_path, [row])
+
+    obs = load_observations(path)[0]
+
+    assert obs.bbox_px == (80.0, 240.0, 120.0, 440.0)
+    assert obs.contact_px is None
+
+
+def test_track_observation_pixel_fields_default_to_none() -> None:
+    obs = TrackObservation(
+        t_s=1.0,
+        det_index=0,
+        shot_start_s=0.0,
+        contact_m=None,
+        confidence=0.9,
+        contact_conf=0.0,
+        appearance=AppearanceSample(None, None, None, None, None),
+    )
+
+    assert obs.bbox_px is None
+    assert obs.contact_px is None

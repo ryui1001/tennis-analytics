@@ -10,9 +10,11 @@ import pytest
 from tennis_analytics.track.features import (
     NEUTRAL_APPEARANCE_DISTANCE,
     hsv_distance,
+    intra_pair_distance,
     pairwise_player_distance,
     physique_distance,
     team_appearance_distance,
+    upright_stature_m,
 )
 from tennis_analytics.track.observation import AppearanceSample, TrackObservation
 
@@ -194,3 +196,76 @@ def test_appearance_distances_stay_within_the_unit_interval() -> None:
         pairwise_player_distance(one, other),
     ):
         assert 0.0 <= distance <= 1.0
+
+
+# --------------------------------------------------------------------------
+# upright stature and the intra-pair distance
+# --------------------------------------------------------------------------
+
+
+def _sample(
+    height_m: float | None = 1.70,
+    width_m: float | None = 0.45,
+    shoe: tuple[float, float, float] | None = None,
+) -> AppearanceSample:
+    return AppearanceSample(
+        height_m=height_m,
+        width_m=width_m,
+        shirt_hsv=None,
+        short_hsv=None,
+        shoe_hsv=shoe,
+    )
+
+
+def _obs_with(appearance: AppearanceSample) -> TrackObservation:
+    return TrackObservation(
+        t_s=1.0,
+        det_index=0,
+        shot_start_s=0.0,
+        contact_m=(0.0, 0.0),
+        confidence=0.9,
+        contact_conf=0.9,
+        appearance=appearance,
+    )
+
+
+def test_upright_stature_trusts_a_tall_bbox() -> None:
+    assert upright_stature_m(_sample(height_m=1.70, width_m=0.45)) == pytest.approx(1.70)
+
+
+def test_upright_stature_refuses_a_lunging_bbox() -> None:
+    assert upright_stature_m(_sample(height_m=1.0, width_m=0.8)) is None
+
+
+def test_upright_stature_needs_both_dimensions() -> None:
+    assert upright_stature_m(_sample(height_m=1.70, width_m=None)) is None
+    assert upright_stature_m(_sample(height_m=None, width_m=0.45)) is None
+
+
+def test_intra_pair_distance_mixes_shoes_and_upright_stature() -> None:
+    a = _obs_with(_sample(shoe=(0.0, 100.0, 100.0)))
+    same_kit = _obs_with(_sample(height_m=1.75, shoe=(0.0, 100.0, 100.0)))
+    other_shoes = _obs_with(_sample(shoe=(90.0, 100.0, 100.0)))
+
+    near = intra_pair_distance(a, same_kit)
+    far = intra_pair_distance(a, other_shoes)
+
+    # shoes identical (0) + stature 0.05/0.4 = 0.125 -> mean 0.0625
+    assert near == pytest.approx(0.0625)
+    assert far > near
+
+
+def test_intra_pair_distance_drops_a_non_upright_stature() -> None:
+    upright = _obs_with(_sample(shoe=(0.0, 100.0, 100.0)))
+    lunging = _obs_with(_sample(height_m=1.0, width_m=0.8, shoe=(0.0, 100.0, 100.0)))
+
+    # The lunge must not read as a height difference: shoes alone decide.
+    assert intra_pair_distance(upright, lunging) == pytest.approx(0.0)
+
+
+def test_intra_pair_distance_is_neutral_when_nothing_is_comparable() -> None:
+    blank = _obs_with(_sample(height_m=None, width_m=None, shoe=None))
+
+    assert intra_pair_distance(blank, blank) == pytest.approx(
+        NEUTRAL_APPEARANCE_DISTANCE
+    )

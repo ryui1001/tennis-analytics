@@ -27,9 +27,18 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+import numpy as np
+
 from tennis_analytics.track.anchor import AnchorNotFoundError, SlotInit, find_anchor
 from tennis_analytics.track.assoc import AssignmentResult, assign_slots
-from tennis_analytics.track.kalman import DEFAULT_PROCESS_NOISE_SD_M, predict
+from tennis_analytics.track.kalman import (
+    DEFAULT_PROCESS_NOISE_SD_M,
+    KalmanState,
+    predict,
+    rts_smooth_states,
+)
+from tennis_analytics.track.noise_model import estimate_observation_covariances
+from tennis_analytics.track.non_players import filter_stationary_non_players
 from tennis_analytics.track.observation import TrackObservation, filter_court_zone
 from tennis_analytics.track.output import (
     DEFAULT_OUTPUT_STEP_S,
@@ -48,6 +57,7 @@ from tennis_analytics.track.slots import (
     reacquire_lost_slots,
     slots_from_anchor,
 )
+from tennis_analytics.track.zones import within_continuation_zone
 
 # Court-plane acceleration process noise during rally tracking [m/s^2] (§9:
 # real players decelerate and reverse at 3-5 m/s^2, where the 0.5 m/s^2 Kalman
@@ -67,6 +77,11 @@ _MAX_ASSIGN_STEP_M = 4.0
 # closer to — that box is the unmatched player's evidence, not a swallow.
 _SWALLOW_STEP_M = 2.5
 _SWALLOW_MARGIN_M = 0.5
+# A live slot whose prediction has walked this deep (toward the fence or along
+# the sideline) is matched from the continuation zone instead of the court
+# zone: its player has likely chased the ball past the court-zone edge.
+_DEEP_PRED_Y_M = 14.5
+_DEEP_PRED_X_M = 4.8
 # Guards so a grid point exactly at a mesh time, or a window exactly at its
 # limit, reads as inside rather than outside on float round-off.
 _TIME_TOLERANCE_S = 1e-9
@@ -92,6 +107,7 @@ def run_tracking(
 
     with_contact = [obs for obs in observations if obs.contact_m is not None]
     no_contact_count = len(observations) - len(with_contact)
+    with_contact, stationary_dropped = filter_stationary_non_players(with_contact)
     inside, out_of_zone = filter_court_zone(with_contact)
     try:
         anchor = find_anchor(inside)
@@ -99,16 +115,29 @@ def run_tracking(
         raise AnchorNotFound(f"cannot initialise the tracker: {error}") from error
 
     meshes = _meshes_by_time(inside)
-    times = sorted(meshes)
+    continuation_meshes = _meshes_by_time(
+        [obs for obs in with_contact if within_continuation_zone(obs.contact_m)]
+    )
+    # The scan grid is the continuation mesh times: a superset of the court
+    # mesh times, so a deep slot's out-of-zone observations are still walked.
+    times = sorted(continuation_meshes)
     anchor_t = anchor.slots[0].initial_observation.t_s
     mesh_step_s = _mesh_step(times)
+    covariances = estimate_observation_covariances(with_contact)
 
     records: dict[float, tuple[PlayerSlot, ...]] = {}
     switch_events, unassigned_in_zone = _scan_both_ways(
-        anchor.slots, times, meshes, anchor_t, records, mesh_step_s
+        anchor.slots,
+        times,
+        meshes,
+        continuation_meshes,
+        covariances,
+        anchor_t,
+        records,
+        mesh_step_s,
     )
 
-    rows = _build_rows(records, times, output_step_s)
+    rows = _build_rows(records, times, output_step_s, anchor_t)
     ambiguous, lost, reacquisitions = _interval_reports(records)
     quality: dict[str, Any] = {
         "anchor": {
@@ -123,6 +152,8 @@ def run_tracking(
         "switch_events": switch_events,
         "zone_report": {"out_of_zone": out_of_zone, "unassigned_in_zone": unassigned_in_zone},
         "no_contact_count": no_contact_count,
+        "stationary_filtered": stationary_dropped,
+        "end_switch_parity": _max_end_switch_parity(records),
     }
     return TrackingResult(rows=rows, quality=quality)
 
@@ -157,6 +188,8 @@ def _scan_both_ways(
     inits: Sequence[SlotInit],
     times: Sequence[float],
     meshes: Mapping[float, list[TrackObservation]],
+    continuation_meshes: Mapping[float, list[TrackObservation]],
+    covariances: Mapping[tuple[float, int], np.ndarray],
     anchor_t: float,
     records: dict[float, tuple[PlayerSlot, ...]],
     mesh_step_s: float,
@@ -167,14 +200,28 @@ def _scan_both_ways(
 
     forward_times = [t_s for t_s in times if t_s > anchor_t + _TIME_TOLERANCE_S]
     forward_events, forward_unassigned = _scan(
-        slots_from_anchor(inits), anchor_t, forward_times, meshes, records, mesh_step_s
+        slots_from_anchor(inits),
+        anchor_t,
+        forward_times,
+        meshes,
+        continuation_meshes,
+        covariances,
+        records,
+        mesh_step_s,
     )
     events.extend(forward_events)
     unassigned += forward_unassigned
 
     backward_times = [t_s for t_s in reversed(times) if t_s < anchor_t - _TIME_TOLERANCE_S]
     backward_events, backward_unassigned = _scan(
-        slots_from_anchor(inits), anchor_t, backward_times, meshes, records, mesh_step_s
+        slots_from_anchor(inits),
+        anchor_t,
+        backward_times,
+        meshes,
+        continuation_meshes,
+        covariances,
+        records,
+        mesh_step_s,
     )
     events.extend(backward_events)
     unassigned += backward_unassigned
@@ -241,6 +288,8 @@ def _scan(
     start_t: float,
     ordered_times: Sequence[float],
     meshes: Mapping[float, list[TrackObservation]],
+    continuation_meshes: Mapping[float, list[TrackObservation]],
+    covariances: Mapping[tuple[float, int], np.ndarray],
     records: dict[float, tuple[PlayerSlot, ...]],
     mesh_step_s: float,
 ) -> tuple[list[dict[str, float]], int]:
@@ -248,7 +297,11 @@ def _scan(
 
     ``ordered_times`` is ascending for the forward scan and descending (so
     ``dt`` is negative) for the backward scan — the same machinery rewinds
-    the positions while the no-observation clock still runs forward.
+    the positions while the no-observation clock still runs forward. When a
+    live slot stands deep, its mesh is taken from the continuation zone so
+    the player chasing a ball past the court-zone edge keeps being seen.
+    ``covariances`` weights each fused observation by the noise model's
+    court covariance where it could place the row.
     """
     watcher = _EndSwitchWatcher(mesh_step_s)
     records[start_t] = tuple(slots)
@@ -264,21 +317,48 @@ def _scan(
             process_noise_sd=TRACKER_PROCESS_NOISE_SD_M
             * (_SWITCH_PROCESS_NOISE_FACTOR if watcher.active else 1.0),
         )
-        mesh = meshes[t_s]
+        mesh = meshes.get(t_s, [])
         live = [slot for slot in slots if slot.track_state != STATE_LOST]
-        assignment = assign_slots(live, mesh, gate=_TRACKER_MAHALANOBIS_GATE)
+        if any(_is_deep(slot) for slot in live):
+            mesh = continuation_meshes.get(t_s, mesh)
+        assignment = assign_slots(live, mesh, gate=_TRACKER_MAHALANOBIS_GATE, obs_covs=covariances)
         assignment = _filter_swallowed_matches(live, mesh, assignment)
         unassigned_count += len(assignment.unmatched_observations)
-        slots = apply_assignment(slots, mesh, assignment)
+        slots = apply_assignment(slots, mesh, assignment, obs_covs=covariances)
         if assignment.unmatched_observations:
             unassigned = [mesh[index] for index in assignment.unmatched_observations]
-            slots = reacquire_lost_slots(slots, unassigned, mesh)
+            slots = reacquire_lost_slots(slots, unassigned, mesh, obs_covs=covariances)
         records[t_s] = tuple(slots)
+        was_active = watcher.active
         watcher.observe(t_s, _ys_of(slots))
+        if watcher.active and not was_active:
+            # The end switch just became real (all four crossed inside one
+            # window): from here on the players hold the opposite halves,
+            # and every slot's side expectation flips.
+            slots = [
+                dataclasses.replace(slot, end_switch_parity=slot.end_switch_parity + 1)
+                for slot in slots
+            ]
         prev_t = t_s
 
     watcher.close(prev_t)
     return watcher.events, unassigned_count
+
+
+def _is_deep(slot: PlayerSlot) -> bool:
+    """Has a live slot's prediction walked near the fence or the sideline?"""
+    mean = slot.state.mean
+    return abs(float(mean[1])) >= _DEEP_PRED_Y_M or abs(float(mean[0])) >= _DEEP_PRED_X_M
+
+
+def _max_end_switch_parity(records: Mapping[float, tuple[PlayerSlot, ...]]) -> dict[int, int]:
+    """How many end-switch intervals each player's scan closed, by player id."""
+    parity: dict[int, int] = {}
+    for mesh_slots in records.values():
+        for slot in mesh_slots:
+            current = parity.get(slot.player_id, 0)
+            parity[slot.player_id] = max(current, slot.end_switch_parity)
+    return parity
 
 
 def _ys_of(slots: Sequence[PlayerSlot]) -> dict[int, float]:
@@ -330,8 +410,18 @@ def _build_rows(
     records: Mapping[float, tuple[PlayerSlot, ...]],
     times: Sequence[float],
     step_s: float,
+    anchor_t: float,
 ) -> tuple[TrackRow, ...]:
-    """Four rows per grid second, extrapolating the nearest mesh's slot state."""
+    """Four rows per grid second, extrapolating the nearest mesh's slot state.
+
+    Each player's runs of consecutive ``tracked`` meshes are RTS-smoothed
+    first - the forward side in scan order, the backward side in its own
+    (reversed) scan order - so a row reports the best estimate the whole
+    scan held at that moment, not only what the causal filter knew then.
+    Predicted and lost meshes keep their raw states: there is no measurement
+    to refine.
+    """
+    smoothed = _smoothed_tracked_states(records, anchor_t)
     t_first, t_last = times[0], times[-1]
     count = math.floor((t_last - t_first) / step_s + _TIME_TOLERANCE_S) + 1
     rows: list[TrackRow] = []
@@ -339,8 +429,66 @@ def _build_rows(
         t_s = t_first + index * step_s
         mesh_t = _nearest_mesh(times, t_s)
         for slot in records[mesh_t]:
-            rows.append(_row_at(t_s, mesh_t, slot))
+            rows.append(_row_at(t_s, mesh_t, slot, smoothed.get((mesh_t, slot.player_id))))
     return tuple(rows)
+
+
+def _smoothed_tracked_states(
+    records: Mapping[float, tuple[PlayerSlot, ...]],
+    anchor_t: float,
+) -> dict[tuple[float, int], KalmanState]:
+    """RTS-smooth every run of consecutive tracked meshes, per player."""
+    times = sorted(records)
+    forward = [t_s for t_s in times if t_s >= anchor_t - _TIME_TOLERANCE_S]
+    backward = [t_s for t_s in times if t_s < anchor_t - _TIME_TOLERANCE_S]
+    player_ids = sorted({slot.player_id for slots in records.values() for slot in slots})
+
+    smoothed: dict[tuple[float, int], KalmanState] = {}
+    for player_id in player_ids:
+        for run_times, reversed_scan in ((forward, False), (backward, True)):
+            for run in _tracked_runs(run_times, player_id, records):
+                states = [_slot_of(records[t_s], player_id).state for t_s in run]
+                dts = [b - a for a, b in itertools.pairwise(run)]
+                if reversed_scan:
+                    states = states[::-1]
+                    dts = [-d for d in dts[::-1]]
+                result = rts_smooth_states(
+                    states, dts, process_noise_sd=TRACKER_PROCESS_NOISE_SD_M
+                )
+                if reversed_scan:
+                    result = result[::-1]
+                for t_s, state in zip(run, result, strict=True):
+                    smoothed[(t_s, player_id)] = state
+    return smoothed
+
+
+def _tracked_runs(
+    times: Sequence[float],
+    player_id: int,
+    records: Mapping[float, tuple[PlayerSlot, ...]],
+) -> list[list[float]]:
+    """Maximal runs of at least two meshes where this player was ``tracked``.
+
+    ``times`` is the scan grid in the direction the scan ran, so adjacency
+    in the list is adjacency in time.
+    """
+    runs: list[list[float]] = []
+    current: list[float] = []
+    for t_s in times:
+        slot = _slot_of(records[t_s], player_id)
+        if slot is not None and slot.track_state == STATE_TRACKED:
+            current.append(t_s)
+        else:
+            if len(current) >= 2:
+                runs.append(current)
+            current = []
+    if len(current) >= 2:
+        runs.append(current)
+    return runs
+
+
+def _slot_of(slots: Sequence[PlayerSlot], player_id: int) -> PlayerSlot | None:
+    return next((slot for slot in slots if slot.player_id == player_id), None)
 
 
 def _nearest_mesh(times: Sequence[float], t_s: float) -> float:
@@ -349,7 +497,12 @@ def _nearest_mesh(times: Sequence[float], t_s: float) -> float:
     return min(candidates, key=lambda mesh: (abs(mesh - t_s), mesh))
 
 
-def _row_at(grid_t: float, mesh_t: float, slot: PlayerSlot) -> TrackRow:
+def _row_at(
+    grid_t: float,
+    mesh_t: float,
+    slot: PlayerSlot,
+    smoothed_state: KalmanState | None = None,
+) -> TrackRow:
     if slot.track_state == STATE_LOST:
         # A position with no claim to it: who is missing, but no coordinates.
         return TrackRow(
@@ -361,7 +514,8 @@ def _row_at(grid_t: float, mesh_t: float, slot: PlayerSlot) -> TrackRow:
             confidence=0.0,
             track_state=STATE_LOST,
         )
-    state = predict(slot.state, grid_t - mesh_t)
+    base = smoothed_state if smoothed_state is not None else slot.state
+    state = predict(base, grid_t - mesh_t)
     confidence = slot.confidence
     if slot.track_state != STATE_TRACKED:
         # Predicted: the longer the position has stood on the Kalman alone,

@@ -19,6 +19,14 @@ from tennis_analytics.track.observation import AppearanceSample, TrackObservatio
 
 NEUTRAL_APPEARANCE_DISTANCE = 0.5
 
+UPRIGHT_MIN_ASPECT = 2.0
+"""The smallest height/width bbox ratio that still reads as a standing person.
+
+A lunging or crouching player projects a short, wide box; its ``height_m``
+is not their stature, so the measurement drops out instead of scoring the
+lunge as a height difference.
+"""
+
 # Provisional scales turning a metre difference into a [0, 1] distance;
 # revisit them against the acceptance evidence, not against a feeling.
 PHYSIQUE_HEIGHT_SCALE_M = 0.4
@@ -107,3 +115,39 @@ def team_appearance_distance(obs1: TrackObservation, obs2: TrackObservation) -> 
 def pairwise_player_distance(obs1: TrackObservation, obs2: TrackObservation) -> float:
     """Distance between the two players of one pair: shoes and physique only."""
     return _weighted_distance(obs1.appearance, obs2.appearance, PLAYER_APPEARANCE_WEIGHTS)
+
+
+def upright_stature_m(appearance: AppearanceSample) -> float | None:
+    """Standing height, trusted only when the bbox reads as an upright person.
+
+    ``None`` when either dimension is missing or the box is too wide for its
+    height - a lunge is not a shorter player.
+    """
+    if appearance.height_m is None or appearance.width_m is None:
+        return None
+    if appearance.height_m < UPRIGHT_MIN_ASPECT * appearance.width_m:
+        return None
+    return appearance.height_m
+
+
+def intra_pair_distance(obs1: TrackObservation, obs2: TrackObservation) -> float:
+    """Distance between the two players of one pair: shoes and upright stature.
+
+    Like :func:`pairwise_player_distance` this ignores shirt and shorts, but
+    it refuses a stature read from a non-upright box rather than counting
+    the lunge as height difference. The neutral value when nothing compares.
+    """
+    total = 0.0
+    weight = 0.0
+    shoe = hsv_distance(obs1.appearance.shoe_hsv, obs2.appearance.shoe_hsv)
+    if shoe is not None:
+        total += shoe
+        weight += 1.0
+    stature_a = upright_stature_m(obs1.appearance)
+    stature_b = upright_stature_m(obs2.appearance)
+    if stature_a is not None and stature_b is not None:
+        total += min(abs(stature_a - stature_b) / PHYSIQUE_HEIGHT_SCALE_M, 1.0)
+        weight += 1.0
+    if weight == 0.0:
+        return NEUTRAL_APPEARANCE_DISTANCE
+    return total / weight

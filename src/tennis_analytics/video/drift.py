@@ -15,6 +15,7 @@ estimate per grid point against the shared anchor, and marks points it
 cannot trust as failed instead of guessing them.
 """
 
+import itertools
 import math
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,6 +40,18 @@ OUTLIER_TOLERANCE_PX = 16.0
 Within a calm shot a gimbal flex moves slowly, so a single grid point that
 disagrees with both sides by more than this is a mis-tracking, not motion.
 """
+
+COARSE_STRIDE_S = 3.0
+"""Grid spacing of the coarse pre-pass that decides where interpolation is safe."""
+
+COARSE_MIN_POINTS = 20
+"""Tracks with no more grid points than this are measured one by one: the
+coarse pass adds seeks without saving a meaningful number of decodes."""
+
+COARSE_MAX_CORNER_PX = 0.6
+"""At 1920 px width, the largest corner disagreement two trusted coarse
+samples may have for the interval between them to be interpolated instead of
+decoded. Scaled linearly with frame width."""
 
 
 
@@ -175,6 +188,14 @@ def measure_drift_track(
     ``OUTLIER_TOLERANCE_PX`` from the median of its ``ok`` neighbours
     (itself included, indices +/- 1; a one-point window compares nothing).
     Refused estimates are never replaced by guesses.
+
+    On a dense grid (more than ``COARSE_MIN_POINTS`` points at a step under
+    1.5 s) the track first runs a coarse pass every ``COARSE_STRIDE_S``:
+    where two trusted coarse samples agree at every frame corner to within
+    ``COARSE_MAX_CORNER_PX`` (scaled by width), the camera held still across
+    the interval and its intermediate matrices are interpolated without
+    decoding; anywhere they disagree, every fine grid point of that interval
+    is measured as before.
     """
     if step_s <= 0.0:
         raise ValueError("step_s must be positive")
@@ -195,27 +216,113 @@ def measure_drift_track(
         except ValueError:
             prepared = None
 
-    samples: list[DriftSample] = []
-    displacements: list[float | None] = []
-    for timestamp, frame in iter_frames_window(
-        Path(video_path), start_s=shot.start_s, stop_s=shot.end_s, step_s=step_s
-    ):
+    def estimate_one(frame: np.ndarray) -> np.ndarray:
+        if use_custom_estimator:
+            return estimate_drift(anchor_frame, frame)
+        if prepared is None:
+            raise ValueError("anchor frame carries no trackable features")
+        anchor_gray, factor, corners = prepared
+        return _estimate_drift_from_prepared(
+            anchor_gray, factor, corners, anchor_frame.shape, frame
+        )
+
+    k_min = math.ceil((shot.start_s - 1e-9) / step_s)
+    k_max = math.floor((shot.end_s + 1e-9) / step_s)
+    grid_count = k_max - k_min + 1
+    coarse_stride = max(1, round(COARSE_STRIDE_S / step_s))
+    use_coarse = (
+        grid_count > COARSE_MIN_POINTS
+        and step_s < 1.5
+        and coarse_stride < grid_count
+    )
+
+    measured: dict[int, tuple[float, np.ndarray, float]] = {}
+    failed: set[int] = set()
+
+    def record(k: int, timestamp: float, frame: np.ndarray) -> None:
         try:
-            if use_custom_estimator:
-                matrix = estimate_drift(anchor_frame, frame)
-            else:
-                if prepared is None:
-                    raise ValueError("anchor frame carries no trackable features")
-                anchor_gray, factor, corners = prepared
-                matrix = _estimate_drift_from_prepared(
-                    anchor_gray, factor, corners, anchor_frame.shape, frame
-                )
+            matrix = estimate_one(frame)
         except ValueError:
-            samples.append(DriftSample(t_s=timestamp, matrix=np.eye(3), ok=False))
-            displacements.append(None)
+            failed.add(k)
         else:
-            samples.append(DriftSample(t_s=timestamp, matrix=matrix, ok=True))
-            displacements.append(_center_displacement(matrix, frame.shape))
+            measured[k] = (timestamp, matrix, _center_displacement(matrix, frame.shape))
+
+    def measure_fine_run(first_k: int, last_k: int) -> None:
+        for timestamp, frame in iter_frames_window(
+            Path(video_path),
+            start_s=first_k * step_s,
+            stop_s=last_k * step_s,
+            step_s=step_s,
+        ):
+            record(round(timestamp / step_s), timestamp, frame)
+
+    if not use_coarse:
+        # The sequential pass, exactly as it always ran: every yielded frame
+        # is measured and keeps its own timestamp.
+        samples: list[DriftSample] = []
+        displacements: list[float | None] = []
+        for timestamp, frame in iter_frames_window(
+            Path(video_path), start_s=shot.start_s, stop_s=shot.end_s, step_s=step_s
+        ):
+            try:
+                matrix = estimate_one(frame)
+            except ValueError:
+                samples.append(DriftSample(t_s=timestamp, matrix=np.eye(3), ok=False))
+                displacements.append(None)
+            else:
+                samples.append(DriftSample(t_s=timestamp, matrix=matrix, ok=True))
+                displacements.append(_center_displacement(matrix, frame.shape))
+    else:
+        coarse_step = coarse_stride * step_s
+        coarse_seen: list[int] = []
+        for timestamp, frame in iter_frames_window(
+            Path(video_path), start_s=shot.start_s, stop_s=shot.end_s, step_s=coarse_step
+        ):
+            k = round(timestamp / step_s)
+            record(k, timestamp, frame)
+            coarse_seen.append(k)
+        corner_budget = COARSE_MAX_CORNER_PX * anchor_frame.shape[1] / 1920.0
+        pending: list[int] = []
+        if coarse_seen:
+            pending.extend(range(k_min, coarse_seen[0]))
+            for a, b in itertools.pairwise(coarse_seen):
+                entry_a = measured.get(a)
+                entry_b = measured.get(b)
+                if (
+                    entry_a is not None
+                    and entry_b is not None
+                    and _corner_displacement(entry_a[1], entry_b[1], anchor_frame.shape)
+                    <= corner_budget
+                ):
+                    for k in range(a + 1, b):
+                        weight = (k - a) / (b - a)
+                        matrix = (1.0 - weight) * entry_a[1] + weight * entry_b[1]
+                        measured[k] = (
+                            k * step_s,
+                            matrix,
+                            _center_displacement(matrix, anchor_frame.shape),
+                        )
+                else:
+                    pending.extend(range(a + 1, b))
+            pending.extend(range(coarse_seen[-1] + 1, k_max + 1))
+        else:
+            pending.extend(range(k_min, k_max + 1))
+        for first_k, last_k in _runs(sorted(set(pending))):
+            measure_fine_run(first_k, last_k)
+
+        samples = []
+        displacements = []
+        for k in range(k_min, k_max + 1):
+            entry = measured.get(k)
+            if entry is not None:
+                timestamp, matrix, displacement = entry
+                samples.append(DriftSample(t_s=timestamp, matrix=matrix, ok=True))
+                displacements.append(displacement)
+            elif k in failed:
+                samples.append(DriftSample(t_s=k * step_s, matrix=np.eye(3), ok=False))
+                displacements.append(None)
+            # else: the decode never reached this point (the video ended) -
+            # the track stops where the frames do, as the sequential pass did.
 
     outlier_tol = max(OUTLIER_TOLERANCE_PX, 0.015 * anchor_frame.shape[1])
     trusted_flags = _mark_outliers(samples, displacements, tolerance_px=outlier_tol)
@@ -223,6 +330,30 @@ def measure_drift_track(
         sample if (not sample.ok or trusted) else DriftSample(sample.t_s, np.eye(3), False)
         for sample, trusted in zip(samples, trusted_flags, strict=True)
     ]
+
+
+def _corner_displacement(
+    matrix_a: np.ndarray, matrix_b: np.ndarray, frame_shape: tuple[int, ...]
+) -> float:
+    """The largest distance any frame corner travels from A's map onto B's."""
+    height, width = frame_shape[:2]
+    corners = np.array(
+        [[0.0, 0.0], [width - 1.0, 0.0], [0.0, height - 1.0], [width - 1.0, height - 1.0]]
+    )
+    mapped_a = corners @ matrix_a[:2, :2].T + matrix_a[:2, 2]
+    mapped_b = corners @ matrix_b[:2, :2].T + matrix_b[:2, 2]
+    return float(np.max(np.linalg.norm(mapped_a - mapped_b, axis=1)))
+
+
+def _runs(indices: list[int]) -> list[tuple[int, int]]:
+    """Group sorted indices into contiguous ``(first, last)`` runs."""
+    runs: list[list[int]] = []
+    for index in indices:
+        if runs and index == runs[-1][1] + 1:
+            runs[-1][1] = index
+        else:
+            runs.append([index, index])
+    return [(first, last) for first, last in runs]
 
 
 def _mark_outliers(

@@ -23,7 +23,7 @@ the same machinery with negative ``dt`` (Task 10).
 """
 
 import bisect
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 from tennis_analytics.track.kalman import KalmanState, init_kalman
@@ -34,6 +34,9 @@ from tennis_analytics.track.team import TeamJudgement, judge_teams_from_anchor
 ANCHOR_STABILITY_WINDOW_S = 1.2
 #: Minimum y separation between the two players of one side (§8 confirmed).
 ANCHOR_MIN_SEPARATION_Y_M = 1.0
+#: Minimum x separation for the parallel pass: partners standing abreast,
+#: parallel to the net, separate along x instead of along y.
+ANCHOR_MIN_SEPARATION_X_M = 1.0
 
 NEAR_TEAM = "A"
 FAR_TEAM = "B"
@@ -75,6 +78,7 @@ def find_anchor(
     *,
     window_s: float = ANCHOR_STABILITY_WINDOW_S,
     min_sep_y_m: float = ANCHOR_MIN_SEPARATION_Y_M,
+    min_sep_x_m: float = ANCHOR_MIN_SEPARATION_X_M,
 ) -> AnchorResult:
     """Return the first window in which the four players are stably aligned.
 
@@ -82,28 +86,53 @@ def find_anchor(
     part in the consensus — "not measured" never counts towards "four in
     range".
 
+    The search is two-pass: first the stacked formation (each pair one at
+    the net, one at the baseline, separated along y) over every window, and
+    only if that never holds, the parallel formation (partners abreast,
+    separated along x). The stacked pass wins wherever it exists, so the
+    accepted anchors of earlier stages cannot move.
+
     Raises:
-        AnchorNotFoundError: when no candidate window holds its formation at
-            every mesh. The tracker must then fail rather than initialise on
-            a guess.
+        AnchorNotFoundError: when no window ever holds a formation, stacked
+            or parallel. The tracker must then fail rather than initialise
+            on a guess.
     """
     meshes = _meshes_by_time(observations)
     times = sorted(meshes)
     if not times:
         raise AnchorNotFoundError("no in-court observations to build an anchor from")
 
+    found = _first_holding_window(
+        times, meshes, window_s, lambda mesh: _two_by_two(mesh, min_sep_y_m)
+    )
+    if found is None:
+        found = _first_holding_window(
+            times, meshes, window_s, lambda mesh: _two_by_two_parallel(mesh, min_sep_x_m)
+        )
+    if found is None:
+        raise AnchorNotFoundError(
+            f"no window of {window_s}s showed two-versus-two players separated by "
+            f"at least {min_sep_y_m} m anywhere in {times[0]}..{times[-1]}s"
+        )
+    start_t, window_times, line_ups = found
+    return _anchor_from(start_t, window_s, window_times, line_ups)
+
+
+def _first_holding_window(
+    times: Sequence[float],
+    meshes: Mapping[float, list[TrackObservation]],
+    window_s: float,
+    line_up_of: Callable[[Sequence[TrackObservation]], list[TrackObservation] | None],
+) -> tuple[float, list[float], list[list[TrackObservation]]] | None:
+    """The first window whose every mesh passes ``line_up_of``, or ``None``."""
     for index, start_t in enumerate(times):
         stop = bisect.bisect_right(times, start_t + window_s + _MESH_TOLERANCE_S)
         window_times = times[index:stop]
-        line_ups = [_two_by_two(meshes[t], min_sep_y_m) for t in window_times]
+        line_ups = [line_up_of(meshes[t]) for t in window_times]
         if any(line_up is None for line_up in line_ups):
             continue
-        return _anchor_from(start_t, window_s, window_times, line_ups)
-
-    raise AnchorNotFoundError(
-        f"no window of {window_s}s showed two-versus-two players separated by "
-        f"at least {min_sep_y_m} m anywhere in {times[0]}..{times[-1]}s"
-    )
+        return start_t, window_times, line_ups
+    return None
 
 
 def _meshes_by_time(
@@ -138,6 +167,30 @@ def _two_by_two(
     for pair in (near, far):
         gap = abs(pair[1].contact_m[1] - pair[0].contact_m[1])
         if gap < min_sep_y_m - _SEPARATION_TOLERANCE_M:
+            return None
+    return [*near, *far]
+
+
+def _two_by_two_parallel(
+    mesh: Sequence[TrackObservation],
+    min_sep_x_m: float,
+) -> list[TrackObservation] | None:
+    """The parallel formation: teams still split by the net, partners abreast.
+
+    Doubles partners standing side by side (parallel to the net) separate
+    along x, not along y, so the stacked check misses them. This pass keeps
+    every other rule — exactly four, two per side, a trusted gap — and
+    measures that gap along x instead.
+    """
+    if len(mesh) != 4:
+        return None
+    near = sorted((o for o in mesh if o.contact_m[1] < 0.0), key=lambda o: o.contact_m[0])
+    far = sorted((o for o in mesh if o.contact_m[1] > 0.0), key=lambda o: o.contact_m[0])
+    if len(near) != 2 or len(far) != 2:
+        return None
+    for pair in (near, far):
+        gap = abs(pair[1].contact_m[0] - pair[0].contact_m[0])
+        if gap < min_sep_x_m - _SEPARATION_TOLERANCE_M:
             return None
     return [*near, *far]
 

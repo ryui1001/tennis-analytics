@@ -131,7 +131,9 @@ def test_renders_one_frame_per_timestamp(tmp_path: Path) -> None:
 def test_custom_canvas_title_and_fps_are_applied(tmp_path: Path) -> None:
     players = _write_players(tmp_path / "final" / "clip-30p" / "players.csv")
     out = tmp_path / "viz" / "small.mp4"
-    proc = _run(players, out, "--fps", "15.0", "--width", "960", "--height", "540", "--title", "My Match")
+    proc = _run(
+        players, out, "--fps", "15.0", "--width", "960", "--height", "540", "--title", "My Match"
+    )
     assert proc.returncode == 0, proc.stderr
 
     capture = cv2.VideoCapture(str(out))
@@ -250,3 +252,106 @@ def test_missing_required_argument_exits_nonzero(tmp_path: Path) -> None:
     assert proc.returncode != 0
     assert "--out-mp4" in proc.stderr
     assert not out.exists()
+
+
+def test_video_mode_start_stop_and_max_fps_preserve_real_time(tmp_path: Path) -> None:
+    """``--start-s``, ``--stop-s``, and ``--max-fps`` keep real-time alignment."""
+    fps_src = 60.0
+    n_src = 120  # 2.0 s at 60 fps
+    rows: list[TrackRow] = []
+    for index in range(n_src):
+        t = index / fps_src
+        rows.append(
+            TrackRow(
+                t=t,
+                player_id=1,
+                team="A",
+                x_m=0.0,
+                y_m=-10.0,
+                confidence=0.9,
+                track_state="tracked",
+            )
+        )
+    players = tmp_path / "final" / "clip-60p" / "players.csv"
+    players.parent.mkdir(parents=True, exist_ok=True)
+    write_tracking_results(TrackingResult(rows=tuple(rows), quality={}), players)
+
+    video = tmp_path / "raw" / "clip60.mp4"
+    video.parent.mkdir(parents=True, exist_ok=True)
+    write_static_video(video, fps=fps_src, frames=n_src)
+    out = tmp_path / "viz" / "clipped_30.mp4"
+
+    proc = _run(
+        players,
+        out,
+        "--video",
+        str(video),
+        "--start-s",
+        "0.5",
+        "--stop-s",
+        "1.5",
+        "--max-fps",
+        "30.0",
+    )
+    assert proc.returncode == 0, proc.stderr
+    capture = cv2.VideoCapture(str(out))
+    out_fps = float(capture.get(cv2.CAP_PROP_FPS))
+    capture.release()
+    assert out_fps == 30.0
+    frames = _read_frames(out)
+    # 1.0 s window [0.5, 1.5] at 30 fps -> 30 or 31 frames
+    assert 29 <= len(frames) <= 32
+
+
+def test_deep_baseline_player_drawn_in_world_and_on_cards(tmp_path: Path) -> None:
+    """A player at |y| = 16.5 m is inside the expanded 2D world and shown on cards."""
+    rows = [
+        TrackRow(
+            t=index / FPS,
+            player_id=1,
+            team="A",
+            x_m=0.0,
+            y_m=-16.5,
+            confidence=0.9,
+            track_state="tracked",
+        )
+        for index in range(10)
+    ]
+    players = tmp_path / "final" / "deep" / "players.csv"
+    players.parent.mkdir(parents=True, exist_ok=True)
+    write_tracking_results(TrackingResult(rows=tuple(rows), quality={}), players)
+    out = tmp_path / "viz" / "deep.mp4"
+
+    proc = _run(players, out, "--fps", "30.0")
+    assert proc.returncode == 0, proc.stderr
+
+    frames = _read_frames(out)
+    assert len(frames) == 10
+    first = frames[0]
+    # Player 1 colour (BGR: 80, 220, 255) must appear inside the court panel
+    court = first[20:700, 470:810]
+    colour = np.array([80, 220, 255], np.int16)
+    distance = np.abs(court.astype(np.int16) - colour).max(axis=2)
+    assert (distance <= 60).any(), "deep baseline player at y=-16.5m was clipped off 2D court"
+
+
+def test_video_mode_with_observations_overlay(tmp_path: Path) -> None:
+    """``--observations`` overlays BBox and contact points on the raw video panel."""
+    players = _write_players(tmp_path / "final" / "clip-30p" / "players.csv")
+    video = tmp_path / "raw" / "clip.mp4"
+    video.parent.mkdir(parents=True, exist_ok=True)
+    write_static_video(video, fps=FPS, frames=15)
+
+    obs_csv = tmp_path / "obs" / "observations.csv"
+    obs_csv.parent.mkdir(parents=True, exist_ok=True)
+    obs_csv.write_text(
+        "t,det_index,shot,x0,y0,x1,y1,contact_u,contact_v,x_m,y_m,confidence,contact_conf,"
+        "height_m,width_m,shirt_h,shirt_s,shirt_v,short_h,short_s,short_v,shoe_h,shoe_s,shoe_v\n"
+        "0.000,0,0.000,100.0,100.0,160.0,260.0,130.0,255.0,0.0,-10.0,0.9,0.8,"
+        "1.75,0.45,10,200,200,100,200,100,50,100,100\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "viz" / "with_obs.mp4"
+    proc = _run(players, out, "--video", str(video), "--observations", str(obs_csv))
+    assert proc.returncode == 0, proc.stderr
+    assert out.is_file() and out.stat().st_size > 0

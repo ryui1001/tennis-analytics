@@ -105,6 +105,13 @@ _REACQUIRE_RESET_INIT_VAR_M2 = 0.5
 _FULL_TEAM_WEIGHT = 0.6
 _FULL_PAIR_WEIGHT = 0.2
 _FULL_ROLE_WEIGHT = 0.2
+#: A slot lost for longer than this may have walked deep (or changed ends):
+#: the in-play depth bound widens to ``_FULL_LONG_LOSS_Y_MARGIN_M`` past the
+#: baseline. The score weights stay kit-heavy for every loss length - the
+#: sample2-wide acceptance run showed a fresh loss that weights the court
+#: role above the kit takes an opponent's box across the net.
+_FULL_LOST_LONG_S = 4.0
+_FULL_LONG_LOSS_Y_MARGIN_M = 9.5
 #: Net-distance scale over which two boxes stop looking like the same role.
 _FULL_ROLE_SCALE_M = 14.0
 
@@ -128,6 +135,9 @@ class PlayerSlot:
     against. ``ambiguous_with`` names the partner this slot currently cannot
     be told apart from, or ``None``. ``anchor_observation`` holds the initial
     trusted observation from the consensus formation anchor.
+    ``end_switch_parity`` counts the end switches this scan has closed since
+    the anchor: odd means the players changed ends, so the side a box must
+    sit on to be "this player's half" is the opposite one.
     """
 
     slot_id: int
@@ -140,6 +150,7 @@ class PlayerSlot:
     confidence: float
     ambiguous_with: int | None = None
     anchor_observation: TrackObservation | None = None
+    end_switch_parity: int = 0
 
 
 def slots_from_anchor(inits: Sequence[SlotInit]) -> list[PlayerSlot]:
@@ -217,6 +228,8 @@ def apply_assignment(
     slots: Sequence[PlayerSlot],
     observations: Sequence[TrackObservation],
     assignment: AssignmentResult,
+    *,
+    obs_covs: Mapping[tuple[float, int], np.ndarray] | None = None,
 ) -> list[PlayerSlot]:
     """Fuse the assignment into the slots.
 
@@ -225,6 +238,8 @@ def apply_assignment(
     slot stays where its prediction left it and drops to ``predicted``; a
     ``lost`` slot is never reopened here — only :func:`reacquire_lost_slots`
     brings a lost player back, because that needs the pair comparison below.
+    ``obs_covs``, when given, weights each fused observation by the noise
+    model's court covariance for that row.
 
     When a second slot of the *same team* could have taken the same observation
     within ``AMBIGUITY_SCORE_MARGIN``, the update is kept but reported:
@@ -252,7 +267,12 @@ def apply_assignment(
                 updated.append(replace(slot, track_state=STATE_PREDICTED))
             continue
 
-        state, _ = update(slot.state, obs.contact_m[0], obs.contact_m[1])
+        state, _ = update(
+            slot.state,
+            obs.contact_m[0],
+            obs.contact_m[1],
+            obs_cov=None if obs_covs is None else obs_covs.get((obs.t_s, obs.det_index)),
+        )
         spd = math.hypot(float(state.mean[2]), float(state.mean[3]))
         if spd > MAX_PLAYER_SPEED_M_S:
             mean = state.mean.copy()
@@ -283,6 +303,7 @@ def reacquire_lost_slots(
     observations: Sequence[TrackObservation],
     *,
     margin: float = AMBIGUITY_SCORE_MARGIN,
+    obs_covs: Mapping[tuple[float, int], np.ndarray] | None = None,
 ) -> list[PlayerSlot]:
     """Try to bring ``lost`` slots back with the observations nobody took.
 
@@ -394,7 +415,14 @@ def reacquire_lost_slots(
                 obs.contact_m[0], obs.contact_m[1], pos_var=_REACQUIRE_RESET_INIT_VAR_M2
             )
         else:
-            state, _ = update(slot.state, obs.contact_m[0], obs.contact_m[1])
+            state, _ = update(
+                slot.state,
+                obs.contact_m[0],
+                obs.contact_m[1],
+                obs_cov=None
+                if obs_covs is None
+                else obs_covs.get((obs.t_s, obs.det_index)),
+            )
         confidence = obs.confidence * obs.contact_conf
         if doubtful:
             confidence *= AMBIGUITY_CONFIDENCE_FACTOR
@@ -531,13 +559,18 @@ def _fit_score(slot: PlayerSlot, obs: TrackObservation) -> float:
     return _SCORE_POSITION_WEIGHT * position + _SCORE_APPEARANCE_WEIGHT * appearance
 
 
-def _team_side(team: str, slots: Sequence[PlayerSlot]) -> int | None:
+def _team_side(
+    team: str, slots: Sequence[PlayerSlot], *, flipped: bool = False
+) -> int | None:
     """Which side of the net (the sign of y) this team is on, or None.
 
     The team's own live players decide first; when they all hug the net the
     opposing team's live players pin the side from the other direction; as a
     last resort the team's own lost slots — holding the last trusted
-    positions — still say where the team was.
+    positions — still say where the team was. ``flipped`` marks a closed
+    end switch: live evidence already speaks for the present and is left
+    alone, but the remembered halves predate the changeover, so that one
+    fallback is read from the other side.
     """
 
     def side_of(candidates: Sequence[PlayerSlot]) -> int | None:
@@ -554,7 +587,10 @@ def _team_side(team: str, slots: Sequence[PlayerSlot]) -> int | None:
     side = side_of([s for s in slots if s.team != team and s.track_state != STATE_LOST])
     if side is not None:
         return -side
-    return side_of([s for s in slots if s.team == team])
+    side = side_of([s for s in slots if s.team == team])
+    if side is not None and flipped:
+        return -side
+    return side
 
 
 def _continuous_reacquire_score(
@@ -574,7 +610,14 @@ def _continuous_reacquire_score(
     """
     if obs.contact_m is None:
         return 0.0
-    side = _team_side(slot.team, slots)
+    # Live players always speak for the present, so a closed end switch
+    # cannot stale them; only the last-trusted fallback remembers the
+    # pre-changeover halves, and an odd parity flips that one piece of
+    # evidence. The guard itself never disappears - after a switch the
+    # far half is still not this player's return, it is simply the other
+    # far half (sample2-wide acceptance: dropping the guard let a lost
+    # player take an opponent's box across the net).
+    side = _team_side(slot.team, slots, flipped=slot.end_switch_parity % 2 == 1)
     if side is not None and side * obs.contact_m[1] < -1.0:
         return 0.0
     d_self = math.hypot(
@@ -597,11 +640,16 @@ def _continuous_reacquire_score(
     base = _fit_score(slot, obs)
     if base > 0.0:
         return base
+    depth_margin = (
+        _FULL_LONG_LOSS_Y_MARGIN_M
+        if slot.time_since_update_s > _FULL_LOST_LONG_S
+        else 3.0
+    )
     if (
         side is not None
         and side * obs.contact_m[1] >= -0.5
         and abs(obs.contact_m[0]) <= HALF_WIDTH_M + _IN_PLAY_MARGIN_M
-        and abs(obs.contact_m[1]) <= HALF_LENGTH_M + 3.0
+        and abs(obs.contact_m[1]) <= HALF_LENGTH_M + depth_margin
     ):
         pos_s = 1.0 - min(d_self / 25.0, 0.9)
         if slot.last_observation is None:
@@ -625,9 +673,11 @@ def _full_reacquire_score(slot: PlayerSlot, obs: TrackObservation) -> float:
     """
     if obs.contact_m is None:
         return 0.0
+    long_loss = slot.time_since_update_s > _FULL_LOST_LONG_S
+    depth_margin = _FULL_LONG_LOSS_Y_MARGIN_M if long_loss else 6.0
     if (
         abs(obs.contact_m[0]) > HALF_WIDTH_M + _IN_PLAY_MARGIN_M
-        or abs(obs.contact_m[1]) > HALF_LENGTH_M + 6.0
+        or abs(obs.contact_m[1]) > HALF_LENGTH_M + depth_margin
     ):
         return 0.0
 
