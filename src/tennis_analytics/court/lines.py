@@ -277,6 +277,13 @@ def cluster_collinear(
         normal, canonical_offset = _canonical(
             group.normal_sum, group.offset_sum / group.weight
         )
+        # _canonical may have flipped the normal; the running sums must flip
+        # with it or the next segment cancels them and the norm guard trips.
+        # A zero normal_sum gives a zero dot product and is left to the
+        # explicit ValueError inside _canonical.
+        if float(normal @ group.normal_sum) < 0.0:
+            group.normal_sum = -group.normal_sum
+            group.offset_sum = -group.offset_sum
         group.normal = normal
         group.offset = canonical_offset
     return [InfiniteLine(group.normal, group.offset, group.weight) for group in groups]
