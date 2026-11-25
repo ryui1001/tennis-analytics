@@ -16,9 +16,13 @@ over a whole video at 1 Hz, and answering them from the right evidence:
 * a **court absence** of ``max_absent_gap_s`` or more separates segments; a
   shorter flicker — a player walking in front, a momentary blur — is bridged.
 
-The scan decodes sequentially through :func:`iter_frames_window`: one pass for
-the cut signatures, one pass per chunk for the initializer windows. No random
-seeking.
+The scan decodes the video once, sequentially, through
+:func:`iter_frames_window`: each 1 Hz frame feeds the cut signature and the
+chunk's initializer window at the same time. Once a chunk holds a valid lock
+— a ``(rig, pose)`` from ``initializer.propose`` — later frames are confirmed
+through :func:`measure_corridor_profiles` in milliseconds instead of paying
+for another propose; only a failed check (court lost or panned far away) or a
+chunk without a lock runs the initializer again. No random seeking.
 
 Once a segment is known, :func:`refine_segment_rig` ties up to ``M`` anchor
 frames to *one* physical rig: the shared variables are the camera position
@@ -69,6 +73,12 @@ CUT_HIST_CORREL_MAX = 0.5
 CUT_EDGE_DIFF_MIN = 0.5
 SIGNATURE_WIDTH_PX = 160
 HIST_BINS = (8, 8)
+
+# Active-lock fast path. Confirming one frame against the chunk's current
+# (rig, pose) through the corridor costs milliseconds, so a locked chunk
+# re-runs the seconds-costing initializer only when that check fails.
+LOCK_CHECK_HALF_WINDOW_PX = 24
+LOCK_CHECK_MIN_MEAN_SUPPORT = 0.40
 
 # Bundle adjustment.
 MAX_ANCHORS = 16
@@ -259,24 +269,48 @@ def _record_window(
     initializer: CourtInitializer,
     window: Sequence[tuple[float, np.ndarray]],
     visible: dict[float, tuple[float, tuple[SegmentRig, FrameCameraPose]]],
-) -> None:
+) -> tuple[float, tuple[SegmentRig, FrameCameraPose]] | None:
     """Let one sliding window vote for the frames it shows a court on.
 
     A window that yields proposals credits every frame in it; a frame already
-    claimed keeps whichever proposal scored higher.
+    claimed keeps whichever proposal scored higher. The credited proposal is
+    returned as ``(score, rig_init)`` so the caller can hold it as the
+    chunk's active lock; ``None`` when the window proposed nothing.
     """
     if not window:
-        return
+        return None
     proposals = initializer.propose(list(window))
     if not proposals:
-        return
+        return None
     best = max(proposals, key=lambda p: p.score)
     if best.rig_init is None:
-        return
+        return None
     for t, _ in window:
         previous = visible.get(t)
         if previous is None or best.score > previous[0]:
             visible[t] = (float(best.score), best.rig_init)
+    return float(best.score), best.rig_init
+
+
+def _corridor_lock_holds(
+    frame: np.ndarray,
+    rig_init: tuple[SegmentRig, FrameCameraPose],
+) -> bool:
+    """True when the locked rig still explains where the lines are.
+
+    A wide corridor tolerates a small tripod drift or a slow pan; a frame
+    whose mean corridor support falls under ``LOCK_CHECK_MIN_MEAN_SUPPORT``
+    has either lost the court or moved too far for the lock to still be
+    trusted, and the chunk has to ask the initializer again.
+    """
+    rig, pose = rig_init
+    measurements = measure_corridor_profiles(
+        _to_gray(frame), rig, pose, half_window_px=LOCK_CHECK_HALF_WINDOW_PX
+    )
+    if not measurements:
+        return False
+    mean_support = float(np.mean([meas.support for meas in measurements]))
+    return mean_support >= LOCK_CHECK_MIN_MEAN_SUPPORT
 
 
 def discover_rig_segments(
@@ -292,48 +326,67 @@ def discover_rig_segments(
 ) -> list[RigSegment]:
     """Scan a video at 1 Hz and return its court-visible rig segments.
 
-    The video is decoded sequentially twice: once to read the cut signatures
-    (only the tiny signatures are kept), then once per cut-free chunk to run
-    ``initializer.propose`` over sliding windows of ``window_samples`` frames,
-    advancing ``stride_samples`` frames at a time. A window that yields
-    proposals marks its whole span court-visible; visible spans separated by
-    ``max_absent_gap_s`` or more become separate segments, shorter gaps are
-    bridged. Camera motion never splits a segment — only cuts and court
-    absence do.
+    The video is decoded once, sequentially. Each sampled frame updates the
+    cut signature — a cut closes the current chunk — and joins the chunk's
+    sliding window of ``window_samples`` frames, advanced ``stride_samples``
+    frames at a time; a window that yields proposals marks its whole span
+    court-visible. Once a window hands back a valid ``(rig, pose)``, that
+    becomes the chunk's active lock: every later frame is confirmed through
+    :func:`measure_corridor_profiles` instead of ``initializer.propose``,
+    and only a frame the corridor can no longer explain (court lost or
+    panned far away) sends the window back to the initializer. Visible spans
+    separated by ``max_absent_gap_s`` or more become separate segments,
+    shorter gaps are bridged. Camera motion never splits a segment — only
+    cuts and court absence do.
     """
     info = probe(video)
-    times: list[float] = []
-    signatures: list[tuple[np.ndarray, np.ndarray]] = []
-    for t, frame in iter_frames_window(
-        video, start_s=0.0, stop_s=info.duration_s, step_s=coarse_step_s
-    ):
-        times.append(float(t))
-        signatures.append(_signature(frame))
-    chunks = _chunks_from_signatures(
-        times, signatures, hist_corr_max=hist_corr_max, edge_diff_min=edge_diff_min
-    )
-
     segments: list[RigSegment] = []
-    for chunk_start, chunk_end in chunks:
-        visible: dict[float, tuple[float, tuple[SegmentRig, FrameCameraPose]]] = {}
-        window: deque[tuple[float, np.ndarray]] = deque()
+    visible: dict[float, tuple[float, tuple[SegmentRig, FrameCameraPose]]] = {}
+    window: deque[tuple[float, np.ndarray]] = deque()
+    lock: tuple[float, tuple[SegmentRig, FrameCameraPose]] | None = None
+    previous_signature: tuple[np.ndarray, np.ndarray] | None = None
 
-        for t, frame in iter_frames_window(
-            video, start_s=chunk_start, stop_s=chunk_end, step_s=coarse_step_s
-        ):
-            window.append((float(t), frame))
-            if len(window) >= window_samples:
-                _record_window(initializer, window, visible)
-                for _ in range(stride_samples):
-                    if window:
-                        window.popleft()
+    def close_chunk() -> None:
+        nonlocal visible, lock
         _record_window(initializer, window, visible)
-
         segments.extend(
             _segments_from_visibility(
                 visible, first_id=len(segments), max_absent_gap_s=max_absent_gap_s
             )
         )
+        visible = {}
+        window.clear()
+        lock = None
+
+    for t, frame in iter_frames_window(
+        video, start_s=0.0, stop_s=info.duration_s, step_s=coarse_step_s
+    ):
+        signature = _signature(frame)
+        if previous_signature is not None and _cut_between(
+            previous_signature,
+            signature,
+            hist_corr_max=hist_corr_max,
+            edge_diff_min=edge_diff_min,
+        ):
+            close_chunk()
+        previous_signature = signature
+
+        if lock is not None and _corridor_lock_holds(frame, lock[1]):
+            previous = visible.get(float(t))
+            if previous is None or lock[0] > previous[0]:
+                visible[float(t)] = (lock[0], lock[1])
+            window.clear()
+            continue
+
+        window.append((float(t), frame))
+        if len(window) >= window_samples:
+            credited = _record_window(initializer, window, visible)
+            if credited is not None:
+                lock = credited
+            for _ in range(stride_samples):
+                if window:
+                    window.popleft()
+    close_chunk()
     return segments
 
 

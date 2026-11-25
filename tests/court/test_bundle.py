@@ -331,6 +331,105 @@ def test_discover_returns_nothing_for_a_courtless_video(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# discover_rig_segments: the active-lock fast path
+#
+# ``initializer.propose`` costs seconds on the real initializer, so once a
+# chunk holds a valid lock the 1 Hz frames must be confirmed through the
+# corridor instead. These scenes are rendered from a known rig so the lock
+# really does explain the lines, unlike the stub-scene tests above.
+# ---------------------------------------------------------------------------
+
+FAST_SHAPE = (360, 640)
+FAST_CAM = (0.0, -30.0, 14.0)
+FAST_FOCAL = 560.0
+
+
+def _fast_lock_rig() -> SegmentRig:
+    return SegmentRig(
+        segment_id=0,
+        start_s=0.0,
+        end_s=1.0,
+        camera_pos_m=FAST_CAM,
+        base_focal_px=FAST_FOCAL,
+        image_shape=FAST_SHAPE,
+    )
+
+
+def _fast_lock_pose() -> FrameCameraPose:
+    rotvec = _look_at_rotvec(FAST_CAM, (0.0, 0.0, 0.0))
+    return FrameCameraPose(
+        t_s=0.0, segment_id=0, rotvec_rad=tuple(float(v) for v in rotvec)
+    )
+
+
+class _TrueRigInitializer:
+    """A ``CourtInitializer`` handing back the exact rig the frames came from.
+
+    A frame with any bright tape gets the true ``(rig, pose)``; a blank frame
+    gets no proposal. So the corridor check — not the stub — decides whether
+    a locked frame still shows the court.
+    """
+
+    def __init__(self, rig: SegmentRig, pose: FrameCameraPose) -> None:
+        self.calls = 0
+        self._rig = rig
+        self._pose = pose
+
+    def propose(self, sampled_frames):
+        self.calls += 1
+        centre_t, centre_frame = sampled_frames[len(sampled_frames) // 2]
+        if not (centre_frame > 200).any():
+            return []
+        return [
+            FrameProposal(
+                t_s=centre_t,
+                H=np.eye(3),
+                k1=0.0,
+                score=0.5,
+                rig_init=(self._rig, self._pose),
+            )
+        ]
+
+
+def test_discover_reuses_an_active_lock_instead_of_re_proposing(tmp_path):
+    """Once a chunk locks, later 1 Hz frames are confirmed by the corridor."""
+    rig = _fast_lock_rig()
+    pose = _fast_lock_pose()
+    court = cv2.cvtColor(_render_gray(rig, pose), cv2.COLOR_GRAY2BGR)
+    _write_video(tmp_path / "v.mp4", [court] * 10, fps=1.0)
+
+    initializer = _TrueRigInitializer(rig, pose)
+    segments = discover_rig_segments(tmp_path / "v.mp4", initializer)
+
+    assert len(segments) == 1
+    assert segments[0].start_s == pytest.approx(0.0, abs=0.5)
+    assert segments[0].end_s >= 8.0
+    assert segments[0].rig_init is not None
+    assert segments[0].rig_init[0].base_focal_px == pytest.approx(FAST_FOCAL)
+    # One window to acquire the lock; every later frame passes the corridor
+    # check, so propose must not run again.
+    assert initializer.calls == 1
+
+
+def test_discover_re_proposes_after_the_locked_court_is_lost(tmp_path):
+    """A lost lock falls back to propose — but far below once per window."""
+    rig = _fast_lock_rig()
+    pose = _fast_lock_pose()
+    court = cv2.cvtColor(_render_gray(rig, pose), cv2.COLOR_GRAY2BGR)
+    blank = cv2.cvtColor(np.full(FAST_SHAPE, 120, np.uint8), cv2.COLOR_GRAY2BGR)
+    _write_video(tmp_path / "v.mp4", [court] * 8 + [blank] * 6, fps=1.0)
+
+    initializer = _TrueRigInitializer(rig, pose)
+    segments = discover_rig_segments(tmp_path / "v.mp4", initializer)
+
+    assert len(segments) == 1
+    assert segments[0].end_s == pytest.approx(7.0, abs=1.0)
+    # The locked stretch costs one propose; the blank run must re-propose,
+    # but nowhere near the 13 windows the stride alone would demand.
+    assert 2 <= initializer.calls < 10
+
+
+# ---------------------------------------------------------------------------
 # bundle adjustment
 # ---------------------------------------------------------------------------
 
