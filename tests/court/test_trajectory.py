@@ -600,3 +600,85 @@ def test_streaming_closed_loop_survives_odometry_drift(monkeypatch):
     medians = [float(_corner_errors(pose_true, pose).mean()) for pose in streamed]
     corner_median = float(np.median(medians))
     assert corner_median < 2.0, f"corner median error {corner_median:.2f} px"
+
+
+# ---------------------------------------------------------------------------
+# _closed_loop_nudge: the Gauss-Newton step lives in rotvec space
+# ---------------------------------------------------------------------------
+
+
+def _frozen_corridor_observation(rig, pose_true) -> dict[str, np.ndarray]:
+    """One frame's frozen corridor targets, as ``_freeze_observations`` would
+    hand them to the nudge: marking sample points, their pixels at
+    ``pose_true`` and the image-plane normals."""
+    points, targets, normals = [], [], []
+    for marking in court_markings_3d():
+        p0 = np.asarray(marking.p0, dtype=float)
+        p1 = np.asarray(marking.p1, dtype=float)
+        ends, _ = project_points_3d(np.array([p0, p1]), rig, pose_true)
+        if not np.isfinite(ends).all():
+            continue
+        direction = ends[1] - ends[0]
+        length = float(np.linalg.norm(direction))
+        if length < 1.0:
+            continue
+        normal = np.array([-direction[1], direction[0]]) / length
+        for s in np.linspace(0.1, 0.9, 6):
+            pixel, _ = project_points_3d(p0 + s * (p1 - p0), rig, pose_true)
+            if not np.isfinite(pixel[0]).all():
+                continue
+            u, v = float(pixel[0][0]), float(pixel[0][1])
+            if not (0.0 <= u < rig.image_shape[1] and 0.0 <= v < rig.image_shape[0]):
+                continue
+            points.append(p0 + s * (p1 - p0))
+            targets.append([u, v])
+            normals.append(normal)
+    return {
+        "points": np.array(points),
+        "targets": np.array(targets),
+        "normals": np.array(normals),
+        "weights": np.ones(len(points)),
+    }
+
+
+def test_closed_loop_nudge_reduces_residual_at_real_camera_rotvec_norm():
+    """A fence camera looking down at the court sits at ||theta|| ~ 1.9 rad,
+    so the nudge's Gauss-Newton step must be added to the Rodrigues vector —
+    the same ``x = x + delta`` the banded solve applies — not left-multiplied
+    as ``rodrigues_to_matrix(step) @ R_curr``. At that norm the left twist
+    rotates a yaw/roll correction about twenty degrees away from the step
+    direction, so the residual barely drops (and can grow) instead of being
+    driven to zero in one step."""
+    from tennis_analytics.court import trajectory
+    from tennis_analytics.court.rig import matrix_to_rodrigues, rodrigues_to_matrix
+
+    rig = _rig()
+    pose_true = _pose(_look_at_rotvec(CAM_POS_M, TARGET_M), t_s=0.0)
+    assert np.linalg.norm(pose_true.rotvec_rad) > 1.8, "test camera must sit at a real rotvec norm"
+    observation = _frozen_corridor_observation(rig, pose_true)
+    assert len(observation["points"]) > 30, "corridor observation too thin to constrain the pose"
+    R_true = rodrigues_to_matrix(pose_true.rotvec_rad)
+
+    def rms_residual(R: np.ndarray) -> float:
+        raw, _ = trajectory._frame_residual_jacobian(
+            rig, observation, matrix_to_rodrigues(R), 0.0, rig.segment_id, False
+        )
+        return float(np.sqrt(np.mean(raw**2)))
+
+    for name, drift in [
+        ("pitch", [0.008, 0.0, 0.0]),
+        ("roll", [0.0, 0.008, 0.0]),
+        ("yaw", [0.0, 0.0, 0.008]),
+    ]:
+        R_curr = rodrigues_to_matrix(drift) @ R_true
+        before = rms_residual(R_curr)
+        assert before > 0.5, f"{name}: the drift did not move the lines ({before:.2f} px)"
+
+        R_nudged = trajectory._closed_loop_nudge(
+            rig, observation, R_curr, 0.0, trajectory.HUBER_F_SCALE
+        )
+        after = rms_residual(R_nudged)
+        assert after < 0.1 * before, (
+            f"{name}: nudge left residual {before:.2f} -> {after:.2f} px at "
+            f"||theta||={float(np.linalg.norm(matrix_to_rodrigues(R_curr))):.2f} rad"
+        )

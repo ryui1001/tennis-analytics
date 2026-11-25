@@ -889,7 +889,7 @@ def _closed_loop_nudge(
     step = np.linalg.solve(A, -(J3.T @ (w * raw)))
     if float(np.linalg.norm(step)) >= MAX_STEP_RAD:
         return R_curr
-    return rodrigues_to_matrix(step) @ R_curr
+    return rodrigues_to_matrix(theta + step)
 
 
 def track_segment_rotations_streaming(
