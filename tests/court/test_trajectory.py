@@ -38,7 +38,10 @@ from tennis_analytics.court.rig import (
     pixel_to_plane_m,
     project_points_3d,
 )
-from tennis_analytics.court.trajectory import track_segment_rotations
+from tennis_analytics.court.trajectory import (
+    track_segment_rotations,
+    track_segment_rotations_streaming,
+)
 
 # ---------------------------------------------------------------------------
 # synthetic scene (same analytic renderer as test_ridge / test_bundle)
@@ -367,3 +370,71 @@ def test_every_pose_carries_a_marginal_covariance():
         assert np.median(coasting_traces) > np.median(locked_traces), (
             "coasting covariance must exceed locked covariance"
         )
+
+
+# ---------------------------------------------------------------------------
+# one-pass streaming variant (S1 v2, Task 7)
+# ---------------------------------------------------------------------------
+
+
+def test_streaming_matches_the_batch_tracker():
+    """The stream sees the same frames, so it must answer the same poses."""
+    rng = np.random.default_rng(5)
+    rig = _rig()
+    pose_true = _pose(_look_at_rotvec(CAM_POS_M, TARGET_M), t_s=0.0)
+    clean = _render(rig, pose_true)
+    n_frames = 50
+    times = [i / FPS for i in range(n_frames)]
+    frames = [_noisy(clean, rng, 4.0) for _ in times]
+    anchors = [_pose(pose_true.rotvec_rad, t_s=0.0), _pose(pose_true.rotvec_rad, t_s=times[-1])]
+
+    batch = track_segment_rotations(list(zip(times, frames, strict=True)), rig, anchors)
+    streamed = track_segment_rotations_streaming(
+        ((t, frame, []) for t, frame in zip(times, frames, strict=True)), rig, anchors
+    )
+
+    assert len(streamed) == len(batch)
+    assert [pose.t_s for pose in streamed] == pytest.approx(times)
+    for streamed_pose, batch_pose in zip(streamed, batch, strict=True):
+        assert _rotation_step_deg(streamed_pose, batch_pose) < 0.05
+    assert all(pose.state == POSE_LOCKED for pose in streamed)
+    assert all(pose.rot_cov is not None for pose in streamed)
+
+
+def test_streaming_exclude_bboxes_hides_a_player_from_the_corridors():
+    """A white player blob riding a line must not move the pose once excluded."""
+    rng = np.random.default_rng(11)
+    rig = _rig()
+    pose_true = _pose(_look_at_rotvec(CAM_POS_M, TARGET_M), t_s=0.0)
+    clean = _render(rig, pose_true)
+
+    # A bright band straddling the far baseline, wide enough and close enough
+    # to the line that its edge out-shines the real ridge for the corridor
+    # searching there.
+    pixel, _ = project_points_3d(np.array([FAR_BASELINE_M]), rig, pose_true)
+    u, v = round(float(pixel[0][0])), round(float(pixel[0][1]))
+    blob = np.zeros(SHAPE, dtype=bool)
+    blob[v - 10 : v + 18, u - 60 : u + 61] = True
+
+    n_frames = 50
+    times = [i / FPS for i in range(n_frames)]
+    blobbed = [_noisy(np.where(blob, 250, clean), rng, 4.0) for _ in times]
+    anchors = [_pose(pose_true.rotvec_rad, t_s=0.0), _pose(pose_true.rotvec_rad, t_s=times[-1])]
+    bbox = (float(u - 60), float(v - 10), float(u + 60), float(v + 17))
+
+    def median_corner_error(poses) -> float:
+        return float(np.median([_corner_errors(pose_true, pose).mean() for pose in poses]))
+
+    excluded = track_segment_rotations_streaming(
+        ((t, frame, [bbox]) for t, frame in zip(times, blobbed, strict=True)), rig, anchors
+    )
+    unexcluded = track_segment_rotations_streaming(
+        ((t, frame, []) for t, frame in zip(times, blobbed, strict=True)), rig, anchors
+    )
+
+    error_excluded = median_corner_error(excluded)
+    error_unexcluded = median_corner_error(unexcluded)
+    assert error_excluded < 1.0, f"excluded blob still moved the pose {error_excluded:.2f} px"
+    assert error_excluded * 3.0 < error_unexcluded, (
+        f"exclusion did not help: {error_excluded:.2f} vs {error_unexcluded:.2f} px"
+    )

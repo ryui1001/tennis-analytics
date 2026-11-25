@@ -34,7 +34,7 @@ below the absent support floor.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import replace
 
 import cv2
@@ -699,7 +699,7 @@ def track_segment_rotations(
         np.clip(delta[:, :3], -MAX_STEP_RAD, MAX_STEP_RAD, out=delta[:, :3])
         x = x + delta
 
-    # Final pass: per-frame quality, the marginal covariance, and the labels.
+    # Final pass: re-measure the converged trajectory once more, then label.
     poses = [
         FrameCameraPose(
             t_s=times[t],
@@ -713,24 +713,39 @@ def track_segment_rotations(
         grays, rig, poses, batch_frames, half_window_px, samples_per_line
     )
     observations = _freeze_observations(measurements, n, n_markings, samples_per_line)
-    diag, off1, off2, _ = _assemble(
+    supports, line_counts, median_errors, rms_errors = _quality_stats(
+        measurements, n, n_markings
+    )
+    return _finalise(
         x,
         times,
-        observations,
+        dt,
         rig,
         odom_dR,
         odom_conf,
-        dt,
+        observations,
+        supports,
+        line_counts,
+        median_errors,
+        rms_errors,
         allow_zoom=allow_zoom,
-        sigma_odom=sigma_odom_rad_sqrt_s,
-        sigma_accel=sigma_accel_rad_sqrt_s3,
+        sigma_odom_rad_sqrt_s=sigma_odom_rad_sqrt_s,
+        sigma_accel_rad_sqrt_s3=sigma_accel_rad_sqrt_s3,
         huber_f_scale=huber_f_scale,
+        lock_support=lock_support,
+        lock_median_error_px=lock_median_error_px,
+        absent_support=absent_support,
+        absent_min_s=absent_min_s,
     )
-    cov = _marginal_covariance(diag, off1, off2, d)
 
-    supports = [0.0] * n
-    line_counts = [0] * n
-    offsets: list[list[float]] = [[] for _ in range(n)]
+
+def _quality_stats(
+    measurements: Sequence, n_frames: int, n_markings: int
+) -> tuple[list[float], list[int], list[float], list[float]]:
+    """Per-frame support, inlier line count, and median / RMS corridor offsets."""
+    supports = [0.0] * n_frames
+    line_counts = [0] * n_frames
+    offsets: list[list[float]] = [[] for _ in range(n_frames)]
     for meas in measurements:
         # A flat corridor still returns a finite delta from float noise in the
         # zero-sum matched filter, but at a peak weight of ~1e-6; only
@@ -747,6 +762,48 @@ def track_segment_rotations(
     rms_errors = [
         float(np.sqrt(np.mean(np.square(values)))) if values else 0.0 for values in offsets
     ]
+    return supports, line_counts, median_errors, rms_errors
+
+
+def _finalise(
+    x: np.ndarray,
+    times: Sequence[float],
+    dt: float,
+    rig: SegmentRig,
+    odom_dR: Sequence[np.ndarray],
+    odom_conf: Sequence[float],
+    observations: Sequence[dict[str, np.ndarray]],
+    supports: Sequence[float],
+    line_counts: Sequence[int],
+    median_errors: Sequence[float],
+    rms_errors: Sequence[float],
+    *,
+    allow_zoom: bool,
+    sigma_odom_rad_sqrt_s: float,
+    sigma_accel_rad_sqrt_s3: float,
+    huber_f_scale: float,
+    lock_support: float,
+    lock_median_error_px: float,
+    absent_support: float,
+    absent_min_s: float,
+) -> list[FrameCameraPose]:
+    """One last banded assembly of the converged state for covariance + labels."""
+    n = len(times)
+    d = 4 if allow_zoom else 3
+    diag, off1, off2, _ = _assemble(
+        x,
+        times,
+        observations,
+        rig,
+        odom_dR,
+        odom_conf,
+        dt,
+        allow_zoom=allow_zoom,
+        sigma_odom=sigma_odom_rad_sqrt_s,
+        sigma_accel=sigma_accel_rad_sqrt_s3,
+        huber_f_scale=huber_f_scale,
+    )
+    cov = _marginal_covariance(diag, off1, off2, d)
     states = _label_states(
         times,
         supports,
@@ -756,7 +813,6 @@ def track_segment_rotations(
         absent_support=absent_support,
         absent_min_s=absent_min_s,
     )
-
     return [
         FrameCameraPose(
             t_s=times[t],
@@ -771,3 +827,162 @@ def track_segment_rotations(
         )
         for t in range(n)
     ]
+
+
+def track_segment_rotations_streaming(
+    frames: Iterable[tuple[float, np.ndarray, Sequence[tuple[float, float, float, float]]]],
+    rig: SegmentRig,
+    anchor_poses: Sequence[FrameCameraPose],
+    *,
+    allow_zoom: bool = False,
+    half_window_px: int = 16,
+    samples_per_line: int = 24,
+    gn_iterations: int = GN_ITERATIONS,
+    sigma_odom_rad_sqrt_s: float = SIGMA_ODOM_RAD_SQRT_S,
+    sigma_accel_rad_sqrt_s3: float = SIGMA_ACCEL_RAD_SQRT_S3,
+    huber_f_scale: float = HUBER_F_SCALE,
+    lock_support: float = LOCK_SUPPORT,
+    lock_median_error_px: float = LOCK_MEDIAN_ERROR_PX,
+    absent_support: float = ABSENT_SUPPORT,
+    absent_min_s: float = ABSENT_MIN_S,
+) -> list[FrameCameraPose]:
+    """Track one segment from a single streaming pass over its frames.
+
+    ``frames`` yields ``(t_s, gray or BGR, exclude_bboxes)`` triples in time
+    order and is consumed lazily: each frame is measured the moment it arrives
+    and then dropped, so a long segment costs one decode and a flat amount of
+    memory — the batch :func:`track_segment_rotations` keeps every grey frame
+    to re-measure it under the Gauss-Newton iterations, which a live detection
+    pass cannot afford. ``exclude_bboxes`` are the player boxes detected on
+    that frame; they reach :func:`measure_corridor_profiles` unchanged, which
+    is what stops a white kit or a shadow riding a line from posing as it.
+
+    The corridor of each frame is measured against the pose the odometry chain
+    predicts from the latest anchor at or before that time, and every reading
+    is frozen into a fixed observed point on the spot. Once the stream ends,
+    the anchors are integrated through the full chain for the initial
+    trajectory and the banded solve refines it against the frozen targets —
+    the same block-tridiagonal system the batch tracker solves, only fed from
+    the stream instead of a second look at the frames.
+
+    A segment with no anchor pose cannot be tracked and raises; an empty
+    stream returns an empty list.
+    """
+    if not anchor_poses:
+        raise ValueError(
+            "track_segment_rotations_streaming needs at least one anchor pose"
+        )
+    n_markings = len(court_markings_3d(include_net=True))
+    zero_pose = FrameCameraPose(t_s=0.0, segment_id=rig.segment_id, rotvec_rad=(0.0, 0.0, 0.0))
+    anchor_times = [float(pose.t_s) for pose in anchor_poses]
+    anchor_rots = [rodrigues_to_matrix(pose.rotvec_rad) for pose in anchor_poses]
+
+    times: list[float] = []
+    odom_dR: list[np.ndarray] = []
+    odom_conf: list[float] = []
+    measurements: list = []
+    chain = np.eye(3)
+    chain_at_anchor: list[np.ndarray | None] = [None] * len(anchor_poses)
+    previous_gray: np.ndarray | None = None
+
+    for t, frame, exclude_bboxes in frames:
+        gray = _as_gray(frame)
+        if previous_gray is not None:
+            dR, conf = _estimate_interframe_rotation(
+                previous_gray, gray, rig, zero_pose, zero_pose
+            )
+            odom_dR.append(dR)
+            odom_conf.append(conf)
+            chain = dR @ chain
+        previous_gray = gray
+
+        # Predict from the latest anchor at or before this time; frames before
+        # the first anchor assume the stream starts in its pose. The banded
+        # solve below re-integrates the anchors exactly, so a wrong assumption
+        # here only costs the corridor search a wider window.
+        k = 0
+        for j, anchor_t in enumerate(anchor_times):
+            if t + 1e-9 >= anchor_t:
+                k = j
+        if chain_at_anchor[k] is None:
+            chain_at_anchor[k] = chain.copy()
+        predicted = chain @ chain_at_anchor[k].T @ anchor_rots[k]
+        pose = FrameCameraPose(
+            t_s=float(t),
+            segment_id=rig.segment_id,
+            rotvec_rad=tuple(float(value) for value in matrix_to_rodrigues(predicted)),
+        )
+        batch = measure_corridor_profiles(
+            gray,
+            rig,
+            pose,
+            exclude_bboxes_per_frame=[list(exclude_bboxes)],
+            half_window_px=half_window_px,
+            samples_per_line=samples_per_line,
+        )
+        index = len(times)
+        for meas in batch:
+            measurements.append(replace(meas, frame_index=index))
+        times.append(float(t))
+
+    n = len(times)
+    if n == 0:
+        return []
+    if n > 1:
+        dt = float(np.median(np.diff(times)))
+        if dt <= 0.0:
+            raise ValueError("frame times must increase")
+    else:
+        dt = 1.0
+    d = 4 if allow_zoom else 3
+
+    anchor_index = _anchor_indices(times, anchor_poses)
+    rotations = _initial_rotations(times, odom_dR, anchor_poses, anchor_index)
+    x = np.zeros((n, d))
+    x[:, :3] = np.array([matrix_to_rodrigues(R) for R in rotations])
+
+    observations = _freeze_observations(measurements, n, n_markings, samples_per_line)
+    for _ in range(max(1, gn_iterations)):
+        diag, off1, off2, grad = _assemble(
+            x,
+            times,
+            observations,
+            rig,
+            odom_dR,
+            odom_conf,
+            dt,
+            allow_zoom=allow_zoom,
+            sigma_odom=sigma_odom_rad_sqrt_s,
+            sigma_accel=sigma_accel_rad_sqrt_s3,
+            huber_f_scale=huber_f_scale,
+        )
+        delta = solveh_banded(_to_banded_upper(diag, off1, off2, d), -grad.reshape(-1)).reshape(
+            n, d
+        )
+        np.clip(delta[:, :3], -MAX_STEP_RAD, MAX_STEP_RAD, out=delta[:, :3])
+        x = x + delta
+
+    supports, line_counts, median_errors, rms_errors = _quality_stats(
+        measurements, n, n_markings
+    )
+    return _finalise(
+        x,
+        times,
+        dt,
+        rig,
+        odom_dR,
+        odom_conf,
+        observations,
+        supports,
+        line_counts,
+        median_errors,
+        rms_errors,
+        allow_zoom=allow_zoom,
+        sigma_odom_rad_sqrt_s=sigma_odom_rad_sqrt_s,
+        sigma_accel_rad_sqrt_s3=sigma_accel_rad_sqrt_s3,
+        huber_f_scale=huber_f_scale,
+        lock_support=lock_support,
+        lock_median_error_px=lock_median_error_px,
+        absent_support=absent_support,
+        absent_min_s=absent_min_s,
+    )
