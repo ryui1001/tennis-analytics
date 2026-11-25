@@ -1,0 +1,372 @@
+"""Tests for the pluggable first-lock court initializers (S1 v2, Task 3).
+
+The mandated scenarios from the plan are covered here:
+
+* a synthetic frame with two extra sidelines of a neighbouring court drawn
+  beside the main one, a frame seen from a camera turned ~18 deg off the
+  court axis, and an ultra-low ``Cz = 1.25 m`` frame (``sample4-low``-like,
+  with the net's white tape in view): ``GeometricCourtInitializerV2`` must
+  lock the initial 3D rig on all three with a corner error below 3.0 px;
+* a negative frame holding nothing but the horizontal stripes of bleacher
+  rows must yield zero proposals — the physical decomposition gate and the
+  corridor support leave no candidate standing;
+* a synthetic frame painted with only the four outer lines must still be
+  solved through the fallback candidate path (``fit_court`` alone rejects
+  such a frame because its interior-line evidence gate has nothing to
+  confirm).
+
+Frames are rendered analytically from a known ``(rig, pose)`` exactly like
+``test_ridge.py`` does, so the ground-truth corner pixels are the projected
+court corners themselves.
+"""
+
+import cv2
+import numpy as np
+import pytest
+
+from tennis_analytics.court import initializers
+from tennis_analytics.court.geometry import (
+    COURT_CORNERS_M,
+    HALF_LENGTH_M,
+    court_markings_3d,
+)
+from tennis_analytics.court.homography import court_to_image
+from tennis_analytics.court.initializers import (
+    CourtInitializer,
+    FrameProposal,
+    GeometricCourtInitializerV2,
+    YoloKeypointCourtInitializer,
+    build_initializer,
+)
+from tennis_analytics.court.rig import (
+    FrameCameraPose,
+    SegmentRig,
+    pose_to_ground_homography,
+    project_points_3d,
+)
+
+IMAGE_SHAPE = (720, 1280)
+
+
+def _look_at_rotvec(cam_pos_m, target_m):
+    """Rodrigues vector of a world->camera rotation whose ``+z_c`` aims at the target.
+
+    ``cv2.Rodrigues`` is used on purpose: the fixtures must not be built with
+    the conversions the modules under test provide.
+    """
+    cam = np.asarray(cam_pos_m, dtype=float)
+    target = np.asarray(target_m, dtype=float)
+    z_axis = target - cam
+    z_axis /= np.linalg.norm(z_axis)
+    x_axis = np.array([1.0, 0.0, 0.0])
+    x_axis = x_axis - float(x_axis @ z_axis) * z_axis
+    x_axis /= np.linalg.norm(x_axis)
+    y_axis = np.cross(z_axis, x_axis)
+    R = np.vstack([x_axis, y_axis, z_axis])
+    assert np.isclose(np.linalg.det(R), 1.0)
+    return cv2.Rodrigues(R)[0].reshape(3)
+
+
+def _rig(camera_pos_m, focal_px: float) -> SegmentRig:
+    return SegmentRig(
+        segment_id=1,
+        start_s=0.0,
+        end_s=8.0,
+        camera_pos_m=tuple(float(v) for v in camera_pos_m),
+        base_focal_px=focal_px,
+        k1=0.0,
+        image_shape=IMAGE_SHAPE,
+    )
+
+
+def _pose(rotvec, t_s: float = 0.0) -> FrameCameraPose:
+    return FrameCameraPose(t_s=t_s, segment_id=1, rotvec_rad=tuple(float(v) for v in rotvec))
+
+
+# The three mandated viewpoints.
+STRAIGHT_CAM = ((0.0, -24.0, 6.0), (0.0, 1.0, 0.0), 1000.0)
+OBLIQUE_CAM = ((7.0, -22.5, 5.5), (0.0, -1.0, 0.0), 1000.0)  # ~18 deg yaw off the axis
+LOW_CAM = ((0.0, -20.0, 1.25), (0.0, -4.0, 0.2), 800.0)  # sample4-low-like
+
+
+def _setup(view):
+    camera, target, focal = view
+    rig = _rig(camera, focal)
+    pose = _pose(_look_at_rotvec(camera, target))
+    return rig, pose
+
+
+def _point_segment_distance(points: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    ab = b - a
+    denom = float(ab @ ab)
+    t = np.clip(((points - a) @ ab) / denom, 0.0, 1.0) if denom > 0.0 else np.zeros(len(points))
+    return np.linalg.norm(points - (a + t[:, np.newaxis] * ab), axis=1)
+
+
+def _apparent_width_px(rig, pose, p0: np.ndarray, p1: np.ndarray, width_m: float) -> float:
+    direction = p1 - p0
+    direction = direction / np.linalg.norm(direction)
+    if p0[2] > 0.0:
+        across = np.array([0.0, 0.0, 1.0])
+    else:
+        across = np.array([-direction[1], direction[0], 0.0])
+    mid = (p0 + p1) / 2.0
+    plus, _ = project_points_3d(mid + 0.5 * width_m * across, rig, pose)
+    minus, _ = project_points_3d(mid - 0.5 * width_m * across, rig, pose)
+    return float(np.clip(np.linalg.norm(plus[0] - minus[0]), 1.2, 14.0))
+
+
+def _render_frame(rig, pose, *, names=None, extras=()) -> np.ndarray:
+    """BGR grey-green court with the named markings drawn at their true place.
+
+    ``names=None`` draws every marking; ``extras`` adds further 3D segments
+    (the neighbouring court's sidelines) as plain 5 cm white lines.
+    """
+    height, width = IMAGE_SHAPE
+    grid_v, grid_u = np.mgrid[0:height, 0:width]
+    pixels = np.column_stack([grid_u.ravel(), grid_v.ravel()]).astype(float)
+    image = np.full(height * width, 120.0)
+    segments = []
+    for marking in court_markings_3d():
+        if names is not None and marking.name not in names:
+            continue
+        segments.append(
+            (np.asarray(marking.p0, float), np.asarray(marking.p1, float), marking.width_m)
+        )
+    for p0, p1 in extras:
+        segments.append((np.asarray(p0, float), np.asarray(p1, float), 0.05))
+    for p0, p1, width_m in segments:
+        ends, _ = project_points_3d(np.array([p0, p1]), rig, pose)
+        if not np.isfinite(ends).all():
+            continue
+        line_width = _apparent_width_px(rig, pose, p0, p1, width_m)
+        distance = _point_segment_distance(pixels, ends[0], ends[1])
+        ramp = np.clip(line_width / 2.0 + 0.5 - distance, 0.0, 1.0)
+        np.maximum(image, 120.0 + ramp * (235.0 - 120.0), out=image)
+    gray = image.reshape(height, width).astype(np.uint8)
+    return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+
+
+def _corner_error_px(proposal: FrameProposal, rig_true, pose_true) -> float:
+    """Max distance between true and proposed projections of the four corners."""
+    corners = np.array([[x, y, 0.0] for x, y in COURT_CORNERS_M])
+    truth, _ = project_points_3d(corners, rig_true, pose_true)
+    assert proposal.rig_init is not None
+    rig2, pose2 = proposal.rig_init
+    got, _ = project_points_3d(corners, rig2, pose2)
+    assert np.isfinite(got).all()
+    return float(np.max(np.linalg.norm(got - truth, axis=1)))
+
+
+def _best_proposal(frame: np.ndarray, t_s: float = 0.0) -> FrameProposal:
+    initializer = GeometricCourtInitializerV2()
+    proposals = initializer.propose([(t_s, frame)])
+    assert proposals, "the initializer found no proposal for a full synthetic court"
+    assert all(isinstance(p, FrameProposal) for p in proposals)
+    scores = [p.score for p in proposals]
+    assert scores == sorted(scores, reverse=True), "proposals must come back best first"
+    return proposals[0]
+
+
+# ---------------------------------------------------------------------------
+# common data structures
+# ---------------------------------------------------------------------------
+
+
+def test_frame_proposal_carries_homography_score_and_optional_rig() -> None:
+    proposal = FrameProposal(t_s=1.5, H=np.eye(3), k1=-0.05, score=0.75)
+    assert proposal.t_s == 1.5
+    assert proposal.k1 == -0.05
+    assert proposal.score == 0.75
+    assert proposal.rig_init is None
+    assert isinstance(CourtInitializer, type)
+
+
+def test_geometric_initializer_satisfies_the_protocol() -> None:
+    assert isinstance(GeometricCourtInitializerV2(), CourtInitializer)
+    assert isinstance(YoloKeypointCourtInitializer(), CourtInitializer)
+
+
+# ---------------------------------------------------------------------------
+# Step A: motion-compensated median
+# ---------------------------------------------------------------------------
+
+
+def test_build_clean_court_image_passes_a_single_frame_through() -> None:
+    frame = np.full((240, 320, 3), 90, dtype=np.uint8)
+    frame[100:110, 40:200] = 230
+    clean = initializers._build_clean_court_image([frame])
+    assert clean.shape == frame.shape
+    assert np.array_equal(clean, frame)
+
+
+def test_build_clean_court_image_removes_moving_players() -> None:
+    """Three frames with a white blob at different places: the median erases it."""
+    rig, pose = _setup(STRAIGHT_CAM)
+    base = _render_frame(rig, pose)
+    blobs = [(60, 600), (1050, 620), (40, 40)]
+    frames = []
+    for index, (u0, v0) in enumerate(blobs):
+        frame = base.copy()
+        cv2.rectangle(frame, (u0, v0), (u0 + 90, v0 + 90), (245, 245, 245), -1)
+        frames.append(frame)
+
+    clean = initializers._build_clean_court_image(frames)
+
+    assert clean.shape == base.shape
+    for u0, v0 in blobs:
+        interior = (slice(v0 + 15, v0 + 75), slice(u0 + 15, u0 + 75))
+        assert np.max(np.abs(clean[interior].astype(int) - base[interior].astype(int))) <= 8, (
+            f"blob at {(u0, v0)} survived the median"
+        )
+    # The court itself must still be there: the near baseline keeps white pixels.
+    assert clean[580:596, 400:900].max() >= 200
+
+
+# ---------------------------------------------------------------------------
+# mandated lock cases
+# ---------------------------------------------------------------------------
+
+
+def test_locks_main_court_when_a_neighbouring_court_shares_the_frame() -> None:
+    """The mandated adjacent-court case: two extra sidelines must not fool it."""
+    rig, pose = _setup(STRAIGHT_CAM)
+    extras = [
+        ((7.5, -HALF_LENGTH_M, 0.0), (7.5, HALF_LENGTH_M, 0.0)),
+        ((9.5, -HALF_LENGTH_M, 0.0), (9.5, HALF_LENGTH_M, 0.0)),
+    ]
+    frame = _render_frame(rig, pose, extras=extras)
+
+    proposal = _best_proposal(frame)
+
+    error = _corner_error_px(proposal, rig, pose)
+    assert error < 3.0, f"corner error {error:.2f} px with neighbouring sidelines"
+
+
+def test_locks_court_from_an_oblique_camera_turned_18_degrees() -> None:
+    """The mandated oblique case: ~18 deg yaw off the court axis."""
+    rig, pose = _setup(OBLIQUE_CAM)
+    yaw_deg = abs(np.degrees(np.arctan2(7.0, 21.5)))
+    assert 17.0 <= yaw_deg <= 19.0
+
+    frame = _render_frame(rig, pose)
+    proposal = _best_proposal(frame)
+
+    error = _corner_error_px(proposal, rig, pose)
+    assert error < 3.0, f"corner error {error:.2f} px at {yaw_deg:.1f} deg yaw"
+
+
+def test_locks_low_angle_court_with_the_net_band() -> None:
+    """The mandated ``sample4-low`` case: Cz = 1.25 m with the net tape in view."""
+    rig, pose = _setup(LOW_CAM)
+    assert rig.camera_pos_m[2] == pytest.approx(1.25)
+
+    frame = _render_frame(rig, pose)
+    proposal = _best_proposal(frame)
+
+    error = _corner_error_px(proposal, rig, pose)
+    assert error < 3.0, f"corner error {error:.2f} px at Cz = 1.25 m"
+
+
+def test_locks_court_with_only_the_four_outer_lines() -> None:
+    """The mandated fallback case: a bare outer rectangle must still be solved."""
+    rig, pose = _setup(STRAIGHT_CAM)
+    names = {"baseline_near", "baseline_far", "sideline_left", "sideline_right"}
+    frame = _render_frame(rig, pose, names=names)
+
+    proposal = _best_proposal(frame)
+
+    error = _corner_error_px(proposal, rig, pose)
+    assert error < 3.0, f"corner error {error:.2f} px with only four lines"
+
+
+def test_locks_from_several_frames_with_players_walking_the_court() -> None:
+    """The clean-image median feeds the pipeline: moving blobs must not stop it."""
+    rig, pose = _setup(LOW_CAM)
+    base = _render_frame(rig, pose)
+    frames = []
+    for index, (u0, v0) in enumerate([(300, 300), (600, 330), (900, 280)]):
+        frame = base.copy()
+        cv2.rectangle(frame, (u0, v0), (u0 + 70, v0 + 110), (245, 245, 245), -1)
+        frames.append((float(index), frame))
+
+    initializer = GeometricCourtInitializerV2()
+    proposals = initializer.propose(frames)
+
+    assert proposals, "moving players erased the court lock"
+    error = _corner_error_px(proposals[0], rig, pose)
+    assert error < 3.0, f"corner error {error:.2f} px with moving blobs"
+
+
+def test_proposal_rig_init_agrees_with_its_homography() -> None:
+    """The decomposed rig must reproduce the proposal's own ground homography."""
+    rig, pose = _setup(STRAIGHT_CAM)
+    frame = _render_frame(rig, pose)
+    proposal = _best_proposal(frame)
+
+    rig2, pose2 = proposal.rig_init
+    H_rig = pose_to_ground_homography(rig2, pose2)
+    corners = COURT_CORNERS_M
+    via_proposal = court_to_image(proposal.H, corners, k1=proposal.k1, image_shape=IMAGE_SHAPE)
+    via_rig = court_to_image(H_rig, corners, k1=rig2.k1, image_shape=IMAGE_SHAPE)
+    assert np.max(np.linalg.norm(via_proposal - via_rig, axis=1)) < 1.0
+
+
+# ---------------------------------------------------------------------------
+# mandated negative case
+# ---------------------------------------------------------------------------
+
+
+def _bleachers_frame() -> np.ndarray:
+    """Nothing but bright horizontal stripes: the rows of an empty terrace."""
+    height, width = IMAGE_SHAPE
+    frame = np.full((height, width, 3), (70, 70, 70), dtype=np.uint8)
+    for row in range(14):
+        v = 60 + row * 28
+        cv2.rectangle(frame, (0, v), (width - 1, v + 2), (230, 230, 230), -1)
+    return frame
+
+
+def test_stripped_bleachers_yield_no_proposals() -> None:
+    """The mandated negative: horizontal stripes alone must produce zero hits."""
+    frame = _bleachers_frame()
+    initializer = GeometricCourtInitializerV2()
+
+    proposals = initializer.propose([(0.0, frame)])
+
+    assert proposals == []
+
+
+def test_blank_frame_yields_no_proposals() -> None:
+    frame = np.full((IMAGE_SHAPE[0], IMAGE_SHAPE[1], 3), 100, dtype=np.uint8)
+    assert GeometricCourtInitializerV2().propose([(0.0, frame)]) == []
+
+
+# ---------------------------------------------------------------------------
+# YOLO plugin and factory
+# ---------------------------------------------------------------------------
+
+
+def test_yolo_initializer_without_weights_proposes_nothing(tmp_path) -> None:
+    initializer = YoloKeypointCourtInitializer(weights_path=tmp_path / "missing.pt")
+    frame = np.zeros((64, 64, 3), dtype=np.uint8)
+    assert initializer.propose([(0.0, frame)]) == []
+
+
+def test_build_initializer_geometric_returns_the_v2_initializer() -> None:
+    assert isinstance(build_initializer("geometric"), GeometricCourtInitializerV2)
+
+
+def test_build_initializer_yolo_without_weights_raises(tmp_path) -> None:
+    with pytest.raises(FileNotFoundError):
+        build_initializer("yolo", weights_path=tmp_path / "missing.pt")
+
+
+def test_build_initializer_auto_without_weights_falls_back_to_geometric(tmp_path) -> None:
+    initializer = build_initializer("auto", weights_path=tmp_path / "missing.pt")
+    assert isinstance(initializer, GeometricCourtInitializerV2)
+
+
+def test_build_initializer_rejects_an_unknown_mode() -> None:
+    with pytest.raises(ValueError):
+        build_initializer("crystal-ball")
