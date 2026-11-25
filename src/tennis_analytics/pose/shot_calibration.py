@@ -8,6 +8,12 @@ On top of the per-shot representative matrix, a drift track (see
 *at a time*: the track is interpolated to that instant and composed onto the
 shot's ``H``, so a hand-shaken interval projects through the camera pose its
 pixels were shot with instead of the interval's average.
+
+Since S1 v2 a continuous :class:`~tennis_analytics.court.track_io.CourtTrack`
+can answer the same questions from one ``*_court_track_v2.npz`` file. When
+such a file exists under ``cache_dir`` every time lookup prefers it; the
+legacy shot scan / pooled calibration / drift chain stays as the fallback
+for videos that have not been tracked yet.
 """
 
 from __future__ import annotations
@@ -21,6 +27,7 @@ from typing import TypeVar, cast
 import cv2
 import numpy as np
 
+from tennis_analytics.court.bundle import discover_rig_segments, refine_segment_rig
 from tennis_analytics.court.calibration import (
     Calibration,
     calibrate_shot,
@@ -28,9 +35,18 @@ from tennis_analytics.court.calibration import (
     save_calibration,
 )
 from tennis_analytics.court.evaluation import per_marking_median_distance_px
+from tennis_analytics.court.initializers import build_initializer
 from tennis_analytics.court.lines import court_line_mask
 from tennis_analytics.court.solve import Keypoint
-from tennis_analytics.io.video import frame_at
+from tennis_analytics.court.track_io import (
+    CourtTrack,
+    TrackSegment,
+    court_track_cache_path,
+    load_court_track,
+    save_court_track,
+)
+from tennis_analytics.court.trajectory import track_segment_rotations
+from tennis_analytics.io.video import frame_at, iter_frames_window
 from tennis_analytics.video.drift import DriftSample, measure_drift_track
 from tennis_analytics.video.shots import Shot, detect_static_shots
 
@@ -133,9 +149,14 @@ def shot_at(
     shots S1 recorded.
 
     With ``cache_dir`` the scan result is stored as JSON and re-read on later
-    calls for the same video and scan step.
+    calls for the same video and scan step. When a v2 court track exists for
+    the video it answers instead: its visible intervals are the shots.
     """
     video = Path(video)
+    if cache_dir is not None:
+        track = _cached_court_track(video, cache_dir)
+        if track is not None:
+            return track.shot_at(t_s)
     shots = scan_shots(video, step_s, cache_dir)
     for shot in shots:
         if shot.start_s <= t_s <= shot.end_s:
@@ -370,7 +391,15 @@ def calibration_for_time(
     shot. Everything else is cache-backed: the shot scan, the pooled
     calibration and (for the corrected mode) the drift track are each
     computed at most once.
+
+    When a v2 court track exists for the video under ``cache_dir`` it answers
+    directly - its per-frame poses already carry the drift - and the legacy
+    chain below never runs.
     """
+    video = Path(video)
+    track = _cached_court_track(video, cache_dir)
+    if track is not None:
+        return track.calibration_at(t_s)
     shot = shot_at(video, t_s, step_s=scan_step_s, cache_dir=cache_dir)
     if shot is None:
         return None
@@ -397,6 +426,74 @@ def calibration_at(
     return calibration_for_time(
         video, t_s, cache_dir=cache_dir, scan_step_s=scan_step_s, step_s=step_s
     )
+
+
+def _cached_court_track(video: Path, cache_dir: Path) -> CourtTrack | None:
+    """The v2 track for ``video``, parsed once per file version, None if absent."""
+    path = court_track_cache_path(video, cache_dir)
+    version = _file_version(path)
+    if version is None:
+        return None
+    cached = _file_cache.get(version)
+    if isinstance(cached, CourtTrack):
+        return cached
+    track = load_court_track(path)
+    _file_cache[version] = track
+    return track
+
+
+def ensure_court_track(
+    video: Path,
+    cache_dir: Path,
+    *,
+    target_hz: float = 15.0,
+    initializer_mode: str = "auto",
+    allow_zoom: bool = False,
+) -> CourtTrack:
+    """Build the continuous per-frame track for ``video``, or load the cache.
+
+    One call per video is enough for everything downstream: the v2 file
+    answers every later time lookup, so the pipeline - first lock, pooled rig
+    refinement, per-frame odometry - runs at most once. A segment whose rig
+    cannot be refined against anchors is skipped rather than tracked blind.
+    """
+    video = Path(video)
+    cache_dir = Path(cache_dir)
+    path = court_track_cache_path(video, cache_dir)
+    if path.is_file():
+        track = load_court_track(path)
+        version = _file_version(path)
+        if version is not None:
+            _file_cache[version] = track
+        return track
+
+    initializer = build_initializer(initializer_mode)
+    step_s = 1.0 / float(target_hz)
+    built: list[TrackSegment] = []
+    for segment in discover_rig_segments(video, initializer):
+        if segment.rig_init is None:
+            continue
+        rig_init, pose_init = segment.rig_init
+        frames = list(
+            iter_frames_window(
+                video, start_s=segment.start_s, stop_s=segment.end_s, step_s=step_s
+            )
+        )
+        rig, anchors = refine_segment_rig(frames, rig_init, pose_init)
+        if not anchors:
+            continue
+        poses = track_segment_rotations(frames, rig, anchors, allow_zoom=allow_zoom)
+        if not poses:
+            continue
+        rig = replace(rig, start_s=segment.start_s, end_s=segment.end_s)
+        built.append(TrackSegment(rig=rig, poses=tuple(poses)))
+    track = CourtTrack(video=video.name, segments=tuple(built))
+    if built:
+        save_court_track(track, path)
+        version = _file_version(path)
+        if version is not None:
+            _file_cache[version] = track
+    return track
 
 
 def drift_at(samples: list[DriftSample] | tuple[DriftSample, ...], t_s: float) -> np.ndarray | None:
