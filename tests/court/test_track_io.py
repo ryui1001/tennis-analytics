@@ -465,7 +465,7 @@ def test_ensure_court_track_builds_once_and_caches_the_npz(
     )
     monkeypatch.setattr(
         shot_calibration,
-        "track_segment_rotations",
+        "track_segment_rotations_streaming",
         lambda frames, rig, anchors, **kwargs: tracked,
     )
 

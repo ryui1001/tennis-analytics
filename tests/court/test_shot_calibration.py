@@ -7,10 +7,13 @@ import numpy as np
 import pytest
 
 from tennis_analytics.court import calibration
+from tennis_analytics.court.bundle import RigSegment
 from tennis_analytics.court.calibration import calibrate_shot
 from tennis_analytics.court.geometry import court_markings
 from tennis_analytics.court.homography import court_to_image, quadrilateral_homography
 from tennis_analytics.court.lines import court_line_mask
+from tennis_analytics.court.rig import FrameCameraPose, SegmentRig
+from tennis_analytics.pose import shot_calibration
 from tennis_analytics.video.shots import Shot
 
 SURROUND = (90, 110, 90)
@@ -166,3 +169,111 @@ def test_calibrate_shot_fails_when_the_interval_runs_past_the_video(tmp_path: Pa
     shot = Shot(start_s=2.4, end_s=6.0, duration_s=3.6, stability_score=0.9)
     cal = calibrate_shot(clip, shot)
     assert cal.confidence == "failed"
+
+
+# ---------------------------------------------------------------------------
+# ensure_court_track: the per-frame pass must stay streaming
+# ---------------------------------------------------------------------------
+
+
+def _rig(segment_id: int = 0, start_s: float = 0.0, end_s: float = 100.0) -> SegmentRig:
+    return SegmentRig(
+        segment_id=segment_id,
+        start_s=start_s,
+        end_s=end_s,
+        camera_pos_m=(0.0, -30.0, 10.0),
+        base_focal_px=1500.0,
+        k1=-0.05,
+        image_shape=(1080, 1920),
+    )
+
+
+def _pose(t_s: float) -> FrameCameraPose:
+    return FrameCameraPose(t_s=t_s, segment_id=0, rotvec_rad=(0.0, 0.0, 0.0))
+
+
+def test_ensure_court_track_streams_frames_instead_of_materializing_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The per-frame pass must never hold the whole window in RAM.
+
+    A 4K segment at ``target_hz`` is hundreds of gigabytes of frames when
+    materialised, which OOM-killed the build; only a small anchor pool may
+    be a list, and the tracking pass must receive a lazy stream.
+    """
+    video = tmp_path / "clip.mp4"
+    cache = tmp_path / "cache"
+    segment = RigSegment(
+        segment_id=0,
+        start_s=0.0,
+        end_s=100.0,
+        score=1.0,
+        rig_init=(_rig(), _pose(0.0)),
+    )
+    decoded: list[float] = []
+    window_calls: list[dict] = []
+
+    def fake_window(path: Path, *, start_s: float, stop_s: float, step_s: float):
+        window_calls.append({"start_s": start_s, "stop_s": stop_s, "step_s": step_s})
+
+        def frames():
+            timestamp = start_s
+            while timestamp <= stop_s + 1e-9:
+                decoded.append(timestamp)
+                yield timestamp, np.zeros((8, 8, 3), np.uint8)
+                timestamp += step_s
+
+        return frames()
+
+    anchor_frames_seen: list = []
+
+    def fake_refine(frames, rig, pose, **kwargs):
+        anchor_frames_seen.extend(frames)
+        return rig, [_pose(0.0)]
+
+    captured: dict = {}
+
+    def fake_streaming(frames, rig, anchors, **kwargs):
+        captured["frames"] = frames
+        return [_pose(0.0)]
+
+    def forbidden_batch(frames, rig, anchors, **kwargs):
+        raise AssertionError("the batch tracker must not receive the segment's frames")
+
+    monkeypatch.setattr(shot_calibration, "build_initializer", lambda mode: "initializer")
+    monkeypatch.setattr(shot_calibration, "discover_rig_segments", lambda v, init: [segment])
+    monkeypatch.setattr(shot_calibration, "iter_frames_window", fake_window)
+    monkeypatch.setattr(shot_calibration, "refine_segment_rig", fake_refine)
+    monkeypatch.setattr(
+        shot_calibration, "track_segment_rotations", forbidden_batch, raising=False
+    )
+    monkeypatch.setattr(
+        shot_calibration,
+        "track_segment_rotations_streaming",
+        fake_streaming,
+        raising=False,
+    )
+
+    shot_calibration.ensure_court_track(video, cache, target_hz=15.0)
+
+    # The refinement only gets a small anchor pool spread over the segment,
+    # sampled at >= 1 s steps, never the full 15 Hz window.
+    assert len(anchor_frames_seen) <= 49
+
+    # The tracking pass receives a lazy stream: at the moment of the call
+    # only the anchor pool has been decoded, not the 15 Hz frames.
+    stream = captured["frames"]
+    assert not isinstance(stream, (list, tuple))
+    assert len(decoded) <= 49
+    timestamp, frame, exclude_bboxes = next(iter(stream))
+    assert timestamp == pytest.approx(0.0)
+    assert frame.shape == (8, 8, 3)
+    assert exclude_bboxes == []
+    # One consumed frame decodes exactly one frame - the window opens lazily.
+    assert len(decoded) <= 50
+
+    anchor_call, tracking_call = window_calls
+    assert (anchor_call["start_s"], anchor_call["stop_s"]) == (0.0, 100.0)
+    assert anchor_call["step_s"] == pytest.approx(max(1.0, 100.0 / 48.0))
+    assert (tracking_call["start_s"], tracking_call["stop_s"]) == (0.0, 100.0)
+    assert tracking_call["step_s"] == pytest.approx(1.0 / 15.0)

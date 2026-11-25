@@ -19,7 +19,7 @@ for videos that have not been tracked yet.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TypeVar, cast
@@ -45,7 +45,7 @@ from tennis_analytics.court.track_io import (
     load_court_track,
     save_court_track,
 )
-from tennis_analytics.court.trajectory import track_segment_rotations
+from tennis_analytics.court.trajectory import track_segment_rotations_streaming
 from tennis_analytics.io.video import frame_at, iter_frames_window
 from tennis_analytics.video.drift import DriftSample, measure_drift_track
 from tennis_analytics.video.shots import Shot, detect_static_shots
@@ -456,6 +456,12 @@ def ensure_court_track(
     answers every later time lookup, so the pipeline - first lock, pooled rig
     refinement, per-frame odometry - runs at most once. A segment whose rig
     cannot be refined against anchors is skipped rather than tracked blind.
+
+    Memory stays flat by construction: the refinement samples a small anchor
+    pool (at most ~48 frames, >= 1 s apart) and the per-frame pass streams
+    the window lazily through :func:`track_segment_rotations_streaming`, so
+    a 4K video at ``target_hz`` never materialises its frames - a full
+    ``list(iter_frames_window(...))`` here would need hundreds of gigabytes.
     """
     video = Path(video)
     cache_dir = Path(cache_dir)
@@ -474,15 +480,27 @@ def ensure_court_track(
         if segment.rig_init is None:
             continue
         rig_init, pose_init = segment.rig_init
-        frames = list(
+        anchor_step_s = max(1.0, (segment.end_s - segment.start_s) / 48.0)
+        anchor_frames = list(
             iter_frames_window(
-                video, start_s=segment.start_s, stop_s=segment.end_s, step_s=step_s
+                video, start_s=segment.start_s, stop_s=segment.end_s, step_s=anchor_step_s
             )
         )
-        rig, anchors = refine_segment_rig(frames, rig_init, pose_init)
+        rig, anchors = refine_segment_rig(anchor_frames, rig_init, pose_init)
         if not anchors:
             continue
-        poses = track_segment_rotations(frames, rig, anchors, allow_zoom=allow_zoom)
+
+        def stream(
+            start_s: float = segment.start_s,
+            stop_s: float = segment.end_s,
+        ) -> Iterator[tuple[float, np.ndarray, list[tuple[float, float, float, float]]]]:
+            """Yield the segment's frames lazily; this pass detects no players."""
+            for timestamp, frame in iter_frames_window(
+                video, start_s=start_s, stop_s=stop_s, step_s=step_s
+            ):
+                yield timestamp, frame, []
+
+        poses = track_segment_rotations_streaming(stream(), rig, anchors, allow_zoom=allow_zoom)
         if not poses:
             continue
         rig = replace(rig, start_s=segment.start_s, end_s=segment.end_s)
