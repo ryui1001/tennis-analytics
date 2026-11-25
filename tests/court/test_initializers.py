@@ -527,6 +527,50 @@ def test_colour_restricted_pool_enters_the_fit_court_ensemble(monkeypatch) -> No
     assert _corner_error_px(proposal, rig, pose) < 3.0
 
 
+def test_corridor_score_rewards_tight_fit_over_sloppy_shifted_phantom() -> None:
+    """Binary corridor support must not be the whole score.
+
+    On ``sample2-wide-2160p60`` a telephoto phantom (f=10849, corner error
+    225 px) outscored the true court (f=7258.6, corner error 5.8 px)
+    because every one of its markings still found white inside the
+    ``+-8 px`` scoring corridor: support alone says "there is a line near
+    the prediction", never "the line is *on* the prediction". A phantom
+    shifted ~5 px sideways keeps nearly the same binary support as the
+    true court while sitting 3-5 px off every vertical line, so only the
+    subpixel tightness of the fit can separate them — and separate them
+    by a wide margin, not by the whisker of support the two readings
+    still differ by.
+    """
+    rig, pose = _setup(STRAIGHT_CAM)
+    frame = _render_frame(rig, pose)
+    gray = initializers._to_gray(frame)
+    phantom_rig = _rig((0.12, -24.0, 6.0), 1000.0)  # ~5 px sideways: same ridges, wrong place
+
+    true_score = initializers._corridor_score(gray, rig, pose)
+    phantom_score = initializers._corridor_score(gray, phantom_rig, pose)
+    assert true_score is not None and phantom_score is not None, (
+        "both readings keep their binary acceptance"
+    )
+
+    def mean_support(candidate_rig) -> float:
+        profiles = initializers.measure_corridor_profiles(
+            gray, candidate_rig, pose, half_window_px=initializers.SCORE_HALF_WINDOW_PX
+        )
+        return float(np.mean([p.support for p in profiles]))
+
+    assert mean_support(phantom_rig) >= 0.95 * mean_support(rig), (
+        "the phantom must keep binary support similar to the true court's, "
+        "or the test proves nothing about tightness"
+    )
+
+    assert true_score > phantom_score, "the true court must outscore the sloppy phantom"
+    assert true_score >= 2.0 * phantom_score, (
+        f"a fit sitting 3-5 px off half its lines scored {phantom_score:.3f} "
+        f"against the tight court's {true_score:.3f}: tightness must dominate "
+        "the residual binary-support difference, not trail it"
+    )
+
+
 def test_horizontal_family_without_cross_ratio_falls_back_to_pairs() -> None:
     """Four horizontals that match no ratio still offer heaviest-line pairs.
 

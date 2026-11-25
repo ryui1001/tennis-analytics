@@ -20,8 +20,9 @@ design:
 * Step C: ``decompose_homography_to_rig`` throws out phantom courts (camera
   under the floor, impossible tilt) while the candidates are still being
   collected, so the cap counts only physically placeable courts, and the
-  survivors are ranked by the subpixel corridor support of the nine ground
-  markings plus the net tape.
+  survivors are ranked by the subpixel corridor tightness of the nine ground
+  markings plus the net tape: support says a line was found near the
+  prediction, the tightness says it was found *on* it.
 
 ``YoloKeypointCourtInitializer`` is the optional plugin: it loads the court
 pose model only when the weights exist and frees the GPU when it is done.
@@ -70,6 +71,17 @@ MIN_MEAN_SUPPORT = 0.35
 MIN_STRONG_LINES = 4
 STRONG_SUPPORT = 0.9
 SCORE_HALF_WINDOW_PX = 8
+
+# Subpixel tightness. Binary support only says "white near the prediction",
+# which a sloppy telephoto phantom keeps promising while sitting several
+# pixels off every marking: on sample2-wide-2160p60 a phantom with a 225 px
+# corner error outscored the true court on support and heavy-line agreement
+# alone. The tightness terms measure how far the found ridges actually sit
+# from the prediction, normalised to the 1920px reference the ridge scales
+# use so one tolerance holds from 720p to 2160p.
+TIGHT_LINE_PX = 1.5  # per-marking median |delta| that still counts as an inlier
+TIGHT_REPROJ_PX = 2.0  # RMS |delta| at which the sharpness factor halves
+TIGHT_INLIER_WEIGHT = 0.5  # share of the score carried by the inlier-line count
 
 # Theoretical line coordinates of the main court.
 X_LINE_SETS = (-5.485, -4.115, 0.0, 4.115, 5.485)
@@ -688,11 +700,16 @@ def _line_agreement(
 
 
 def _corridor_score(gray: np.ndarray, rig: SegmentRig, pose: FrameCameraPose) -> float | None:
-    """Mean corridor support over the ten markings, or None if rejected.
+    """Corridor support and subpixel tightness over the ten markings, or None.
 
     ``support`` is the fraction of a marking's samples whose corridor found a
     white ridge near the prediction, so a candidate only scores well when the
-    court it claims really is painted where it says.
+    court it claims really is painted where it says. Support alone cannot
+    separate the true court from a sloppy phantom whose corridors land a few
+    pixels off every marking, so the score weights the fit's subpixel
+    tightness on top of it: the RMS normal offset of the found ridges
+    (``sharpness``, normalised to the 1920px reference) and the share of the
+    ten markings measured within ``TIGHT_LINE_PX`` of the prediction.
     """
     profiles = measure_corridor_profiles(
         gray, rig, pose, half_window_px=SCORE_HALF_WINDOW_PX
@@ -702,7 +719,19 @@ def _corridor_score(gray: np.ndarray, rig: SegmentRig, pose: FrameCameraPose) ->
     mean_support = float(np.mean(supports)) if supports else 0.0
     if strong < MIN_STRONG_LINES or mean_support < MIN_MEAN_SUPPORT:
         return None
-    return mean_support
+    scale = max(1.0, gray.shape[1] / 1920.0)
+    per_line = [p.deltas_px[np.isfinite(p.deltas_px)] for p in profiles]
+    measured = [d for d in per_line if d.size]
+    # The acceptance gate above guarantees at least one valid sample, but a
+    # degenerate profile list must not raise either.
+    valid = np.concatenate(measured) if measured else np.array([np.inf])
+    reproj = float(np.sqrt(np.mean(valid**2))) / scale
+    inlier_lines = sum(
+        1 for d in per_line if d.size and float(np.median(np.abs(d))) <= TIGHT_LINE_PX * scale
+    )
+    inlier_frac = inlier_lines / len(profiles) if profiles else 0.0
+    sharpness = TIGHT_REPROJ_PX / (TIGHT_REPROJ_PX + reproj)
+    return mean_support * (TIGHT_INLIER_WEIGHT + (1.0 - TIGHT_INLIER_WEIGHT) * inlier_frac) * sharpness
 
 
 class GeometricCourtInitializerV2:
