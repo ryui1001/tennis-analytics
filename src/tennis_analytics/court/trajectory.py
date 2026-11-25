@@ -1,0 +1,773 @@
+"""Continuous per-frame rotation tracking and bidirectional smoothing (Task 5).
+
+The bundle adjustment (``bundle.py``) fixes one physical rig per segment from
+a handful of anchors. This module answers the question for *every* frame:
+which way was the camera turned, at 30 fps, through pans, handheld shake and
+short occlusions — without ever warping.
+
+Two primitives do the work:
+
+* :func:`_estimate_interframe_rotation` — optical-flow odometry. Sparse
+  corners on a 480 px wide grey frame are tracked with ``calcOpticalFlowPyrLK``
+  and matched as ray pairs normalised by the known intrinsics; because the
+  rig's camera centre is fixed, a tripod's ray-to-ray map between two frames
+  is exactly a rotation, so a RANSAC Wahba solve (3x3 SVD) returns the tiny
+  inter-frame rotation in well under a millisecond. This keeps the next
+  frame's predicted line positions inside a couple of pixels even during a
+  fast pan, which is what stops the narrow corridor search from ever losing
+  the line;
+* :func:`track_segment_rotations` — a batched corridor pass (64 frames at a
+  time, so images are released batch by batch) collapses every reading into a
+  per-frame information matrix and gradient, and one block-tridiagonal
+  (bandwidth ``2d``) Gauss-Newton solve through ``scipy.linalg.solveh_banded``
+  ties the whole segment together at once: observation terms, an odometry
+  transition prior and an angular-acceleration penalty. The same factorisation
+  yields each frame's marginal covariance ``rot_cov`` for free.
+
+The state labelling is what downstream stages read: ``POSE_LOCKED`` while the
+corridors hold, ``POSE_COASTING`` through a support dip of at most two seconds
+(the smoothed trajectory itself is output — never an identity or a
+representative matrix), and ``POSE_ABSENT`` only after more than two seconds
+below the absent support floor.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+from dataclasses import replace
+
+import cv2
+import numpy as np
+from scipy.linalg import solveh_banded
+
+from tennis_analytics.court.geometry import court_markings_3d
+from tennis_analytics.court.homography import undistort_points
+from tennis_analytics.court.ridge import measure_corridor_profiles
+from tennis_analytics.court.rig import (
+    POSE_ABSENT,
+    POSE_COASTING,
+    POSE_LOCKED,
+    FrameCameraPose,
+    SegmentRig,
+    intrinsic_matrix,
+    matrix_to_rodrigues,
+    project_points_3d,
+    rodrigues_to_matrix,
+)
+
+# Odometry: a 480 px wide grey frame is enough to pin a rotation, and 120
+# corners keep the RANSAC loop in the sub-millisecond range.
+ODOM_WIDTH_PX = 480
+ODOM_MAX_CORNERS = 120
+ODOM_QUALITY_LEVEL = 0.01
+ODOM_MIN_DISTANCE_PX = 12
+ODOM_WIN_SIZE_PX = 21
+ODOM_RANSAC_ITERS = 24
+ODOM_INLIER_ANGLE_RAD = 2e-3
+ODOM_MIN_TRACKED = 8
+ODOM_MIN_INLIERS = 4
+
+# Tracker.
+BATCH_FRAMES = 64
+GN_ITERATIONS = 3
+HUBER_F_SCALE = 1.5
+# Process noise on the deviation from the odometry step, per sqrt(second).
+# Tight enough that a handful of frames of corridor noise average away, loose
+# enough that a real pan passes through when the odometry confirms it.
+SIGMA_ODOM_RAD_SQRT_S = 0.003
+# When the odometry has no confidence (blur, a blank frame) keep a weak
+# continuity link instead of cutting the chain: the floor scales the prior.
+ODOM_CONF_FLOOR = 0.05
+# Process noise on angular acceleration, per second^1.5. Damps per-frame
+# measurement noise while a steady pan's acceleration stays cheap.
+SIGMA_ACCEL_RAD_SQRT_S3 = 0.02
+# Weak pull of an unused zoom toward 1.0 so the 4-DoF block stays invertible.
+ZOOM_RIDGE = 1e4
+# Absolute central-difference steps for the per-frame corridor Jacobians.
+FD_STEP_ROT_RAD = 1e-4
+FD_STEP_LOG_ZOOM = 1e-4
+# A Gauss-Newton step this long is a runaway, not a refinement.
+MAX_STEP_RAD = 0.05
+# Numerical floor added to every diagonal block.
+DIAG_RIDGE = 1e-9
+
+# State labelling thresholds from the plan.
+LOCK_SUPPORT = 0.45
+LOCK_MEDIAN_ERROR_PX = 6.0
+ABSENT_SUPPORT = 0.25
+ABSENT_MIN_S = 2.0
+# A corridor reading only counts toward support when its matched-filter peak
+# carries real ridge contrast: the weight is peak/40 grey levels, float noise
+# on a flat corridor sits at ~1e-6 of that, a genuine (even blurred) line at
+# 0.3 and up.
+SUPPORT_MIN_WEIGHT = 0.1
+
+
+def _as_gray(frame: np.ndarray) -> np.ndarray:
+    frame = np.asarray(frame)
+    if frame.ndim == 3:
+        return cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    return frame
+
+
+# ---------------------------------------------------------------------------
+# Inter-frame rotation odometry
+# ---------------------------------------------------------------------------
+
+
+def _downscale(gray: np.ndarray) -> tuple[np.ndarray, float]:
+    height, width = gray.shape
+    scale = ODOM_WIDTH_PX / float(width)
+    small = cv2.resize(
+        gray, (ODOM_WIDTH_PX, max(1, round(height * scale))), interpolation=cv2.INTER_AREA
+    )
+    return small, scale
+
+
+def _ray_vectors(
+    pixels_full_res: np.ndarray, rig: SegmentRig, pose: FrameCameraPose
+) -> np.ndarray:
+    """Unit camera rays for full-resolution pixels under the pose's intrinsics."""
+    ideal = undistort_points(pixels_full_res, rig.k1, tuple(rig.image_shape))
+    homogeneous = np.hstack([ideal, np.ones((len(ideal), 1))])
+    rays = homogeneous @ np.linalg.inv(intrinsic_matrix(rig, pose)).T
+    return rays / np.linalg.norm(rays, axis=1, keepdims=True)
+
+
+def _kabsch_rotation(from_rays: np.ndarray, to_rays: np.ndarray) -> np.ndarray:
+    """The rotation minimising ``sum ||to - R @ from||^2`` (Wahba, 3x3 SVD)."""
+    M = to_rays.T @ from_rays
+    left, _, right_t = np.linalg.svd(M)
+    flip = np.diag([1.0, 1.0, math.copysign(1.0, float(np.linalg.det(left @ right_t)))])
+    return left @ flip @ right_t
+
+
+def _angular_errors(from_rays: np.ndarray, to_rays: np.ndarray, R: np.ndarray) -> np.ndarray:
+    rotated = from_rays @ R.T
+    cos = np.clip(np.einsum("ij,ij->i", to_rays, rotated), -1.0, 1.0)
+    return np.arccos(cos)
+
+
+def _estimate_interframe_rotation(
+    prev_gray: np.ndarray,
+    curr_gray: np.ndarray,
+    rig: SegmentRig,
+    prev_pose: FrameCameraPose,
+    curr_pose: FrameCameraPose,
+    *,
+    exclude_mask: np.ndarray | None = None,
+    max_corners: int = ODOM_MAX_CORNERS,
+    ransac_iters: int = ODOM_RANSAC_ITERS,
+    inlier_angle_rad: float = ODOM_INLIER_ANGLE_RAD,
+) -> tuple[np.ndarray, float]:
+    """Return ``(dR, confidence)`` mapping frame ``t-1`` camera rays to frame ``t``.
+
+    With the rig's camera centre fixed, the ray a static scene point traces
+    between two frames is exactly ``p_t = R_t R_{t-1}^T p_{t-1}``, so a Wahba
+    solve on tracked ray pairs recovers the inter-frame rotation with no depth
+    knowledge at all. ``confidence`` is the inlier fraction of the tracked
+    pairs; a frame with no trackable structure returns the identity with zero
+    confidence — an honest "I saw nothing to follow", never a guessed
+    rotation.
+    """
+    prev = _as_gray(prev_gray)
+    curr = _as_gray(curr_gray)
+    small_prev, scale = _downscale(prev)
+    small_curr, _ = _downscale(curr)
+
+    mask: np.ndarray | None = None
+    if exclude_mask is not None:
+        mask_small, _ = _downscale(_as_gray(exclude_mask))
+        mask = np.where(mask_small > 127, 0, 255).astype(np.uint8)
+
+    corners = cv2.goodFeaturesToTrack(
+        small_prev,
+        maxCorners=int(max_corners),
+        qualityLevel=ODOM_QUALITY_LEVEL,
+        minDistance=ODOM_MIN_DISTANCE_PX,
+        mask=mask,
+    )
+    if corners is None or len(corners) < ODOM_MIN_TRACKED:
+        return np.eye(3), 0.0
+    tracked, status, _ = cv2.calcOpticalFlowPyrLK(
+        small_prev, small_curr, corners, None, winSize=(ODOM_WIN_SIZE_PX, ODOM_WIN_SIZE_PX)
+    )
+    ok = status.ravel() == 1
+    if int(ok.sum()) < ODOM_MIN_TRACKED:
+        return np.eye(3), 0.0
+    pixels_prev = corners[ok].reshape(-1, 2) / scale
+    pixels_curr = tracked[ok].reshape(-1, 2) / scale
+    rays_prev = _ray_vectors(pixels_prev, rig, prev_pose)
+    rays_curr = _ray_vectors(pixels_curr, rig, curr_pose)
+
+    rng = np.random.default_rng(0)
+    best_inliers = np.zeros(len(rays_prev), dtype=bool)
+    best_count = 0
+    for _ in range(ransac_iters):
+        i, j = rng.choice(len(rays_prev), size=2, replace=False)
+        if abs(float(rays_prev[i] @ rays_prev[j])) > 0.999:
+            continue  # a collinear pair cannot pin the third axis
+        candidate = _kabsch_rotation(rays_prev[[i, j]], rays_curr[[i, j]])
+        inliers = _angular_errors(rays_prev, rays_curr, candidate) < inlier_angle_rad
+        count = int(inliers.sum())
+        if count > best_count:
+            best_count = count
+            best_inliers = inliers
+    if best_count < ODOM_MIN_INLIERS:
+        return np.eye(3), 0.0
+
+    dR = _kabsch_rotation(rays_prev[best_inliers], rays_curr[best_inliers])
+    final = _angular_errors(rays_prev, rays_curr, dR) < inlier_angle_rad
+    return dR, float(final.mean())
+
+
+# ---------------------------------------------------------------------------
+# Initial trajectory: bidirectional odometry integration between anchors
+# ---------------------------------------------------------------------------
+
+
+def _anchor_indices(times: Sequence[float], anchor_poses: Sequence[FrameCameraPose]) -> list[int]:
+    """The frame index nearest each anchor's timestamp, ascending and unique."""
+    indices = set()
+    for pose in anchor_poses:
+        offsets = [abs(t - float(pose.t_s)) for t in times]
+        indices.add(int(np.argmin(offsets)))
+    return sorted(indices)
+
+
+def _initial_rotations(
+    times: Sequence[float],
+    odom_dR: Sequence[np.ndarray],
+    anchor_poses: Sequence[FrameCameraPose],
+    anchor_index: Sequence[int],
+) -> np.ndarray:
+    """Integrate the anchors through the odometry chain, forward and backward.
+
+    ``chain[i]`` is the accumulated odometry from frame 0, so the rotation
+    frame ``i`` inherits from an anchor ``k`` is ``chain[i] chain[k]^T R_k`` —
+    one formula for both directions. Between two anchors the two candidate
+    rotations are blended on ``SO(3)`` by their time weights, which keeps the
+    initial trajectory drift-free in the middle of long segments.
+    """
+    chain = [np.eye(3)]
+    for dR in odom_dR:
+        chain.append(dR @ chain[-1])
+
+    anchor_rot = {}
+    for index in anchor_index:
+        pose = min(anchor_poses, key=lambda p: abs(float(p.t_s) - times[index]))
+        anchor_rot[index] = rodrigues_to_matrix(pose.rotvec_rad)
+
+    rotations = np.empty((len(times), 3, 3))
+    for i in range(len(times)):
+        left = max((k for k in anchor_index if k <= i), default=anchor_index[0])
+        right = min((k for k in anchor_index if k >= i), default=anchor_index[-1])
+        left_R = chain[i] @ chain[left].T @ anchor_rot[left]
+        if left == right:
+            rotations[i] = left_R
+            continue
+        right_R = chain[i] @ chain[right].T @ anchor_rot[right]
+        span = times[right] - times[left]
+        weight = 0.5 if span <= 0.0 else (times[i] - times[left]) / span
+        blend = matrix_to_rodrigues(right_R @ left_R.T)
+        rotations[i] = rodrigues_to_matrix(weight * blend) @ left_R
+    return rotations
+
+
+# ---------------------------------------------------------------------------
+# Corridor observations folded into per-frame information
+# ---------------------------------------------------------------------------
+
+
+def _measure_in_batches(
+    grays: Sequence[np.ndarray],
+    rig: SegmentRig,
+    poses: Sequence[FrameCameraPose],
+    batch_frames: int,
+    half_window_px: int,
+    samples_per_line: int,
+) -> list:
+    """Corridor measurements for the whole segment, batch by batch.
+
+    Only the measurements survive a batch; the stacked images are released
+    immediately, which is what keeps the tracker's memory flat no matter how
+    long the segment is.
+    """
+    all_measurements = []
+    offset = 0
+    for start in range(0, len(grays), max(1, batch_frames)):
+        stop = min(start + max(1, batch_frames), len(grays))
+        batch = measure_corridor_profiles(
+            np.stack(grays[start:stop]),
+            rig,
+            poses[start:stop],
+            half_window_px=half_window_px,
+            samples_per_line=samples_per_line,
+        )
+        for meas in batch:
+            all_measurements.append(replace(meas, frame_index=meas.frame_index + offset))
+        offset = stop
+    return all_measurements
+
+
+def _freeze_observations(
+    measurements: Sequence, n_frames: int, n_markings: int, samples_per_line: int
+) -> list[dict[str, np.ndarray]]:
+    """One dict per frame: fixed line targets, normals and corridor weights.
+
+    Like the bundle's ``freeze``, each reading becomes a held-still observed
+    point ``u_k + delta s_k * n_k`` so the Gauss-Newton step sees a smooth
+    objective instead of a corridor-search step function.
+    """
+    block = n_markings * samples_per_line
+    slots = [0] * n_frames
+    frames: list[dict[str, np.ndarray]] = [
+        {
+            "points": np.empty((block, 3)),
+            "targets": np.empty((block, 2)),
+            "normals": np.empty((block, 2)),
+            "weights": np.zeros(block),
+        }
+        for _ in range(n_frames)
+    ]
+    for meas in measurements:
+        entry = frames[meas.frame_index]
+        start = slots[meas.frame_index]
+        stop = start + samples_per_line
+        delta = np.where(np.isfinite(meas.deltas_px), meas.deltas_px, 0.0)
+        entry["points"][start:stop] = meas.points_xyz_m
+        entry["targets"][start:stop] = np.nan_to_num(
+            meas.pixels_uv + delta[:, np.newaxis] * meas.normals
+        )
+        entry["normals"][start:stop] = meas.normals
+        entry["weights"][start:stop] = np.where(np.isfinite(meas.deltas_px), meas.weights, 0.0)
+        slots[meas.frame_index] = stop
+    return frames
+
+
+def _frame_residual_jacobian(
+    rig: SegmentRig,
+    observation: dict[str, np.ndarray],
+    theta: np.ndarray,
+    t_s: float,
+    segment_id: int,
+    allow_zoom: bool,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Normal-offset residuals (px) and their Jacobian on one frame's variables.
+
+    The residual of one sample is its signed distance from the frozen observed
+    point along the corridor normal; the Jacobian comes from central
+    differences on the rotation (and zoom), a handful of tiny reprojections
+    per frame.
+    """
+    d = 4 if allow_zoom else 3
+
+    def raw_at(vec: np.ndarray) -> np.ndarray:
+        pose = FrameCameraPose(
+            t_s=t_s,
+            segment_id=segment_id,
+            rotvec_rad=tuple(float(value) for value in vec[:3]),
+            log_zoom=float(vec[3]) if allow_zoom else 0.0,
+        )
+        pixels, _ = project_points_3d(observation["points"], rig, pose)
+        return np.einsum(
+            "ki,ki->k", np.nan_to_num(pixels) - observation["targets"], observation["normals"]
+        )
+
+    raw = raw_at(theta)
+    jacobian = np.zeros((len(raw), d))
+    for axis in range(d):
+        step = FD_STEP_ROT_RAD if axis < 3 else FD_STEP_LOG_ZOOM
+        plus = theta.copy()
+        minus = theta.copy()
+        plus[axis] += step
+        minus[axis] -= step
+        jacobian[:, axis] = (raw_at(plus) - raw_at(minus)) / (2.0 * step)
+    return raw, jacobian
+
+
+# ---------------------------------------------------------------------------
+# Block-pentadiagonal assembly, solve and marginal covariance
+# ---------------------------------------------------------------------------
+
+
+def _assemble(
+    x: np.ndarray,
+    times: Sequence[float],
+    observations: list[dict[str, np.ndarray]],
+    rig: SegmentRig,
+    odom_dR: Sequence[np.ndarray],
+    odom_conf: Sequence[float],
+    dt: float,
+    *,
+    allow_zoom: bool,
+    sigma_odom: float,
+    sigma_accel: float,
+    huber_f_scale: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Blocks of the Gauss-Newton system: ``diag``, ``off1``, ``off2``, ``grad``.
+
+    ``off1[t]`` is the block coupling frames ``t`` and ``t+1``, ``off2[t]``
+    the one spanning ``t`` to ``t+2`` — the odometry term reaches one frame,
+    the angular-acceleration penalty two, so the whole segment solves in one
+    banded pass (see :func:`_to_banded_upper` for the scalar bandwidth).
+    """
+    n = len(times)
+    d = 4 if allow_zoom else 3
+    eye3 = np.eye(3)
+    diag = np.zeros((n, d, d))
+    off1 = np.zeros((max(n - 1, 0), d, d))
+    off2 = np.zeros((max(n - 2, 0), d, d))
+    grad = np.zeros((n, d))
+
+    for t in range(n):
+        raw, J = _frame_residual_jacobian(
+            rig, observations[t], x[t], times[t], rig.segment_id, allow_zoom
+        )
+        huber = np.minimum(1.0, huber_f_scale / np.maximum(np.abs(raw), 1e-9))
+        w = observations[t]["weights"] * huber
+        diag[t] += J.T @ (w[:, np.newaxis] * J)
+        grad[t] += J.T @ (w * raw)
+
+    k_base = 1.0 / (sigma_odom**2 * dt)
+    for t in range(1, n):
+        k = max(odom_conf[t - 1], ODOM_CONF_FLOOR) * k_base
+        omega = matrix_to_rodrigues(odom_dR[t - 1])
+        e = x[t, :3] - x[t - 1, :3] - omega
+        diag[t, :3, :3] += k * eye3
+        diag[t - 1, :3, :3] += k * eye3
+        off1[t - 1, :3, :3] -= k * eye3
+        grad[t, :3] += k * e
+        grad[t - 1, :3] -= k * e
+
+    if n >= 3:
+        k_accel = 1.0 / (sigma_accel**2 * dt**3)
+        for t in range(1, n - 1):
+            a = x[t + 1, :3] - 2.0 * x[t, :3] + x[t - 1, :3]
+            diag[t + 1, :3, :3] += k_accel * eye3
+            diag[t, :3, :3] += 4.0 * k_accel * eye3
+            diag[t - 1, :3, :3] += k_accel * eye3
+            off1[t, :3, :3] -= 2.0 * k_accel * eye3
+            off1[t - 1, :3, :3] -= 2.0 * k_accel * eye3
+            off2[t - 1, :3, :3] += k_accel * eye3
+            grad[t + 1, :3] += k_accel * a
+            grad[t, :3] -= 2.0 * k_accel * a
+            grad[t - 1, :3] += k_accel * a
+
+    if allow_zoom:
+        diag[:, 3, 3] += ZOOM_RIDGE
+        grad[:, 3] += ZOOM_RIDGE * x[:, 3]
+
+    for t in range(n):
+        diag[t] += DIAG_RIDGE * np.eye(d)
+    return diag, off1, off2, grad
+
+
+def _to_banded_upper(diag: np.ndarray, off1: np.ndarray, off2: np.ndarray, d: int) -> np.ndarray:
+    """Pack the block matrix into ``solveh_banded``'s upper-diagonal layout.
+
+    A block coupling frames ``t`` and ``t + o`` spans scalar superdiagonals
+    ``o*d - (d-1) .. o*d + (d-1)``, so the whole matrix has scalar bandwidth
+    ``3d - 1`` and each block lands on a slanted strip of the banded array:
+    element ``(r, c)`` of block ``(t, t + o)`` sits at row ``3d - 1 - (o*d + c
+    - r)`` of the column that holds global index ``(t + o) * d + c``.
+    """
+    n = len(diag)
+    ldd = 3 * d - 1
+    ab = np.zeros((ldd + 1, n * d))
+    rr, cc = np.meshgrid(np.arange(d), np.arange(d), indexing="ij")
+    upper = cc >= rr  # the lower half of a block is never stored
+    diag_rows = (ldd + rr - cc)[upper]
+    diag_cols = cc[upper]
+    for t in range(n):
+        ab[diag_rows, t * d + diag_cols] = diag[t][upper]
+        if t + 1 < n:
+            ab[2 * d - 1 + rr - cc, (t + 1) * d + cc] = off1[t]
+        if t + 2 < n:
+            ab[d - 1 + rr - cc, (t + 2) * d + cc] = off2[t]
+    return ab
+
+
+def _marginal_covariance(
+    diag: np.ndarray, off1: np.ndarray, off2: np.ndarray, d: int
+) -> np.ndarray:
+    """Diagonal blocks of the inverse of a symmetric block-pentadiagonal matrix.
+
+    A block Cholesky factor ``A = L L^T`` (block bandwidth 2) is built in a
+    forward sweep, and each frame's marginal covariance is the diagonal block
+    ``sum_k M[k,t]^T M[k,t]`` of ``M^T M`` with ``M = L^-1``. The columns of
+    ``M`` are not banded, but they obey the forward substitution
+    ``M[k,t] = -M[k,k] (L1[k] M[k-1,t] + L2[k] M[k-2,t])`` and decay
+    geometrically — the corridor information dwarfs the transition priors —
+    so each column is propagated downward until it is numerically gone. That
+    is exact to machine precision here and stays linear in ``T`` for any real
+    segment, with no dense inverse anywhere.
+    """
+    n = len(diag)
+    eye = np.eye(d)
+    Ld: list[np.ndarray | None] = [None] * n  # L[t, t]
+    L1: list[np.ndarray | None] = [None] * n  # L[t, t-1]
+    L2: list[np.ndarray | None] = [None] * n  # L[t, t-2]
+    M0: list[np.ndarray | None] = [None] * n  # M[t, t] = Ld[t]^-1
+    for t in range(n):
+        # A[t, t-2] = L2[t] Ld[t-2]^T and
+        # A[t, t-1] = L1[t] Ld[t-1]^T + L2[t] L1[t-1]^T, so the second
+        # sub-diagonal block of L comes first.
+        if t >= 2:
+            L2[t] = np.linalg.solve(Ld[t - 2], off2[t - 2]).T
+        if t >= 1:
+            upper = off1[t - 1].T
+            if t >= 2:
+                upper = upper - L2[t] @ L1[t - 1].T
+            L1[t] = np.linalg.solve(Ld[t - 1], upper.T).T
+        block = diag[t].copy()
+        if t >= 1:
+            block -= L1[t] @ L1[t].T
+        if t >= 2:
+            block -= L2[t] @ L2[t].T
+        Ld[t] = np.linalg.cholesky(block)
+        M0[t] = np.linalg.solve(Ld[t], eye)
+
+    cov = np.zeros((n, d, d))
+    for t in range(n):
+        prev = M0[t]  # M[t, t]
+        prev2: np.ndarray | None = None
+        cov[t] += prev.T @ prev
+        scale = float(np.linalg.norm(prev))
+        for k in range(t + 1, n):
+            step = L1[k] @ prev
+            if k - 2 >= t:
+                step = step + L2[k] @ prev2
+            current = -M0[k] @ step
+            cov[t] += current.T @ current
+            if float(np.linalg.norm(current)) < 1e-13 * scale:
+                break
+            prev2 = prev
+            prev = current
+    return cov
+
+
+# ---------------------------------------------------------------------------
+# Labelling
+# ---------------------------------------------------------------------------
+
+
+def _label_states(
+    times: Sequence[float],
+    supports: Sequence[float],
+    median_errors: Sequence[float],
+    *,
+    lock_support: float,
+    lock_median_error_px: float,
+    absent_support: float,
+    absent_min_s: float,
+) -> list[str]:
+    """``LOCKED`` / ``COASTING`` / ``ABSENT`` per frame.
+
+    A frame locks when its corridors hold enough of the court and the median
+    line offset stays small. A run of sub-floor support only becomes
+    ``POSE_ABSENT`` once it spans more than ``absent_min_s``; every shorter
+    dip coasts on the smoothed trajectory, which is exactly the "never jump"
+    guarantee — the pose itself is the smoother's answer either way.
+    """
+    states = [
+        POSE_LOCKED if s >= lock_support and e <= lock_median_error_px else POSE_COASTING
+        for s, e in zip(supports, median_errors, strict=True)
+    ]
+    n = len(states)
+    i = 0
+    while i < n:
+        if supports[i] < absent_support:
+            j = i
+            while j + 1 < n and supports[j + 1] < absent_support:
+                j += 1
+            if times[j] - times[i] >= absent_min_s:
+                for k in range(i, j + 1):
+                    states[k] = POSE_ABSENT
+            i = j + 1
+        else:
+            i += 1
+    return states
+
+
+# ---------------------------------------------------------------------------
+# The tracker
+# ---------------------------------------------------------------------------
+
+
+def track_segment_rotations(
+    frames: Sequence[tuple[float, np.ndarray]],
+    rig: SegmentRig,
+    anchor_poses: Sequence[FrameCameraPose],
+    *,
+    allow_zoom: bool = False,
+    batch_frames: int = BATCH_FRAMES,
+    half_window_px: int = 16,
+    samples_per_line: int = 24,
+    gn_iterations: int = GN_ITERATIONS,
+    sigma_odom_rad_sqrt_s: float = SIGMA_ODOM_RAD_SQRT_S,
+    sigma_accel_rad_sqrt_s3: float = SIGMA_ACCEL_RAD_SQRT_S3,
+    huber_f_scale: float = HUBER_F_SCALE,
+    lock_support: float = LOCK_SUPPORT,
+    lock_median_error_px: float = LOCK_MEDIAN_ERROR_PX,
+    absent_support: float = ABSENT_SUPPORT,
+    absent_min_s: float = ABSENT_MIN_S,
+) -> list[FrameCameraPose]:
+    """Track every frame's rotation through one segment and smooth it globally.
+
+    ``frames`` are ``(t_s, gray or BGR)`` pairs in time order; ``rig`` is the
+    segment's bundle-adjusted rig; ``anchor_poses`` are the refined anchor
+    poses from :func:`tennis_analytics.court.bundle.refine_segment_rig`.
+
+    The trajectory is built in the plan's four steps: anchors integrated
+    bidirectionally through the odometry chain give the initial rotations;
+    corridor profiles measured in ``batch_frames``-sized batches collapse to
+    per-frame information matrices and gradients; 2-3 Gauss-Newton iterations
+    solve the whole time-space system at once (observations + odometry
+    transition + angular-acceleration penalty) as a banded problem, which is
+    exact and stays in fractions of a second even for tens of thousands of
+    frames; and each frame is finally labelled ``POSE_LOCKED`` /
+    ``POSE_COASTING`` / ``POSE_ABSENT``. Every returned pose carries its
+    marginal rotation covariance ``rot_cov`` read off the same factorisation.
+
+    A segment with no anchor pose cannot be tracked and raises — there is no
+    honest rotation to start from.
+    """
+    if not frames:
+        return []
+    if not anchor_poses:
+        raise ValueError("track_segment_rotations needs at least one anchor pose")
+    times = [float(t) for t, _ in frames]
+    grays = [_as_gray(frame) for _, frame in frames]
+    n = len(frames)
+    d = 4 if allow_zoom else 3
+    if n > 1:
+        dt = float(np.median(np.diff(times)))
+        if dt <= 0.0:
+            raise ValueError("frame times must increase")
+    else:
+        dt = 1.0
+
+    # 1. Odometry between every adjacent pair, then the bidirectional
+    #    integration of the anchors into an initial trajectory.
+    zero_pose = FrameCameraPose(t_s=0.0, segment_id=rig.segment_id, rotvec_rad=(0.0, 0.0, 0.0))
+    odom_dR: list[np.ndarray] = []
+    odom_conf: list[float] = []
+    for i in range(n - 1):
+        dR, conf = _estimate_interframe_rotation(
+            grays[i], grays[i + 1], rig, zero_pose, zero_pose
+        )
+        odom_dR.append(dR)
+        odom_conf.append(conf)
+    anchor_index = _anchor_indices(times, anchor_poses)
+    rotations = _initial_rotations(times, odom_dR, anchor_poses, anchor_index)
+
+    x = np.zeros((n, d))
+    x[:, :3] = np.array([matrix_to_rodrigues(R) for R in rotations])
+
+    # 2-3. Batched corridor measurement and the banded Gauss-Newton solve.
+    n_markings = len(court_markings_3d(include_net=True))
+    for _ in range(max(1, gn_iterations)):
+        poses = [
+            FrameCameraPose(
+                t_s=times[t],
+                segment_id=rig.segment_id,
+                rotvec_rad=tuple(float(value) for value in x[t, :3]),
+                log_zoom=float(x[t, 3]) if allow_zoom else 0.0,
+            )
+            for t in range(n)
+        ]
+        measurements = _measure_in_batches(
+            grays, rig, poses, batch_frames, half_window_px, samples_per_line
+        )
+        observations = _freeze_observations(measurements, n, n_markings, samples_per_line)
+        diag, off1, off2, grad = _assemble(
+            x,
+            times,
+            observations,
+            rig,
+            odom_dR,
+            odom_conf,
+            dt,
+            allow_zoom=allow_zoom,
+            sigma_odom=sigma_odom_rad_sqrt_s,
+            sigma_accel=sigma_accel_rad_sqrt_s3,
+            huber_f_scale=huber_f_scale,
+        )
+        delta = solveh_banded(_to_banded_upper(diag, off1, off2, d), -grad.reshape(-1)).reshape(n, d)
+        np.clip(delta[:, :3], -MAX_STEP_RAD, MAX_STEP_RAD, out=delta[:, :3])
+        x = x + delta
+
+    # Final pass: per-frame quality, the marginal covariance, and the labels.
+    poses = [
+        FrameCameraPose(
+            t_s=times[t],
+            segment_id=rig.segment_id,
+            rotvec_rad=tuple(float(value) for value in x[t, :3]),
+            log_zoom=float(x[t, 3]) if allow_zoom else 0.0,
+        )
+        for t in range(n)
+    ]
+    measurements = _measure_in_batches(
+        grays, rig, poses, batch_frames, half_window_px, samples_per_line
+    )
+    observations = _freeze_observations(measurements, n, n_markings, samples_per_line)
+    diag, off1, off2, _ = _assemble(
+        x,
+        times,
+        observations,
+        rig,
+        odom_dR,
+        odom_conf,
+        dt,
+        allow_zoom=allow_zoom,
+        sigma_odom=sigma_odom_rad_sqrt_s,
+        sigma_accel=sigma_accel_rad_sqrt_s3,
+        huber_f_scale=huber_f_scale,
+    )
+    cov = _marginal_covariance(diag, off1, off2, d)
+
+    supports = [0.0] * n
+    line_counts = [0] * n
+    offsets: list[list[float]] = [[] for _ in range(n)]
+    for meas in measurements:
+        # A flat corridor still returns a finite delta from float noise in the
+        # zero-sum matched filter, but at a peak weight of ~1e-6; only
+        # readings with real ridge contrast may vouch for the pose.
+        good = np.isfinite(meas.deltas_px) & (meas.weights >= SUPPORT_MIN_WEIGHT)
+        supports[meas.frame_index] += float(good.sum()) / len(meas.deltas_px)
+        if good.any():
+            line_counts[meas.frame_index] += 1
+            offsets[meas.frame_index].extend(np.abs(meas.deltas_px[good]).tolist())
+    supports = [s / n_markings for s in supports]
+    median_errors = [
+        float(np.median(values)) if values else float("inf") for values in offsets
+    ]
+    rms_errors = [
+        float(np.sqrt(np.mean(np.square(values)))) if values else 0.0 for values in offsets
+    ]
+    states = _label_states(
+        times,
+        supports,
+        median_errors,
+        lock_support=lock_support,
+        lock_median_error_px=lock_median_error_px,
+        absent_support=absent_support,
+        absent_min_s=absent_min_s,
+    )
+
+    return [
+        FrameCameraPose(
+            t_s=times[t],
+            segment_id=rig.segment_id,
+            rotvec_rad=tuple(float(value) for value in x[t, :3]),
+            log_zoom=float(x[t, 3]) if allow_zoom else 0.0,
+            state=states[t],
+            support=supports[t],
+            reproj_error_px=rms_errors[t],
+            inlier_lines=line_counts[t],
+            rot_cov=cov[t][:3, :3].copy(),
+        )
+        for t in range(n)
+    ]

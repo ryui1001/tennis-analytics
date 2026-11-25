@@ -1,0 +1,369 @@
+"""Tests for the continuous rotation tracker and bidirectional smoother (Task 5).
+
+The two mandated scenarios from the plan:
+
+* a tripod-fixed camera watching a white-noise video: the far baseline centre
+  ``(0, +11.885, 0)`` back-projected through consecutive tracked poses must
+  jitter by a median of less than 0.015 m — the smoother has to average the
+  per-frame corridor noise away, not chase it;
+* a sinusoidal pan with handheld shake and a 0.6 s full-frame blur occlusion:
+  the track never breaks (``absent == 0``), never warps (no pose-to-pose jump,
+  no collapse to a representative matrix), and the court corners stay inside
+  a 2.0 px median error.
+
+Plus the primitives the plan names: ``_estimate_interframe_rotation`` recovers
+a known small pan from two frames and comes back honest (zero confidence) on
+a frame with no structure, and the continuous labelling separates
+``POSE_LOCKED`` / ``POSE_COASTING`` / ``POSE_ABSENT`` with a per-frame marginal
+covariance on every pose.
+
+Frames are rendered analytically from a known ``(rig, pose)`` like
+``test_ridge.py`` and ``test_bundle.py`` do, so the true line centres are the
+projected 3D markings themselves.
+"""
+
+import itertools
+
+import cv2
+import numpy as np
+import pytest
+
+from tennis_analytics.court.geometry import court_keypoints, court_markings_3d
+from tennis_analytics.court.rig import (
+    POSE_ABSENT,
+    POSE_COASTING,
+    POSE_LOCKED,
+    FrameCameraPose,
+    SegmentRig,
+    pixel_to_plane_m,
+    project_points_3d,
+)
+from tennis_analytics.court.trajectory import track_segment_rotations
+
+# ---------------------------------------------------------------------------
+# synthetic scene (same analytic renderer as test_ridge / test_bundle)
+# ---------------------------------------------------------------------------
+
+SHAPE = (360, 640)
+CAM_POS_M = (0.0, -22.0, 8.0)
+TARGET_M = (0.0, -1.0, 0.0)
+FOCAL_PX = 520.0
+FPS = 25.0
+FAR_BASELINE_M = (0.0, 11.885, 0.0)
+
+
+def _look_at_rotvec(cam_pos_m, target_m):
+    """Rodrigues vector of a world->camera rotation whose ``+z_c`` aims at the target."""
+    cam = np.asarray(cam_pos_m, dtype=float)
+    target = np.asarray(target_m, dtype=float)
+    z_axis = target - cam
+    z_axis /= np.linalg.norm(z_axis)
+    x_axis = np.array([1.0, 0.0, 0.0])
+    x_axis = x_axis - float(x_axis @ z_axis) * z_axis
+    x_axis /= np.linalg.norm(x_axis)
+    y_axis = np.cross(z_axis, x_axis)
+    R = np.vstack([x_axis, y_axis, z_axis])
+    assert np.isclose(np.linalg.det(R), 1.0)
+    return cv2.Rodrigues(R)[0].reshape(3)
+
+
+def _rig() -> SegmentRig:
+    return SegmentRig(
+        segment_id=0,
+        start_s=0.0,
+        end_s=10.0,
+        camera_pos_m=CAM_POS_M,
+        base_focal_px=FOCAL_PX,
+        k1=0.0,
+        image_shape=SHAPE,
+    )
+
+
+def _pose(rotvec, t_s: float) -> FrameCameraPose:
+    return FrameCameraPose(
+        t_s=t_s, segment_id=0, rotvec_rad=tuple(float(v) for v in np.asarray(rotvec).ravel())
+    )
+
+
+def _panned(pose: FrameCameraPose, yaw_rad: float) -> FrameCameraPose:
+    """The pose turned ``yaw_rad`` about the world vertical through the camera."""
+    R = cv2.Rodrigues(np.array([0.0, 0.0, -yaw_rad]))[0]
+    base = cv2.Rodrigues(np.asarray(pose.rotvec_rad, dtype=float))[0]
+    return _pose(cv2.Rodrigues(base @ R)[0].reshape(3), t_s=pose.t_s)
+
+
+def _shaken(pose: FrameCameraPose, delta_rad) -> FrameCameraPose:
+    """The pose jittered by ``delta_rad`` in camera coordinates (handheld shake)."""
+    jitter = cv2.Rodrigues(np.asarray(delta_rad, dtype=float))[0]
+    base = cv2.Rodrigues(np.asarray(pose.rotvec_rad, dtype=float))[0]
+    return _pose(cv2.Rodrigues(jitter @ base)[0].reshape(3), t_s=pose.t_s)
+
+
+def _point_segment_distance(points: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    ab = b - a
+    denom = float(ab @ ab)
+    t = np.clip(((points - a) @ ab) / denom, 0.0, 1.0) if denom > 0.0 else np.zeros(len(points))
+    return np.linalg.norm(points - (a + t[:, np.newaxis] * ab), axis=1)
+
+
+def _marking_width_px(rig, pose, marking) -> float:
+    direction = np.asarray(marking.p1, dtype=float) - np.asarray(marking.p0, dtype=float)
+    direction /= np.linalg.norm(direction)
+    offset = (
+        np.array([0.0, 0.0, 1.0])
+        if marking.p0[2] > 0.0
+        else np.array([-direction[1], direction[0], 0.0])
+    )
+    mid = (np.asarray(marking.p0, dtype=float) + np.asarray(marking.p1, dtype=float)) / 2.0
+    plus, _ = project_points_3d(mid + 0.5 * marking.width_m * offset, rig, pose)
+    minus, _ = project_points_3d(mid - 0.5 * marking.width_m * offset, rig, pose)
+    return float(np.clip(np.linalg.norm(plus[0] - minus[0]), 1.2, 14.0))
+
+
+def _render(rig, pose) -> np.ndarray:
+    """Grey-green court with every marking drawn at its true subpixel place."""
+    height, width = rig.image_shape
+    grid_v, grid_u = np.mgrid[0:height, 0:width]
+    pixels = np.column_stack([grid_u.ravel(), grid_v.ravel()]).astype(float)
+    image = np.full(height * width, 120.0)
+    for marking in court_markings_3d():
+        ends, _ = project_points_3d(np.array([marking.p0, marking.p1]), rig, pose)
+        if not np.isfinite(ends).all():
+            continue
+        line_width = _marking_width_px(rig, pose, marking)
+        distance = _point_segment_distance(pixels, ends[0], ends[1])
+        ramp = np.clip(line_width / 2.0 + 0.5 - distance, 0.0, 1.0)
+        np.maximum(image, 120.0 + ramp * (235.0 - 120.0), out=image)
+    return image.reshape(height, width).astype(np.uint8)
+
+
+def _noisy(frame: np.ndarray, rng, sigma: float) -> np.ndarray:
+    noise = rng.normal(0.0, sigma, frame.shape)
+    return np.clip(frame.astype(np.float64) + noise, 0, 255).astype(np.uint8)
+
+
+def _corner_errors(pose_true: FrameCameraPose, pose_tracked: FrameCameraPose) -> np.ndarray:
+    template = np.array([[kp.xy_m[0], kp.xy_m[1], 0.0] for kp in court_keypoints()])
+    truth, _ = project_points_3d(template, _rig(), pose_true)
+    tracked, _ = project_points_3d(template, _rig(), pose_tracked)
+    return np.linalg.norm(truth - tracked, axis=1)
+
+
+def _anchor_poses(true_poses, times):
+    """The true poses at the requested anchor times, as bundle would hand them over."""
+    return [true_poses[round(t * FPS)] for t in times]
+
+
+# ---------------------------------------------------------------------------
+# _estimate_interframe_rotation
+# ---------------------------------------------------------------------------
+
+
+def test_interframe_rotation_recovers_a_known_pan():
+    from tennis_analytics.court import trajectory
+
+    rig = _rig()
+    pose_a = _pose(_look_at_rotvec(CAM_POS_M, TARGET_M), t_s=0.0)
+    pose_b = _panned(pose_a, np.radians(0.3))
+    frame_a = _render(rig, pose_a)
+    frame_b = _render(rig, pose_b)
+
+    dR, confidence = trajectory._estimate_interframe_rotation(frame_a, frame_b, rig, pose_a, pose_b)
+
+    assert dR.shape == (3, 3)
+    np.testing.assert_allclose(dR @ dR.T, np.eye(3), atol=1e-9)
+    assert np.isclose(np.linalg.det(dR), 1.0)
+    # The true inter-frame map is R_b R_a^T (camera coords of frame a -> frame b).
+    R_a = cv2.Rodrigues(np.asarray(pose_a.rotvec_rad, dtype=float))[0]
+    R_b = cv2.Rodrigues(np.asarray(pose_b.rotvec_rad, dtype=float))[0]
+    true_dR = R_b @ R_a.T
+    angle_err = float(np.linalg.norm(cv2.Rodrigues(dR @ true_dR.T)[0]))
+    assert np.degrees(angle_err) < 0.05, f"pan recovered {np.degrees(angle_err):.4f} deg off"
+    assert confidence > 0.5, f"inlier confidence {confidence:.2f}"
+
+
+def test_interframe_rotation_on_a_blank_frame_is_honest():
+    from tennis_analytics.court import trajectory
+
+    rig = _rig()
+    pose = _pose(_look_at_rotvec(CAM_POS_M, TARGET_M), t_s=0.0)
+    blank = np.full(SHAPE, 120, dtype=np.uint8)
+
+    dR, confidence = trajectory._estimate_interframe_rotation(blank, blank, rig, pose, pose)
+
+    assert confidence == pytest.approx(0.0)
+    np.testing.assert_allclose(dR, np.eye(3), atol=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# mandated scenario 1: tripod + white noise, far baseline jitter < 0.015 m
+# ---------------------------------------------------------------------------
+
+
+def test_tripod_white_noise_far_baseline_jitter_below_15mm():
+    """The mandated jitter case: median frame-to-frame back-projection shift."""
+    rng = np.random.default_rng(5)
+    rig = _rig()
+    pose_true = _pose(_look_at_rotvec(CAM_POS_M, TARGET_M), t_s=0.0)
+    clean = _render(rig, pose_true)
+
+    n_frames = 50
+    times = [i / FPS for i in range(n_frames)]
+    frames = [(t, _noisy(clean, rng, 4.0)) for t in times]
+    anchors = [_pose(pose_true.rotvec_rad, t_s=0.0), _pose(pose_true.rotvec_rad, t_s=times[-1])]
+
+    poses = track_segment_rotations(frames, rig, anchors)
+
+    assert len(poses) == n_frames
+    # The pixel the far baseline centre really occupies (the scene is static).
+    pixel, _ = project_points_3d(np.array([FAR_BASELINE_M]), rig, pose_true)
+    ground = pixel_to_plane_m(pixel, rig, poses[0])
+    assert np.isfinite(ground).all(), "far baseline pixel does not back-project"
+
+    positions = np.array(
+        [pixel_to_plane_m(pixel, rig, pose)[0, :2] for pose in poses]
+    )
+    assert np.isfinite(positions).all()
+    steps = np.linalg.norm(np.diff(positions, axis=0), axis=1)
+    jitter = float(np.median(steps))
+    assert jitter < 0.015, f"far baseline jitter median {jitter * 1000:.1f} mm"
+
+    # A tripod on a static scene must stay locked the whole time.
+    assert all(pose.state == POSE_LOCKED for pose in poses)
+
+
+# ---------------------------------------------------------------------------
+# mandated scenario 2: sinusoidal pan + shake + 0.6 s blur, no absent, no warp
+# ---------------------------------------------------------------------------
+
+
+def _pan_scene():
+    """Sinusoidal yaw pan with handheld shake and a 0.6 s full-frame blur."""
+    rng = np.random.default_rng(17)
+    rig = _rig()
+    base = _pose(_look_at_rotvec(CAM_POS_M, TARGET_M), t_s=0.0)
+
+    n_frames = 150
+    blur_start, blur_stop = 60, 75  # 0.6 s at 25 fps
+    frames, true_poses = [], []
+    for index in range(n_frames):
+        t_s = index / FPS
+        yaw = np.radians(6.0) * np.sin(2.0 * np.pi * t_s / 6.0)
+        shake = np.radians(0.05) * rng.normal(0.0, 1.0, 3)
+        pose = _shaken(_panned(base, yaw), shake)
+        pose = _pose(pose.rotvec_rad, t_s=t_s)
+        frame = _render(rig, pose)
+        if blur_start <= index < blur_stop:
+            frame = cv2.GaussianBlur(frame, (0, 0), 14.0)
+        frames.append((t_s, frame))
+        true_poses.append(pose)
+    return rig, frames, true_poses
+
+
+def _rotation_step_deg(first: FrameCameraPose, second: FrameCameraPose) -> float:
+    R1 = cv2.Rodrigues(np.asarray(first.rotvec_rad, dtype=float))[0]
+    R2 = cv2.Rodrigues(np.asarray(second.rotvec_rad, dtype=float))[0]
+    return float(np.degrees(np.linalg.norm(cv2.Rodrigues(R2 @ R1.T)[0])))
+
+
+def test_pan_shake_and_blur_never_breaks_or_warps_the_track():
+    """The mandated pan/shake/blur case: absent == 0, warp jumps == 0, corners < 2 px."""
+    rig, frames, true_poses = _pan_scene()
+    anchors = _anchor_poses(true_poses, [0.0, 1.2, 2.4, 3.6, 4.8, 5.6])
+
+    poses = track_segment_rotations(frames, rig, anchors)
+
+    assert len(poses) == len(frames)
+    assert [pose.t_s for pose in poses] == pytest.approx([t for t, _ in frames])
+
+    # Never absent: a 0.6 s blur is a coast, not a loss of the court.
+    absent = sum(1 for pose in poses if pose.state == POSE_ABSENT)
+    assert absent == 0, f"{absent} frames labelled absent"
+
+    # Never warps: no pose-to-pose jump beyond the physical pan+shake rate,
+    # and no collapse onto a representative (identity) matrix.
+    for first, second in itertools.pairwise(poses):
+        step = _rotation_step_deg(first, second)
+        assert step < 0.6, f"warp jump of {step:.2f} deg at t={second.t_s:.2f}"
+    for pose in poses:
+        assert np.linalg.norm(pose.rotvec_rad) > 1e-3, "pose collapsed to identity"
+
+    # Corner accuracy: median over frames of the mean corner error < 2.0 px.
+    medians = []
+    for pose, pose_true in zip(poses, true_poses):
+        errors = _corner_errors(pose_true, pose)
+        assert np.isfinite(errors).all()
+        medians.append(float(errors.mean()))
+    corner_median = float(np.median(medians))
+    assert corner_median < 2.0, f"corner median error {corner_median:.2f} px"
+
+    # The blur window coasts (or stays locked on residual contrast) but the
+    # clean majority of frames are locked.
+    locked = sum(1 for pose in poses if pose.state == POSE_LOCKED)
+    assert locked > 0.8 * len(poses), f"only {locked}/{len(poses)} frames locked"
+
+
+# ---------------------------------------------------------------------------
+# labelling and covariance
+# ---------------------------------------------------------------------------
+
+
+def test_labels_separate_locked_coasting_and_absent():
+    """A 0.5 s flicker coasts; a 3 s court loss is absent; the rest locks."""
+    rig = _rig()
+    pose_true = _pose(_look_at_rotvec(CAM_POS_M, TARGET_M), t_s=0.0)
+    clean = _render(rig, pose_true)
+    blank = np.full(SHAPE, 120, dtype=np.uint8)
+
+    n_frames = 250
+    flicker = (50, 63)  # 0.5 s
+    gone = (120, 197)  # 3.1 s
+    frames = []
+    for index in range(n_frames):
+        t_s = index / FPS
+        frame = blank if flicker[0] <= index < flicker[1] or gone[0] <= index < gone[1] else clean
+        frames.append((t_s, frame))
+    anchors = [_pose(pose_true.rotvec_rad, t_s=0.0), _pose(pose_true.rotvec_rad, t_s=(n_frames - 1) / FPS)]
+
+    poses = track_segment_rotations(frames, rig, anchors)
+
+    states = [pose.state for pose in poses]
+    # Court frames lock.
+    for index in list(range(20, 45)) + list(range(80, 105)):
+        assert states[index] == POSE_LOCKED, f"frame {index}: {states[index]}"
+    # The short flicker coasts — it must never be called absent.
+    assert all(states[i] == POSE_COASTING for i in range(*flicker)), states[flicker[0] : flicker[1]]
+    # The long absence is absent in its interior.
+    assert all(states[i] == POSE_ABSENT for i in range(gone[0] + 10, gone[1] - 10))
+    # And the camera never jumps to a representative matrix while coasting:
+    # the tripod held still, so every pose stays near the true one.
+    for pose in poses:
+        step = _rotation_step_deg(pose_true, pose)
+        assert step < 1.0, f"pose at t={pose.t_s:.2f} drifted {step:.2f} deg"
+
+
+def test_every_pose_carries_a_marginal_covariance():
+    """rot_cov is a symmetric PSD (3, 3) and grows where support drops."""
+    rig, frames, true_poses = _pan_scene()
+    anchors = _anchor_poses(true_poses, [0.0, 2.4, 5.6])
+
+    poses = track_segment_rotations(frames, rig, anchors)
+
+    locked_traces, coasting_traces = [], []
+    for pose in poses:
+        cov = pose.rot_cov
+        assert cov is not None, f"no rot_cov at t={pose.t_s:.2f}"
+        assert cov.shape == (3, 3)
+        np.testing.assert_allclose(cov, cov.T, atol=1e-12)
+        assert np.linalg.eigvalsh(cov).min() > -1e-12
+        trace = float(np.trace(cov))
+        assert 0.0 < trace < 1e-2
+        if pose.state == POSE_LOCKED:
+            locked_traces.append(trace)
+        elif pose.state == POSE_COASTING:
+            coasting_traces.append(trace)
+    assert locked_traces, "no locked frames to compare covariance against"
+    if coasting_traces:
+        assert np.median(coasting_traces) > np.median(locked_traces), (
+            "coasting covariance must exceed locked covariance"
+        )
