@@ -57,6 +57,7 @@ from tennis_analytics.court.rig import (
     MIN_CAMERA_HEIGHT_M,
     FrameCameraPose,
     SegmentRig,
+    focal_at,
     project_points_3d,
 )
 from tennis_analytics.io.video import iter_frames_window, probe
@@ -79,6 +80,17 @@ HIST_BINS = (8, 8)
 # re-runs the seconds-costing initializer only when that check fails.
 LOCK_CHECK_HALF_WINDOW_PX = 24
 LOCK_CHECK_MIN_MEAN_SUPPORT = 0.40
+# One damped Gauss-Newton step of the head onto the lines the frame shows.
+# The clamp is set against the fastest pan the corridor should be able to
+# track: 0.05 rad ~ 2.9 deg per 1 Hz frame, well above an operator's turn yet
+# small enough that a sample answering for a neighbouring line cannot swing
+# the pose onto it. Near the horizon a corridor can answer for a strong
+# neighbouring ridge (the net tape for the far baseline) with full weight, so
+# the solve is Huber-IRLS: the wrong-ridge residuals are bounded and the
+# majority of honest samples still fixes the head.
+LOCK_NUDGE_MAX_STEP_RAD = 0.05
+LOCK_NUDGE_HUBER_PX = 1.5
+LOCK_NUDGE_IRLS_ROUNDS = 4
 
 # Bundle adjustment.
 MAX_ANCHORS = 16
@@ -122,13 +134,22 @@ LSMR_MAXITER = 2000
 
 @dataclass(frozen=True)
 class RigSegment:
-    """One continuous court-visible stretch of video and its rig starting point."""
+    """One continuous court-visible stretch of video and its rig starting point.
+
+    ``retained_frames`` and ``anchor_inits`` are filled only when the scan ran
+    with ``collect_frames=True``: evenly thinned grayscale frames of the
+    segment, each paired with the lock pose that explained it — the anchor
+    frames and per-frame initialisations :func:`refine_segment_rig` wants
+    without a second decode of the video.
+    """
 
     segment_id: int
     start_s: float
     end_s: float
     score: float
     rig_init: tuple[SegmentRig, FrameCameraPose] | None
+    anchor_inits: tuple[FrameCameraPose, ...] = ()
+    retained_frames: tuple[tuple[float, np.ndarray], ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -141,6 +162,17 @@ def _to_gray(frame: np.ndarray) -> np.ndarray:
     if frame.ndim == 3:
         return cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     return frame
+
+
+def _resolution_scale(rig: SegmentRig) -> float:
+    """Corridor windows are calibrated at 1920 px; grow them with the frame.
+
+    The same physical misalignment lands on twice as many pixels of a 4K
+    frame, so every fixed-pixel window — the lock check's, the bundle's —
+    has to scale against that reference, or a lock that is comfortable at
+    1080p reads as a lost court at 2160p.
+    """
+    return max(1.0, rig.image_shape[1] / 1920.0)
 
 
 def _signature(frame: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -235,6 +267,7 @@ def _segments_from_visibility(
     *,
     first_id: int,
     max_absent_gap_s: float,
+    retained: Sequence[tuple[float, np.ndarray, FrameCameraPose]] = (),
 ) -> list[RigSegment]:
     """Group court-visible sample times into segments, bridging short gaps."""
     if not visible:
@@ -245,6 +278,7 @@ def _segments_from_visibility(
     def close(run: list[float]) -> None:
         best_t = max(run, key=lambda t: visible[t][0])
         score, rig_init = visible[best_t]
+        matched = [entry for entry in retained if run[0] <= entry[0] <= run[-1]]
         segments.append(
             RigSegment(
                 segment_id=first_id + len(segments),
@@ -252,6 +286,8 @@ def _segments_from_visibility(
                 end_s=run[-1],
                 score=float(score),
                 rig_init=rig_init,
+                anchor_inits=tuple(entry[2] for entry in matched),
+                retained_frames=tuple((entry[0], entry[1]) for entry in matched),
             )
         )
 
@@ -292,25 +328,112 @@ def _record_window(
     return float(best.score), best.rig_init
 
 
+def _corridor_nudge(
+    rig: SegmentRig,
+    pose: FrameCameraPose,
+    measurements: Sequence,
+) -> FrameCameraPose:
+    """One damped Gauss-Newton step of the head onto the lines the frame shows.
+
+    Every corridor sample reports how far its predicted line centre sits from
+    the line the frame really shows, along that sample's normal. For a camera
+    that only turns, each sample's pixel is linear in the rotation
+    perturbation, so all markings and samples collapse into one 3x3 solve —
+    milliseconds that keep a slow pan inside the corridor instead of costing
+    the chunk another propose. The solve is Huber-IRLS because a corridor near
+    the horizon can answer for a strong neighbouring ridge at full weight,
+    and the step is clamped so no sample can jump the pose onto a line.
+    """
+    R = cv2.Rodrigues(np.asarray(pose.rotvec_rad, dtype=float))[0]
+    camera = np.asarray(rig.camera_pos_m, dtype=float)
+    focal = focal_at(rig, pose)
+    jac_rows: list[np.ndarray] = []
+    delta_rows: list[np.ndarray] = []
+    weight_rows: list[np.ndarray] = []
+    for meas in measurements:
+        y = (R @ (np.asarray(meas.points_xyz_m, dtype=float) - camera).T).T
+        deltas = np.asarray(meas.deltas_px, dtype=float)
+        weights = np.asarray(meas.weights, dtype=float)
+        ok = np.isfinite(deltas) & (weights > 0.0) & (y[:, 2] > 1e-6)
+        if not ok.any():
+            continue
+        y = y[ok]
+        normals = np.asarray(meas.normals, dtype=float)[ok]
+        y1, y2, y3 = y[:, 0], y[:, 1], y[:, 2]
+        # d(u, v)/d(delta) for y -> y + delta x y with u = f y1/y3, v = f y2/y3.
+        du = np.stack(
+            [
+                -focal * y1 * y2 / y3**2,
+                focal * (1.0 + y1**2 / y3**2),
+                -focal * y2 / y3,
+            ],
+            axis=1,
+        )
+        dv = np.stack(
+            [
+                -focal * (1.0 + y2**2 / y3**2),
+                focal * y1 * y2 / y3**2,
+                focal * y1 / y3,
+            ],
+            axis=1,
+        )
+        jac_rows.append(normals[:, 0:1] * du + normals[:, 1:2] * dv)
+        delta_rows.append(deltas[ok])
+        weight_rows.append(weights[ok])
+    if not jac_rows:
+        return pose
+    jac = np.vstack(jac_rows)
+    delta_px = np.concatenate(delta_rows)
+    sample_weights = np.concatenate(weight_rows)
+
+    step = np.zeros(3)
+    for _ in range(LOCK_NUDGE_IRLS_ROUNDS):
+        residual = delta_px - jac @ step
+        mad = float(np.median(np.abs(residual - np.median(residual))))
+        scale = max(LOCK_NUDGE_HUBER_PX, 1.4826 * mad)
+        robust = sample_weights * np.minimum(
+            1.0, scale / np.maximum(np.abs(residual), 1e-9)
+        )
+        jtj = jac.T @ (robust[:, None] * jac)
+        jtr = jac.T @ (robust * delta_px)
+        damped = jtj + np.eye(3) * (1e-3 * float(np.trace(jtj)) / 3.0 + 1e-9)
+        step = np.linalg.solve(damped, jtr)
+        norm = float(np.linalg.norm(step))
+        if norm > LOCK_NUDGE_MAX_STEP_RAD:
+            step *= LOCK_NUDGE_MAX_STEP_RAD / norm
+    rotated = cv2.Rodrigues(step)[0] @ R
+    return replace(
+        pose, rotvec_rad=tuple(float(v) for v in cv2.Rodrigues(rotated)[0].ravel())
+    )
+
+
 def _corridor_lock_holds(
     frame: np.ndarray,
     rig_init: tuple[SegmentRig, FrameCameraPose],
-) -> bool:
-    """True when the locked rig still explains where the lines are.
+) -> tuple[SegmentRig, FrameCameraPose] | None:
+    """The lock the next frame wants, or ``None`` when the court is lost.
 
     A wide corridor tolerates a small tripod drift or a slow pan; a frame
     whose mean corridor support falls under ``LOCK_CHECK_MIN_MEAN_SUPPORT``
     has either lost the court or moved too far for the lock to still be
-    trusted, and the chunk has to ask the initializer again.
+    trusted, and the chunk has to ask the initializer again. A frame that
+    holds does not return the frozen pose it was asked about: the corridor
+    already knows where the lines really are, so the head is nudged onto them
+    and the lock follows the pan instead of waiting to be lost by it.
     """
     rig, pose = rig_init
     measurements = measure_corridor_profiles(
-        _to_gray(frame), rig, pose, half_window_px=LOCK_CHECK_HALF_WINDOW_PX
+        _to_gray(frame),
+        rig,
+        pose,
+        half_window_px=round(LOCK_CHECK_HALF_WINDOW_PX * _resolution_scale(rig)),
     )
     if not measurements:
-        return False
+        return None
     mean_support = float(np.mean([meas.support for meas in measurements]))
-    return mean_support >= LOCK_CHECK_MIN_MEAN_SUPPORT
+    if mean_support < LOCK_CHECK_MIN_MEAN_SUPPORT:
+        return None
+    return rig, _corridor_nudge(rig, pose, measurements)
 
 
 def discover_rig_segments(
@@ -323,6 +446,8 @@ def discover_rig_segments(
     stride_samples: int = STRIDE_SAMPLES,
     hist_corr_max: float = CUT_HIST_CORREL_MAX,
     edge_diff_min: float = CUT_EDGE_DIFF_MIN,
+    collect_frames: bool = False,
+    max_retained_frames: int = 49,
 ) -> list[RigSegment]:
     """Scan a video at 1 Hz and return its court-visible rig segments.
 
@@ -334,10 +459,17 @@ def discover_rig_segments(
     becomes the chunk's active lock: every later frame is confirmed through
     :func:`measure_corridor_profiles` instead of ``initializer.propose``,
     and only a frame the corridor can no longer explain (court lost or
-    panned far away) sends the window back to the initializer. Visible spans
+    panned far away) sends the window back to the initializer. A frame that
+    holds does not keep the lock frozen: the corridor nudges its pose onto
+    the lines the frame really shows, so a slow pan stays one lock and every
+    ``visible`` entry carries the pose of its own instant. Visible spans
     separated by ``max_absent_gap_s`` or more become separate segments,
     shorter gaps are bridged. Camera motion never splits a segment — only
-    cuts and court absence do.
+    cuts and court absence do. With ``collect_frames=True`` each locked
+    frame also joins a per-chunk retention buffer, whose stride doubles
+    whenever the buffer would pass ``max_retained_frames``: memory stays
+    bounded while coverage stays even, and the kept frames and their poses
+    ride out on the segment for :func:`refine_segment_rig`.
     """
     info = probe(video)
     segments: list[RigSegment] = []
@@ -345,18 +477,40 @@ def discover_rig_segments(
     window: deque[tuple[float, np.ndarray]] = deque()
     lock: tuple[float, tuple[SegmentRig, FrameCameraPose]] | None = None
     previous_signature: tuple[np.ndarray, np.ndarray] | None = None
+    retained: list[tuple[float, np.ndarray, FrameCameraPose]] = []
+    keep_state = [0, 1]  # locked frames seen, current keep-every-n stride
+
+    def retain(t: float, frame: np.ndarray, pose: FrameCameraPose) -> None:
+        if retained and retained[-1][0] >= float(t):
+            return
+        seen, stride = keep_state
+        keep_state[0] = seen + 1
+        if seen % stride:
+            return
+        retained.append((float(t), _to_gray(frame), pose))
+        if len(retained) > max_retained_frames:
+            retained[:] = retained[::2]
+            keep_state[1] = stride * 2
 
     def close_chunk() -> None:
         nonlocal visible, lock
-        _record_window(initializer, window, visible)
+        credited = _record_window(initializer, window, visible)
+        if collect_frames and not retained and credited is not None and window:
+            wt, wf = window[len(window) // 2]
+            retain(float(wt), wf, credited[1][1])
         segments.extend(
             _segments_from_visibility(
-                visible, first_id=len(segments), max_absent_gap_s=max_absent_gap_s
+                visible,
+                first_id=len(segments),
+                max_absent_gap_s=max_absent_gap_s,
+                retained=retained,
             )
         )
         visible = {}
         window.clear()
         lock = None
+        retained.clear()
+        keep_state[:] = [0, 1]
 
     for t, frame in iter_frames_window(
         video, start_s=0.0, stop_s=info.duration_s, step_s=coarse_step_s
@@ -371,12 +525,17 @@ def discover_rig_segments(
             close_chunk()
         previous_signature = signature
 
-        if lock is not None and _corridor_lock_holds(frame, lock[1]):
-            previous = visible.get(float(t))
-            if previous is None or lock[0] > previous[0]:
-                visible[float(t)] = (lock[0], lock[1])
-            window.clear()
-            continue
+        if lock is not None:
+            held = _corridor_lock_holds(frame, lock[1])
+            if held is not None:
+                lock = (lock[0], held)
+                previous = visible.get(float(t))
+                if previous is None or lock[0] > previous[0]:
+                    visible[float(t)] = (lock[0], held)
+                if collect_frames:
+                    retain(float(t), frame, held[1])
+                window.clear()
+                continue
 
         window.append((float(t), frame))
         if len(window) >= window_samples:
@@ -464,6 +623,7 @@ def refine_segment_rig(
     rig_init: SegmentRig,
     pose_init: FrameCameraPose,
     *,
+    init_poses: Sequence[FrameCameraPose] | None = None,
     max_anchors: int = MAX_ANCHORS,
     allow_zoom: bool = False,
     half_window_px: int = 16,
@@ -476,7 +636,11 @@ def refine_segment_rig(
     ``frames`` are ``(t_s, gray or BGR)`` pairs from one segment; ``rig_init``
     and ``pose_init`` come from the segment's first-lock proposal. Up to
     ``max_anchors`` frames with the highest corridor support, spread over the
-    time span, become anchors. The shared variables are ``(Cx, Cy, Cz,
+    time span, become anchors. ``init_poses`` — the per-time poses a following
+    lock recorded, ``RigSegment.anchor_inits`` — start each frame on its own
+    rotation: on a panned segment the broadcast ``pose_init`` leaves the late
+    frames tens of pixels outside the corridor and their anchors are lost,
+    while each pose nearest a frame's time keeps that frame measurable. The shared variables are ``(Cx, Cy, Cz,
     log f0, k1)``; every anchor adds its rotation vector and, when
     ``allow_zoom``, a log zoom tied to a zero sum. Each round measures the
     corridors once, folds every usable reading into a fixed observed point
@@ -496,13 +660,20 @@ def refine_segment_rig(
     times = [float(t) for t, _ in frames]
     grays = [_to_gray(frame) for _, frame in frames]
     n_markings = len(court_markings_3d(include_net=True))
+    scale = _resolution_scale(rig_init)
 
-    init_poses = [replace(pose_init, t_s=t) for t in times]
+    if init_poses:
+        start_poses = [
+            replace(min(init_poses, key=lambda p: abs(p.t_s - t)), t_s=t)
+            for t in times
+        ]
+    else:
+        start_poses = [replace(pose_init, t_s=t) for t in times]
     init_measurements = measure_corridor_profiles(
         np.stack(grays),
         rig_init,
-        init_poses,
-        half_window_px=half_window_px,
+        start_poses,
+        half_window_px=round(half_window_px * scale),
         samples_per_line=samples_per_line,
     )
     supports = _per_frame_support(init_measurements, len(frames), n_markings)
@@ -627,7 +798,11 @@ def refine_segment_rig(
             *rig_init.camera_pos_m,
             math.log(rig_init.base_focal_px),
             rig_init.k1,
-            *[value for _ in range(n_anchors) for value in pose_init.rotvec_rad],
+            *[
+                value
+                for anchor in anchors
+                for value in start_poses[anchor].rotvec_rad
+            ],
             *([0.0] * zoom_cols),
         ]
     )
@@ -645,7 +820,8 @@ def refine_segment_rig(
         ]
     )
     sparsity = _jac_sparsity(n_anchors, n_markings, samples_per_line, allow_zoom)
-    window = half_window_px
+    window = round(half_window_px * scale)
+    fine_floor_px = round(FINE_WINDOW_MIN_PX * scale)
     for round_index in range(max(1, ba_iterations)):
         if round_index:
             # Coarse to fine: once the model sits within a pixel or two, a
@@ -654,7 +830,7 @@ def refine_segment_rig(
             # round re-reads the corridors from the current model, so a sample
             # that answered for the wrong line last round gets a fresh, correct
             # reading now -- the schedule has to keep tightening for that.
-            window = max(FINE_WINDOW_MIN_PX, window // FINE_WINDOW_DIVISOR)
+            window = max(fine_floor_px, window // FINE_WINDOW_DIVISOR)
         # scipy scales every finite difference by |x|, so a variable parked at
         # exactly zero -- k1 from a distortion-free start, a fresh zoom --
         # would get a zero step and a dead Jacobian column.

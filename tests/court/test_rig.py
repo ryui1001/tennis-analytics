@@ -8,6 +8,8 @@ frame (``+x_c`` right, ``+y_c`` down, ``+z_c`` along the optical axis) with
 ``P_c = R @ (P_w - C)``.
 """
 
+import math
+
 import cv2
 import numpy as np
 import pytest
@@ -43,6 +45,7 @@ from tennis_analytics.court.rig import (
     pose_to_ground_homography,
     project_points_3d,
     rodrigues_to_matrix,
+    rotvecs_to_matrices,
 )
 
 IMAGE_SHAPE = (1080, 1920)
@@ -482,3 +485,41 @@ def test_frame_pose_defaults_to_a_locked_full_support_pose() -> None:
     assert pose.support == 1.0
     assert pose.inlier_lines == 9
     assert pose.rot_cov is None
+
+
+def test_rotvecs_to_matrices_matches_the_scalar_conversion() -> None:
+    """The batched Rodrigues conversion is bit-close to ``rodrigues_to_matrix``.
+
+    Assembly vectorises the corridor residual over thousands of frames, so a
+    systematic difference from the scalar path would bias every Jacobian built
+    from it. The set covers the cases the tracker actually feeds: zero motion,
+    ordinary pan/tilt, sub-milliradian drift and rotations near pi.
+    """
+    rng = np.random.default_rng(20261127)
+    rotvecs = [np.zeros(3)]
+    rotvecs.extend(rng.normal(0.0, 0.3, size=(64, 3)))
+    rotvecs.extend(rng.normal(0.0, 1e-9, size=(8, 3)))
+    for angle in (math.pi - 1e-4, math.pi - 1e-7, -(math.pi - 1e-5)):
+        axis = rng.normal(size=3)
+        axis /= np.linalg.norm(axis)
+        rotvecs.append(axis * angle)
+    stack = np.asarray(rotvecs, dtype=float)
+
+    batched = rotvecs_to_matrices(stack)
+    assert batched.shape == (len(stack), 3, 3)
+    for i, rotvec in enumerate(stack):
+        expected = rodrigues_to_matrix(rotvec)
+        assert np.max(np.abs(batched[i] - expected)) < 1e-12, f"row {i} norm {np.linalg.norm(rotvec)}"
+
+
+def test_rotvecs_to_matrices_stays_orthonormal_through_the_small_angle_branch() -> None:
+    """Near-zero vectors take the Taylor branch and still give valid rotations."""
+    rng = np.random.default_rng(7)
+    stack = rng.normal(0.0, 1e-9, size=(32, 3))
+    batched = rotvecs_to_matrices(stack)
+    identity = np.eye(3)
+    for i, rotvec in enumerate(stack):
+        expected = rodrigues_to_matrix(rotvec)
+        assert np.max(np.abs(batched[i] - expected)) < 1e-12
+        assert np.max(np.abs(batched[i].T @ batched[i] - identity)) < 1e-12
+        assert np.isfinite(batched[i]).all()

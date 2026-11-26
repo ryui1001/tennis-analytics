@@ -341,15 +341,32 @@ def reacquire_lost_slots(
     team_a_lost = [s for s in lost if s.team == "A"]
     team_b_lost = [s for s in lost if s.team == "B"]
 
+    # With at least one player still live the halves are known, so a box on
+    # the opponents' half is never this player's return. Under a full-court
+    # loss nobody is live to pin the halves, and the paired assignment below
+    # reads the sides from the kit instead, so the guard stays off there.
+    sides: dict[int, int | None] = {
+        slot.slot_id: None
+        if full_court
+        else _team_side(slot.team, slots, flipped=slot.end_switch_parity % 2 == 1)
+        for slot in lost
+    }
+
     scores: dict[tuple[int, int], float] = {}
     for slot in lost:
         team_lost_count = len(team_a_lost) if slot.team == "A" else len(team_b_lost)
         use_full = full_court or team_lost_count == 2
+        side = sides[slot.slot_id]
         for index, obs in enumerate(candidates):
-            if use_full:
-                scores[(slot.slot_id, index)] = _full_reacquire_score(slot, obs)
-            else:
+            if not use_full:
                 scores[(slot.slot_id, index)] = _continuous_reacquire_score(slot, obs, slots)
+            elif side is not None and obs.contact_m is not None and side * obs.contact_m[1] < -1.0:
+                # The kit-driven pair scoring carries no side guard of its
+                # own: with live opponents holding that half, a box there is
+                # somebody else whatever the kit says.
+                scores[(slot.slot_id, index)] = 0.0
+            else:
+                scores[(slot.slot_id, index)] = _full_reacquire_score(slot, obs)
 
     if full_court and len(candidates) >= 4:
         taken: dict[int, int] = _best_team_paired_one_to_one(lost, candidates, scores)
@@ -379,11 +396,20 @@ def reacquire_lost_slots(
 
         if remaining_lost:
             used_cands = set(taken.values())
-            avail_scores = {
-                k: v
-                for k, v in scores.items()
-                if k[0] in [s.slot_id for s in remaining_lost] and k[1] not in used_cands
-            }
+            remaining_ids = {s.slot_id for s in remaining_lost}
+            avail_scores: dict[tuple[int, int], float] = {}
+            for (slot_id, index), value in scores.items():
+                if slot_id not in remaining_ids or index in used_cands:
+                    continue
+                side = sides.get(slot_id)
+                obs = candidates[index]
+                if (
+                    side is not None
+                    and obs.contact_m is not None
+                    and side * obs.contact_m[1] < -1.0
+                ):
+                    value = 0.0
+                avail_scores[(slot_id, index)] = value
             more_taken = _best_one_to_one(remaining_lost, avail_scores)
             taken.update(more_taken)
 

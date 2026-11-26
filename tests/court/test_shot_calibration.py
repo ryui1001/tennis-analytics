@@ -11,8 +11,16 @@ from tennis_analytics.court.bundle import RigSegment
 from tennis_analytics.court.calibration import calibrate_shot
 from tennis_analytics.court.geometry import court_markings
 from tennis_analytics.court.homography import court_to_image, quadrilateral_homography
+from tennis_analytics.court.initializers import FrameProposal
 from tennis_analytics.court.lines import court_line_mask
 from tennis_analytics.court.rig import FrameCameraPose, SegmentRig
+from tennis_analytics.court.track_io import (
+    CourtTrack,
+    TrackSegment,
+    court_track_cache_path,
+    load_court_track,
+    save_court_track,
+)
 from tennis_analytics.pose import shot_calibration
 from tennis_analytics.video.shots import Shot
 
@@ -241,7 +249,7 @@ def test_ensure_court_track_streams_frames_instead_of_materializing_them(
         raise AssertionError("the batch tracker must not receive the segment's frames")
 
     monkeypatch.setattr(shot_calibration, "build_initializer", lambda mode: "initializer")
-    monkeypatch.setattr(shot_calibration, "discover_rig_segments", lambda v, init: [segment])
+    monkeypatch.setattr(shot_calibration, "discover_rig_segments", lambda v, init, **kw: [segment])
     monkeypatch.setattr(shot_calibration, "iter_frames_window", fake_window)
     monkeypatch.setattr(shot_calibration, "refine_segment_rig", fake_refine)
     monkeypatch.setattr(
@@ -277,3 +285,202 @@ def test_ensure_court_track_streams_frames_instead_of_materializing_them(
     assert anchor_call["step_s"] == pytest.approx(max(1.0, 100.0 / 48.0))
     assert (tracking_call["start_s"], tracking_call["stop_s"]) == (0.0, 100.0)
     assert tracking_call["step_s"] == pytest.approx(1.0 / 15.0)
+
+
+# ---------------------------------------------------------------------------
+# ensure_court_track: cache bypass, retained anchors, relock wiring
+# ---------------------------------------------------------------------------
+
+
+def _install_fake_pipeline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    segment: RigSegment,
+    poses: list[FrameCameraPose],
+    captured: dict,
+) -> None:
+    """Wire every heavy stage of ``ensure_court_track`` to a stub."""
+
+    def fake_window(path: Path, *, start_s: float, stop_s: float, step_s: float):
+        captured.setdefault("window_calls", []).append(
+            {"start_s": start_s, "stop_s": stop_s, "step_s": step_s}
+        )
+
+        def frames():
+            timestamp = start_s
+            while timestamp <= stop_s + 1e-9:
+                yield timestamp, np.zeros((8, 8, 3), np.uint8)
+                timestamp += step_s
+
+        return frames()
+
+    def fake_refine(frames, rig, pose, **kwargs):
+        captured["anchor_frames"] = list(frames)
+        captured["init_poses"] = kwargs.get("init_poses")
+        return rig, [_pose(0.0)]
+
+    def fake_streaming(frames, rig, anchors, **kwargs):
+        captured["streaming_kwargs"] = kwargs
+        next(iter(frames), None)  # open the lazy window the way the tracker would
+        return poses
+
+    monkeypatch.setattr(shot_calibration, "build_initializer", lambda mode: "initializer")
+    monkeypatch.setattr(
+        shot_calibration,
+        "discover_rig_segments",
+        lambda v, init, **kw: (captured.setdefault("discover_kwargs", []).append(kw), [segment])[1],
+    )
+    monkeypatch.setattr(shot_calibration, "iter_frames_window", fake_window)
+    monkeypatch.setattr(shot_calibration, "refine_segment_rig", fake_refine)
+    monkeypatch.setattr(
+        shot_calibration, "track_segment_rotations_streaming", fake_streaming, raising=False
+    )
+
+
+def test_ensure_court_track_force_rebuilds_an_existing_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``force=True`` must ignore a stale cache and overwrite it.
+
+    A track built by an older rig or tracker version keeps answering every
+    lookup from disk forever; the only way to rebuild it by hand is to delete
+    the file. ``force`` is that delete button, wired through the same call.
+    """
+    video = tmp_path / "clip.mp4"
+    cache = tmp_path / "cache"
+    path = court_track_cache_path(video, cache)
+    stale = CourtTrack(
+        video="clip.mp4", segments=(TrackSegment(rig=_rig(), poses=(_pose(0.0),)),)
+    )
+    save_court_track(stale, path)
+
+    segment = RigSegment(
+        segment_id=0, start_s=0.0, end_s=100.0, score=1.0, rig_init=(_rig(), _pose(0.0))
+    )
+    captured: dict = {}
+    fresh = [_pose(0.0), _pose(1.0)]
+    _install_fake_pipeline(tmp_path, monkeypatch, segment, fresh, captured)
+
+    track = shot_calibration.ensure_court_track(video, cache, target_hz=15.0, force=True)
+
+    assert "streaming_kwargs" in captured, "force=True did not re-run the per-frame pass"
+    assert len(track.segments[0].poses) == 2
+    assert len(load_court_track(path).segments[0].poses) == 2, "the cache was not overwritten"
+
+    # Without force the fresh cache answers again without touching the pipeline.
+    captured.pop("streaming_kwargs")
+    track = shot_calibration.ensure_court_track(video, cache, target_hz=15.0)
+    assert "streaming_kwargs" not in captured
+    assert len(track.segments[0].poses) == 2
+
+
+def test_ensure_court_track_reuses_the_retained_anchor_frames(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The scan's retained frames are the anchor pool - no second decode.
+
+    ``discover_rig_segments(collect_frames=True)`` already thinned grayscale
+    frames and recorded a lock pose for each; re-decoding the same pool here
+    would double the pass over the video for nothing, and dropping the
+    per-frame lock poses would throw away the only starts that keep a panned
+    segment's late anchors inside the corridor.
+    """
+    retained = (
+        (0.0, np.zeros((8, 8), np.uint8)),
+        (50.0, np.zeros((8, 8), np.uint8)),
+    )
+    segment = RigSegment(
+        segment_id=0,
+        start_s=0.0,
+        end_s=100.0,
+        score=1.0,
+        rig_init=(_rig(), _pose(0.0)),
+        anchor_inits=(_pose(0.0), _pose(50.0)),
+        retained_frames=retained,
+    )
+    captured: dict = {}
+    _install_fake_pipeline(tmp_path, monkeypatch, segment, [_pose(0.0)], captured)
+
+    shot_calibration.ensure_court_track(video=tmp_path / "clip.mp4", cache_dir=tmp_path / "cache")
+
+    assert captured["discover_kwargs"] and captured["discover_kwargs"][0].get(
+        "collect_frames"
+    ) is True, "the scan was not asked to retain frames"
+    anchor_frames = captured["anchor_frames"]
+    assert [t for t, _ in anchor_frames] == [0.0, 50.0]
+    assert all(a is b for (_, a), (_, b) in zip(anchor_frames, retained, strict=True))
+    assert captured["init_poses"] == segment.anchor_inits
+    # Only the lazy tracking window opens - the anchor pool is never re-decoded.
+    assert len(captured["window_calls"]) == 1
+    assert captured["window_calls"][0]["step_s"] == pytest.approx(1.0 / 15.0)
+
+
+def test_ensure_court_track_relocks_with_the_initializer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lost corridor must be able to re-ask the initializer for a pose.
+
+    The streaming tracker only relocks when the caller hands it a
+    ``relock_fn``; ``ensure_court_track`` has the very backend that found the
+    court in the first place on hand, so it must wire it: propose on the
+    single lost frame, take the best proposal's lock pose, and answer None
+    when nothing credible comes back.
+    """
+    segment = RigSegment(
+        segment_id=0, start_s=0.0, end_s=100.0, score=1.0, rig_init=(_rig(), _pose(0.0))
+    )
+    captured: dict = {}
+    _install_fake_pipeline(tmp_path, monkeypatch, segment, [_pose(0.0)], captured)
+
+    shot_calibration.ensure_court_track(video=tmp_path / "clip.mp4", cache_dir=tmp_path / "cache")
+
+    relock_fn = captured["streaming_kwargs"].get("relock_fn")
+    assert relock_fn is not None, "the tracker was left without a relock path"
+
+    class FakeInitializer:
+        def __init__(self) -> None:
+            self.calls: list = []
+            self.empty = False
+
+        def propose(self, sampled_frames):
+            self.calls.append(list(sampled_frames))
+            if self.empty:
+                return [
+                    FrameProposal(
+                        t_s=sampled_frames[0][0], H=np.eye(3), k1=0.0, score=0.1, rig_init=None
+                    )
+                ]
+            return [
+                FrameProposal(
+                    t_s=sampled_frames[0][0],
+                    H=np.eye(3),
+                    k1=0.0,
+                    score=0.1,
+                    rig_init=(_rig(), _pose(99.0)),
+                ),
+                FrameProposal(
+                    t_s=sampled_frames[0][0],
+                    H=np.eye(3),
+                    k1=0.0,
+                    score=0.9,
+                    rig_init=(_rig(), _pose(0.0)),
+                ),
+            ]
+
+    fake = FakeInitializer()
+    monkeypatch.setattr(shot_calibration, "build_initializer", lambda mode: fake)
+    shot_calibration.ensure_court_track(
+        video=tmp_path / "clip.mp4", cache_dir=tmp_path / "cache", force=True
+    )
+    relock_fn = captured["streaming_kwargs"]["relock_fn"]
+
+    gray = np.zeros((8, 8), np.uint8)
+    pose = relock_fn(12.5, gray)
+    assert pose is not None, "a credible proposal was rejected"
+    assert pose.t_s == pytest.approx(12.5)
+    assert pose.rotvec_rad == _pose(0.0).rotvec_rad, "the best-scoring proposal was not used"
+    assert len(fake.calls) == 1 and fake.calls[0][0][0] == 12.5
+    assert fake.calls[0][0][1] is gray
+
+    fake.empty = True
+    assert relock_fn(13.0, gray) is None, "an uncredible proposal became a guess"

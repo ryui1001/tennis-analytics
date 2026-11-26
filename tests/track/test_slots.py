@@ -956,6 +956,34 @@ def test_team_pair_reacquisition_distinguishes_roles_across_walk_and_talk() -> N
     assert reacquired[1].last_observation is cand_base
 
 
+def test_a_lost_pair_never_reacquires_on_the_live_opponents_half() -> None:
+    """Team A is live on y < 0 and both Team B slots are lost on y > 0. The
+    only unassigned boxes sit on Team A's half (none at y >= -1.0), so the
+    pair-level kit scoring — which carries no side guard of its own — must
+    not resurrect Team B across the net: a box on the live opponents' half
+    is somebody else, however well the kit fits."""
+    slots = [
+        _slot(0, -2.0, -4.0),
+        _slot(1, 2.0, -6.0),
+        replace(
+            _lost_slot(2, -3.0, 5.0),
+            last_observation=_observation(-3.0, 5.0, det_index=2, appearance=_kit(*_KIT_B)),
+        ),
+        replace(
+            _lost_slot(3, 3.0, 7.0),
+            last_observation=_observation(3.0, 7.0, det_index=3, appearance=_kit(*_KIT_B)),
+        ),
+    ]
+    cand_1 = _observation(-2.0, -4.0, det_index=0, appearance=_kit(*_KIT_B))
+    cand_2 = _observation(2.0, -6.0, det_index=1, appearance=_kit(*_KIT_B))
+    candidates = [cand_1, cand_2]
+
+    held = reacquire_lost_slots(slots, candidates, candidates)
+
+    assert held[2].track_state == STATE_LOST
+    assert held[3].track_state == STATE_LOST
+
+
 # --------------------------------------------------------------------------
 # per-observation covariance
 # --------------------------------------------------------------------------

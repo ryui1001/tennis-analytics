@@ -456,7 +456,7 @@ def test_ensure_court_track_builds_once_and_caches_the_npz(
         return [(0.0, np.zeros((8, 8, 3), np.uint8)), (1.0, None), (2.0, None)]
 
     monkeypatch.setattr(shot_calibration, "build_initializer", fake_initializer)
-    monkeypatch.setattr(shot_calibration, "discover_rig_segments", lambda v, init: [segment])
+    monkeypatch.setattr(shot_calibration, "discover_rig_segments", lambda v, init, **kw: [segment])
     monkeypatch.setattr(shot_calibration, "iter_frames_window", fake_window)
     monkeypatch.setattr(
         shot_calibration,
@@ -487,7 +487,7 @@ def test_ensure_court_track_builds_once_and_caches_the_npz(
     monkeypatch.setattr(
         shot_calibration,
         "discover_rig_segments",
-        lambda v, init: pytest.fail("the cached track must not rebuild"),
+        lambda v, init, **kw: pytest.fail("the cached track must not rebuild"),
     )
     again = shot_calibration.ensure_court_track(video, cache, target_hz=1.0)
     assert [pose.t_s for pose in again.segments[0].poses] == [0.0, 1.0, 2.0]
@@ -502,7 +502,7 @@ def test_ensure_court_track_keeps_a_segment_without_anchors_out(
         segment_id=0, start_s=0.0, end_s=2.0, score=1.0, rig_init=(_rig(), _pose(0.0))
     )
     monkeypatch.setattr(shot_calibration, "build_initializer", lambda mode: "initializer")
-    monkeypatch.setattr(shot_calibration, "discover_rig_segments", lambda v, init: [segment])
+    monkeypatch.setattr(shot_calibration, "discover_rig_segments", lambda v, init, **kw: [segment])
     monkeypatch.setattr(
         shot_calibration,
         "iter_frames_window",

@@ -18,6 +18,7 @@ from tennis_analytics.court.track_io import (
     CourtTrack,
     TrackSegment,
     court_track_cache_path,
+    save_court_track,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -155,3 +156,59 @@ def test_track_court_reports_failure_without_segments(tmp_path: Path, monkeypatc
 
     assert code == 1
     assert not court_track_cache_path(tmp_path / "clip.mp4", tmp_path / "cache").is_file()
+
+
+def test_track_court_passes_force_to_the_pipeline(tmp_path: Path, monkeypatch) -> None:
+    """``--force`` is the user's rebuild button; the script only forwards it."""
+    module = _load_script_module()
+    from tennis_analytics.pose import shot_calibration
+
+    seen: list[dict] = []
+
+    def fake_ensure(*args, **kwargs):
+        seen.append(kwargs)
+        return _track()
+
+    monkeypatch.setattr(shot_calibration, "ensure_court_track", fake_ensure)
+    video = str(tmp_path / "clip.mp4")
+    cache = str(tmp_path / "cache")
+
+    assert module.main(["--video", video, "--cache-dir", cache]) == 0
+    assert not seen[0].get("force"), "the default run must not bypass the cache"
+
+    assert module.main(["--video", video, "--cache-dir", cache, "--force"]) == 0
+    assert seen[1].get("force") is True
+
+
+def test_track_court_keeps_a_cache_the_pipeline_already_wrote(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """ensure_court_track owns the cache file; the script must not rewrite it.
+
+    The build pass saves the v2 npz itself, so a second write from the script
+    is pure extra IO on a file that can run to hundreds of megabytes.
+    """
+    module = _load_script_module()
+    from tennis_analytics.pose import shot_calibration
+
+    video = tmp_path / "clip.mp4"
+    cache = tmp_path / "cache"
+    path = court_track_cache_path(video, cache)
+
+    def fake_ensure(*args, **kwargs):
+        save_court_track(_track(), path)
+        return _track()
+
+    saves: list[Path] = []
+    real_save = module.save_court_track
+    monkeypatch.setattr(shot_calibration, "ensure_court_track", fake_ensure)
+    monkeypatch.setattr(
+        module,
+        "save_court_track",
+        lambda track, p: (saves.append(Path(p)), real_save(track, p))[1],
+    )
+
+    assert module.main(["--video", str(video), "--cache-dir", str(cache)]) == 0
+
+    assert path.is_file()
+    assert path not in saves, "the script rewrote a cache the pipeline had just written"

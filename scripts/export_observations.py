@@ -63,6 +63,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
+import cv2
 import numpy as np
 
 from tennis_analytics.court.bundle import discover_rig_segments, refine_segment_rig
@@ -518,36 +519,53 @@ def _one_pass_track(
 
     Stage 1 (``discover_rig_segments`` + ``refine_segment_rig``) samples the
     video at 1 Hz, widened on a long segment so at most ``ANCHOR_MAX_FRAMES``
-    anchors are ever held in RAM; then each refined segment is decoded exactly
-    once at the thinned rate, and every frame feeds both the detector and the
-    streaming corridor tracker — the detected player boxes reach the tracker as
-    ``exclude_bboxes`` so a white kit riding a line never poses as it. The
-    tracker's frames are measured and dropped on the spot, so the pass holds
-    only the small buffered observations; once the stream's poses are solved,
-    the buffer is projected through them and the track is returned for the v2
-    cache.
+    anchors are ever held in RAM; with ``collect_frames=True`` Stage 1 hands
+    those thinned frames and their lock poses over directly, so no second
+    decode is needed. Then each refined segment is decoded exactly once at the
+    thinned rate — through the decoder ``--decoder`` selects — and every frame
+    feeds both the detector and the streaming corridor tracker: the detected
+    player boxes reach the tracker as ``exclude_bboxes`` so a white kit riding
+    a line never poses as it, and the tracker may ask ``relock_fn`` for a
+    fresh pose when its odometry loses the court. The tracker's frames are
+    measured on one bounded post-processing thread and dropped on the spot, so
+    the pass holds only the small buffered observations; once the stream's
+    poses are solved, the buffer is projected through them and the track is
+    returned for the v2 cache.
 
     Returns None when the video holds no refined court segment — the honest
     signal for the caller to fall back to the legacy shot pipeline.
     """
     initializer = build_initializer("auto")
-    segments = [s for s in discover_rig_segments(video, initializer) if s.rig_init is not None]
+    try:
+        segments = discover_rig_segments(video, initializer, collect_frames=True)
+    except TypeError:  # a Stage 1 that predates collect_frames
+        segments = discover_rig_segments(video, initializer)
+    segments = [s for s in segments if s.rig_init is not None]
     if not segments:
         return None
 
     built: list[TrackSegment] = []
     for segment in segments:
         rig_init, pose_init = segment.rig_init
-        anchor_step_s = max(ANCHOR_STEP_S, (segment.end_s - segment.start_s) / ANCHOR_MAX_FRAMES)
-        anchor_frames = list(
-            iter_frames_window(
-                video,
-                start_s=segment.start_s,
-                stop_s=segment.end_s,
-                step_s=anchor_step_s,
+        if segment.retained_frames:
+            anchor_frames = list(segment.retained_frames)
+        else:
+            span_s = segment.end_s - segment.start_s
+            anchor_step_s = max(ANCHOR_STEP_S, span_s / ANCHOR_MAX_FRAMES)
+            anchor_frames = list(
+                iter_frames_window(
+                    video,
+                    start_s=segment.start_s,
+                    stop_s=segment.end_s,
+                    step_s=anchor_step_s,
+                )
             )
-        )
-        rig, anchors = refine_segment_rig(anchor_frames, rig_init, pose_init)
+        try:
+            rig, anchors = refine_segment_rig(
+                anchor_frames, rig_init, pose_init, init_poses=segment.anchor_inits
+            )
+        except TypeError:  # a refine that predates init_poses
+            rig, anchors = refine_segment_rig(anchor_frames, rig_init, pose_init)
         if not anchors:
             continue
 
@@ -561,37 +579,142 @@ def _one_pass_track(
             buffered=buffered,
             mask_cache=mask_cache,
         ) -> Iterator[tuple[float, np.ndarray, list[tuple[float, float, float, float]]]]:
-            """Decode the segment once, detecting and measuring as it goes."""
-            for timestamp, frame in iter_frames_filtered(
-                video,
-                start_s=segment.start_s,
-                stop_s=segment.end_s,
-                step_s=grid_step_s,
-                keep_time=lambda timestamp: True,
-            ):
-                if args.limit_frames and counters.frames_scanned >= args.limit_frames:
-                    return
-                counters.frames_scanned += 1
-                counters.frames_kept += 1
-                observations = backend.detect(frame)
-                bboxes = [obs.bbox_px for obs in observations]
-                # Appearance only needs a nearby calibration: the nearest
-                # anchor's, while the final poses are still being solved.
-                anchor_pose = min(anchors, key=lambda p: abs(float(p.t_s) - timestamp))
-                cal = pose_to_calibration(rig, anchor_pose)
-                context = (
-                    mask_cache.prepare(
-                        frame, cal, shot_start_s=segment.start_s, timestamp=timestamp
-                    )
-                    if observations
-                    else None
+            """Decode the segment once, detecting in batches and measuring behind."""
+            if args.decoder == "opencv":
+                grid_frames: Iterator[tuple[float, np.ndarray | None]] = iter_frames_filtered(
+                    video,
+                    start_s=segment.start_s,
+                    stop_s=segment.end_s,
+                    step_s=grid_step_s,
+                    keep_time=lambda timestamp: True,
                 )
-                for det_index, obs in enumerate(observations):
-                    features = extract_appearance(frame, obs, cal, context=context)
-                    buffered.append((timestamp, det_index, obs, features))
-                yield timestamp, frame, bboxes
+            else:  # nvdec and auto both try the hardware path, which falls back cleanly
+                grid_frames = iter_frames_nvdec_segments(
+                    video,
+                    start_s=segment.start_s,
+                    stop_s=segment.end_s,
+                    step_s=grid_step_s,
+                    keep_time=lambda timestamp: True,
+                )
+            frames = _prefetch_frames(grid_frames)
 
-        poses = track_segment_rotations_streaming(stream(), rig, anchors)
+            # One post-processing worker keeps the buffered rows in frame
+            # order; the bounded semaphore keeps at most POST_INFLIGHT frames'
+            # pixels alive beyond the detector while the tracker consumes the
+            # stream.
+            executor = ThreadPoolExecutor(max_workers=1)
+            inflight = threading.BoundedSemaphore(POST_INFLIGHT)
+            futures: list[Future] = []
+
+            def _nearest_cal(timestamp: float) -> Calibration:
+                anchor_pose = min(anchors, key=lambda p: abs(float(p.t_s) - timestamp))
+                return pose_to_calibration(rig, anchor_pose)
+
+            def submit_post(
+                timestamp: float,
+                frame: np.ndarray,
+                observations: list[PersonObservation],
+                cal: Calibration | None = None,
+            ) -> None:
+                """Queue one frame's appearance pass; block while two are already in."""
+                inflight.acquire()
+                frame_cal = _nearest_cal(timestamp) if cal is None else cal
+
+                def run() -> None:
+                    try:
+                        # Appearance only needs a nearby calibration: the
+                        # nearest anchor's, while the final poses are still
+                        # being solved.
+                        context = (
+                            mask_cache.prepare(
+                                frame, frame_cal, shot_start_s=segment.start_s, timestamp=timestamp
+                            )
+                            if observations
+                            else None
+                        )
+                        for det_index, obs in enumerate(observations):
+                            features = extract_appearance(
+                                frame, obs, frame_cal, context=context
+                            )
+                            buffered.append((timestamp, det_index, obs, features))
+                    finally:
+                        inflight.release()
+
+                futures.append(executor.submit(run))
+
+            batched = hasattr(backend, "detect_batch")
+            pending: list[tuple[float, np.ndarray]] = []
+
+            def flush_batch() -> Iterator[
+                tuple[float, np.ndarray, list[tuple[float, float, float, float]]]
+            ]:
+                """Detect the frames held so far and hand them to the tracker."""
+                nonlocal batched
+                if not pending:
+                    return
+                batch_frames = [frame for _, frame in pending]
+                batch_cals = [_nearest_cal(timestamp) for timestamp, _ in pending]
+                try:
+                    rows_per_frame = backend.detect_batch(batch_frames, batch_cals)
+                except TypeError:
+                    # A mock or legacy ``detect_batch(frames)`` cannot take the
+                    # cals argument: per-frame detect for the rest of the run.
+                    batched = False
+                    rows_per_frame = None
+                if rows_per_frame is None:
+                    rows_per_frame = [backend.detect(frame) for frame in batch_frames]
+                for (timestamp, frame), cal, observations in zip(
+                    pending, batch_cals, rows_per_frame, strict=True
+                ):
+                    submit_post(timestamp, frame, observations, cal=cal)
+                    # The corridor tracker works in grey: hand it the third-
+                    # sized array and keep the BGR frame only until measuring.
+                    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+                    yield timestamp, gray, [obs.bbox_px for obs in observations]
+                pending.clear()
+
+            try:
+                for timestamp, frame in frames:
+                    if args.limit_frames and counters.frames_scanned >= args.limit_frames:
+                        break
+                    counters.frames_scanned += 1
+                    if frame is None:  # grid time the nvdec path rejected
+                        continue
+                    counters.frames_kept += 1
+                    if batched:
+                        pending.append((timestamp, frame))
+                        if len(pending) >= BATCH_FRAMES:
+                            yield from flush_batch()
+                    else:
+                        observations = backend.detect(frame)
+                        submit_post(timestamp, frame, observations)
+                        gray = (
+                            cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                            if frame.ndim == 3
+                            else frame
+                        )
+                        yield timestamp, gray, [obs.bbox_px for obs in observations]
+                yield from flush_batch()
+            finally:
+                frames.close()
+                executor.shutdown(wait=True)
+            for future in futures:
+                future.result()  # re-raise a measuring failure at its position
+
+        def relock(
+            t_s: float, gray: np.ndarray
+        ) -> FrameCameraPose | None:
+            """Ask the initializer for a fresh pose on a frame the tracker lost."""
+            for proposal in initializer.propose([(t_s, gray)]):
+                if proposal.rig_init is not None:
+                    return proposal.rig_init[1]
+            return None
+
+        try:
+            poses = track_segment_rotations_streaming(stream(), rig, anchors, relock_fn=relock)
+        except TypeError:  # a tracker that predates relock_fn
+            buffered.clear()
+            poses = track_segment_rotations_streaming(stream(), rig, anchors)
         if not poses:
             continue
         rig = replace(rig, start_s=segment.start_s, end_s=segment.end_s)

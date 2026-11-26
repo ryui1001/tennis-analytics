@@ -870,3 +870,227 @@ def test_one_pass_anchor_sampling_caps_a_long_segment(
 
     assert window_steps == [pytest.approx(long_end_s / 48.0)]
     assert anchor_counts == [49]
+
+
+# ---------------------------------------------------------------------------
+# one_pass speed-ups: batch detection, retained Stage 1 frames, the decoder
+# ---------------------------------------------------------------------------
+
+
+def _patch_one_pass_stage1(
+    module: object,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    retained_frames: tuple[tuple[float, np.ndarray], ...] = (),
+    anchor_inits: tuple[FrameCameraPose, ...] = (),
+    discover_calls: list[dict] | None = None,
+    seen: list[tuple[float, np.ndarray, list[tuple[float, ...]]]] | None = None,
+) -> None:
+    """Replace Stage 1 and the corridor pass with fixed stand-ins.
+
+    The segment is the whole clip; ``retained_frames`` / ``anchor_inits`` ride
+    on it as ``collect_frames=True`` would deliver them. When ``seen`` is
+    given, the fake corridor pass records every ``(t, frame, bboxes)`` the
+    script streams to it.
+    """
+    rig = _track_rig()
+    pose_init = _track_pose(0.0)
+    anchors = [_track_pose(0.0), _track_pose(DURATION_S)]
+
+    from tennis_analytics.court.bundle import RigSegment
+
+    def fake_discover(video_, initializer, **kwargs):
+        if discover_calls is not None:
+            discover_calls.append(kwargs)
+        return [
+            RigSegment(
+                0,
+                0.0,
+                DURATION_S,
+                1.0,
+                (rig, pose_init),
+                anchor_inits=anchor_inits,
+                retained_frames=retained_frames,
+            )
+        ]
+
+    monkeypatch.setattr(module, "build_initializer", lambda mode: object())
+    monkeypatch.setattr(module, "discover_rig_segments", fake_discover)
+    monkeypatch.setattr(module, "refine_segment_rig", lambda frames, r, p, **kw: (r, anchors))
+
+    def fake_streaming(source, rig_, anchor_poses, **kwargs):
+        poses = []
+        for t, frame, bboxes in source:
+            if seen is not None:
+                seen.append((float(t), frame, [tuple(float(v) for v in b) for b in bboxes]))
+            poses.append(_track_pose(t))
+        return poses
+
+    monkeypatch.setattr(module, "track_segment_rotations_streaming", fake_streaming)
+
+
+def _run_one_pass(
+    module: object,
+    video: Path,
+    out: Path,
+    cache: Path,
+    *extra: str,
+    backend: str = "s3_stub",
+    module_name: str = STUB_MODULE,
+) -> int:
+    return module.main(
+        [
+            "--video",
+            str(video),
+            "--backend",
+            backend,
+            "--backend-module",
+            module_name,
+            "--out",
+            str(out),
+            "--cache-dir",
+            str(cache),
+            "--court-mode",
+            "one_pass",
+            *extra,
+        ]
+    )
+
+
+def test_one_pass_uses_detect_batch_when_the_backend_offers_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``one_pass`` must feed a batching backend through ``detect_batch``.
+
+    The batch stub has no ``detect`` at all, so a one-pass export that still
+    calls it per frame dies here; the CSV comparison pins that the batched
+    pass writes the same rows in the same order as the per-frame one. The
+    corridor pass must receive grey frames, not BGR, so its buffer stays a
+    third of the size.
+    """
+    video = _prepare(tmp_path)
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("S3_STUB_PLAN", json.dumps(_two_person_plan()))
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "tests"))
+
+    module = _load_export_module()
+    seen: list[tuple[float, np.ndarray, list[tuple[float, ...]]]] = []
+    _patch_one_pass_stage1(module, monkeypatch, seen=seen)
+
+    out_seq = tmp_path / "out-seq"
+    assert _run_one_pass(module, video, out_seq, cache) == 0
+
+    seen.clear()
+    out_batch = tmp_path / "out-batch"
+    assert (
+        _run_one_pass(
+            module,
+            video,
+            out_batch,
+            cache,
+            backend="s3_batch_stub",
+            module_name="fixtures.s3_batch_stub_backend",
+        )
+        == 0
+    )
+    assert (
+        (out_batch / video.stem / "observations.csv").read_text(encoding="utf-8")
+        == (out_seq / video.stem / "observations.csv").read_text(encoding="utf-8")
+    )
+    assert len(seen) == GRID_FRAMES
+    assert all(frame.ndim == 2 and frame.dtype == np.uint8 for _, frame, _ in seen)
+
+
+def test_one_pass_reuses_retained_frames_without_a_second_decode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stage 1's retained frames are the anchors: no second 1 Hz decode.
+
+    ``discover_rig_segments(collect_frames=True)`` already thinned and kept
+    the segment's frames with their lock poses; re-decoding them through
+    ``iter_frames_window`` is the second full pass this removes. The retained
+    frames and their poses must reach ``refine_segment_rig`` as
+    ``init_poses`` instead.
+    """
+    video = _prepare(tmp_path)
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("S3_STUB_PLAN", json.dumps(_two_person_plan()))
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "tests"))
+
+    module = _load_export_module()
+    retained = tuple(
+        (k * 1.0, np.full((FRAME_HEIGHT, FRAME_WIDTH), k % 256, np.uint8)) for k in range(5)
+    )
+    anchor_inits = (_track_pose(0.0), _track_pose(4.0))
+    discover_calls: list[dict] = []
+    _patch_one_pass_stage1(
+        module,
+        monkeypatch,
+        retained_frames=retained,
+        anchor_inits=anchor_inits,
+        discover_calls=discover_calls,
+    )
+
+    def poisoned_window(*args, **kwargs):
+        raise AssertionError("iter_frames_window must not re-decode retained anchors")
+
+    monkeypatch.setattr(module, "iter_frames_window", poisoned_window)
+
+    refine_calls: list[tuple[int, tuple[FrameCameraPose, ...] | None]] = []
+    anchors = [_track_pose(0.0), _track_pose(DURATION_S)]
+
+    def recording_refine(frames, rig_, pose_, *, init_poses=None):
+        refine_calls.append((len(frames), init_poses))
+        return rig_, anchors
+
+    monkeypatch.setattr(module, "refine_segment_rig", recording_refine)
+
+    out = tmp_path / "out"
+    assert _run_one_pass(module, video, out, cache) == 0
+
+    assert discover_calls == [{"collect_frames": True}]
+    assert refine_calls == [(5, anchor_inits)]
+    assert _report(out / video.stem)["frames_kept"] == GRID_FRAMES
+
+
+def test_one_pass_honours_the_decoder_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``--decoder nvdec`` must route the one-pass detection decode to nvdec.
+
+    Without ffmpeg the nvdec iterator falls back to OpenCV internally, so the
+    rows stay identical; what this pins is that the script asks for the
+    hardware iterator once per segment instead of always taking the OpenCV
+    one.
+    """
+    video = _prepare(tmp_path)
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("S3_STUB_PLAN", json.dumps(_two_person_plan()))
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "tests"))
+
+    module = _load_export_module()
+    _patch_one_pass_stage1(module, monkeypatch)
+
+    nvdec_calls: list[dict] = []
+    filtered_calls: list[dict] = []
+    real_nvdec = module.iter_frames_nvdec_segments
+    real_filtered = module.iter_frames_filtered
+
+    def counting_nvdec(path, **kwargs):
+        nvdec_calls.append(kwargs)
+        return real_nvdec(path, **kwargs)
+
+    def counting_filtered(path, **kwargs):
+        filtered_calls.append(kwargs)
+        return real_filtered(path, **kwargs)
+
+    monkeypatch.setattr(module, "iter_frames_nvdec_segments", counting_nvdec)
+    monkeypatch.setattr(module, "iter_frames_filtered", counting_filtered)
+
+    out = tmp_path / "out"
+    assert _run_one_pass(module, video, out, cache, "--decoder", "nvdec") == 0
+
+    assert len(nvdec_calls) == 1
+    assert nvdec_calls[0]["step_s"] == pytest.approx(GRID_STEP_S)
+    assert filtered_calls == []
+    assert _report(out / video.stem)["frames_kept"] == GRID_FRAMES

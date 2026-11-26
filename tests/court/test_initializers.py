@@ -31,10 +31,13 @@ from tennis_analytics.court.calibration import court_coverage
 from tennis_analytics.court.geometry import (
     COURT_CORNERS_M,
     HALF_LENGTH_M,
+    court_keypoints_3d,
     court_markings_3d,
 )
 from tennis_analytics.court.homography import court_to_image
 from tennis_analytics.court.initializers import (
+    YOLO_GROUND_POINTS,
+    YOLO_KEYPOINT_NAMES,
     CourtInitializer,
     FrameProposal,
     GeometricCourtInitializerV2,
@@ -552,6 +555,26 @@ def test_yolo_initializer_without_weights_proposes_nothing(tmp_path) -> None:
     initializer = YoloKeypointCourtInitializer(weights_path=tmp_path / "missing.pt")
     frame = np.zeros((64, 64, 3), dtype=np.uint8)
     assert initializer.propose([(0.0, frame)]) == []
+
+
+def test_yolo_ground_points_exclude_elevated_net_corners() -> None:
+    """``cv2.findHomography`` may only see the 14 ground intersections.
+
+    The two net top corners stand ``NET_HEIGHT_M`` above the court plane, and
+    a single elevated correspondence warps the whole ground homography — so
+    the plugin's keypoint table must be exactly ``court_keypoints_3d``
+    without the net, and every ground coordinate it hands the RANSAC must sit
+    at ``z = 0``.
+    """
+    ground = court_keypoints_3d(include_net=False)
+    assert len(ground) == 14
+    assert YOLO_KEYPOINT_NAMES == tuple(k.name for k in ground)
+    assert "net_top_left" not in YOLO_KEYPOINT_NAMES
+    assert "net_top_right" not in YOLO_KEYPOINT_NAMES
+    assert set(YOLO_GROUND_POINTS) == set(YOLO_KEYPOINT_NAMES)
+    for keypoint in ground:
+        assert keypoint.xyz_m[2] == pytest.approx(0.0)
+        assert YOLO_GROUND_POINTS[keypoint.name] == pytest.approx(keypoint.xyz_m[:2])
 
 
 def test_build_initializer_geometric_returns_the_v2_initializer() -> None:

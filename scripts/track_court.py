@@ -41,6 +41,11 @@ def main(argv: list[str] | None = None) -> int:
         "--allow-zoom", action="store_true", help="let the smoother track zoom changes"
     )
     parser.add_argument(
+        "--force",
+        action="store_true",
+        help="ignore an existing cache and rebuild the track",
+    )
+    parser.add_argument(
         "--annotations",
         type=Path,
         default=None,
@@ -54,13 +59,17 @@ def main(argv: list[str] | None = None) -> int:
         target_hz=args.hz,
         initializer_mode=args.initializer,
         allow_zoom=args.allow_zoom,
+        force=args.force,
     )
     if not track.segments:
         print(f"no court segment could be tracked in {args.video}")
         return 1
 
     path = court_track_cache_path(args.video, args.cache_dir)
-    save_court_track(track, path)
+    if not path.is_file():
+        # The build pass writes the cache itself; only cover a pipeline that
+        # came back without one.
+        save_court_track(track, path)
     poses = [pose for segment in track.segments for pose in segment.poses]
     visible = sum(1 for pose in poses if pose.state != POSE_ABSENT)
     print(

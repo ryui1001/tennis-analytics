@@ -23,6 +23,9 @@ projected 3D markings themselves.
 """
 
 import itertools
+import os
+import subprocess
+import sys
 
 import cv2
 import numpy as np
@@ -634,26 +637,34 @@ def test_streaming_masks_a_zero_weight_nan_measurement_instead_of_crashing(monke
 
     real_measure = trajectory.measure_corridor_profiles
 
-    def measure_with_a_nan_line(gray, rig_, pose, **kwargs):
-        batch = real_measure(gray, rig_, pose, **kwargs)
+    def measure_with_a_nan_line(gray_frames, rig_, poses, **kwargs):
+        batch = real_measure(gray_frames, rig_, poses, **kwargs)
         k = int(kwargs["samples_per_line"])
-        nan_meas = CorridorMeasurement(
-            frame_index=0,
-            t_s=float(pose.t_s),
-            line_name="behind_camera",
-            points_xyz_m=np.tile(behind, (k, 1)),
-            pixels_uv=np.full((k, 2), np.nan),
-            normals=np.full((k, 2), np.nan),
-            widths_px=np.full(k, 2.0),
-            deltas_px=np.full(k, np.nan),
-            snr=np.zeros(k),
-            weights=np.zeros(k),
-            support=0.0,
-        )
-        # Keep two real readings so the solve stays well posed, and drop the
-        # rest to hold support under the closed-loop threshold: the banded
-        # solve, not the per-frame nudge, is what crashes on the poisoned row.
-        return list(batch[:2]) + [nan_meas]
+        pose_list = list(poses) if isinstance(poses, (list, tuple)) else [poses]
+        n_markings = len(batch) // len(pose_list)
+        out: list[CorridorMeasurement] = []
+        for i, pose in enumerate(pose_list):
+            nan_meas = CorridorMeasurement(
+                frame_index=i,
+                t_s=float(pose.t_s),
+                line_name="behind_camera",
+                points_xyz_m=np.tile(behind, (k, 1)),
+                pixels_uv=np.full((k, 2), np.nan),
+                normals=np.full((k, 2), np.nan),
+                widths_px=np.full(k, 2.0),
+                deltas_px=np.full(k, np.nan),
+                snr=np.zeros(k),
+                weights=np.zeros(k),
+                support=0.0,
+            )
+            # Keep two real readings per frame so the solve stays well posed,
+            # and drop the rest to hold support under the closed-loop
+            # threshold: the banded solve, not the per-frame nudge, is what
+            # crashes on the poisoned row.
+            block = batch[i * n_markings : (i + 1) * n_markings]
+            out.extend(block[:2])
+            out.append(nan_meas)
+        return out
 
     monkeypatch.setattr(trajectory, "measure_corridor_profiles", measure_with_a_nan_line)
 
@@ -750,3 +761,617 @@ def test_closed_loop_nudge_reduces_residual_at_real_camera_rotvec_norm():
             f"{name}: nudge left residual {before:.2f} -> {after:.2f} px at "
             f"||theta||={float(np.linalg.norm(matrix_to_rodrigues(R_curr))):.2f} rad"
         )
+
+
+# ---------------------------------------------------------------------------
+# SO(3) odometry residual in the banded assembly
+# ---------------------------------------------------------------------------
+
+
+def _yaw_sweep_setup(n: int = 12):
+    """A fence camera panning at constant world yaw, with exact odometry.
+
+    The base pose looks down at the court from behind the baseline, so every
+    frame sits at ``||rotvec|| ~ 1.9 rad``; a world-vertical yaw then makes
+    the camera-frame odometry step ``dR = R_t R_{t-1}^T`` point nowhere near
+    the rotvec difference ``x[t] - x[t-1]``. The odometry prior must still
+    find the true trajectory stress-free.
+    """
+    from tennis_analytics.court.rig import matrix_to_rodrigues, rodrigues_to_matrix
+
+    rig = _rig()
+    base = _look_at_rotvec(CAM_POS_M, TARGET_M)
+    assert np.linalg.norm(base) > 1.8, "test camera must sit at a real rotvec norm"
+    R_base = rodrigues_to_matrix(base)
+    yaw_step = 0.02
+    R_true = [rodrigues_to_matrix([0.0, 0.0, -yaw_step * t]) @ R_base for t in range(n)]
+    x_true = np.zeros((n, 3))
+    for t, R in enumerate(R_true):
+        x_true[t] = matrix_to_rodrigues(R)
+    odom_dR = [R_true[t + 1] @ R_true[t].T for t in range(n - 1)]
+    odom_conf = [1.0] * (n - 1)
+    return rig, x_true, odom_dR, odom_conf
+
+
+def _empty_observations(n: int) -> list[dict[str, np.ndarray]]:
+    return [
+        {
+            "points": np.zeros((0, 3)),
+            "targets": np.zeros((0, 2)),
+            "normals": np.zeros((0, 2)),
+            "weights": np.zeros(0),
+        }
+        for _ in range(n)
+    ]
+
+
+def test_odometry_residual_is_stress_free_on_the_true_so3_trajectory() -> None:
+    """Exact odometry of a tilted panning camera leaves the gradient at zero.
+
+    The old residual ``x[t] - x[t-1] - rotvec(dR)`` is not the rotation error
+    once the base tilt is large: even with perfect odometry it leaves a
+    systematic off-axis pull of milliradians, which the strong prior weight
+    then bakes into the trajectory. The SO(3) residual
+    ``x[t] - log(dR @ R(x[t-1]))`` vanishes identically on the truth.
+    """
+    from tennis_analytics.court import trajectory
+
+    rig, x_true, odom_dR, odom_conf = _yaw_sweep_setup()
+    n = len(x_true)
+    dt = 1.0 / FPS
+    diag, _off1, _off2, grad = trajectory._assemble(
+        x_true,
+        [t * dt for t in range(n)],
+        _empty_observations(n),
+        rig,
+        odom_dR,
+        odom_conf,
+        dt,
+        allow_zoom=False,
+        sigma_odom=0.02,
+        sigma_accel=1e12,
+        huber_f_scale=trajectory.HUBER_F_SCALE,
+    )
+    assert np.max(np.abs(grad[:, :3])) < 1e-8, (
+        f"exact odometry still pulls with {float(np.max(np.abs(grad[:, :3]))):.2e} rad"
+    )
+    # The prior must still be present, not silently dropped.
+    assert np.max(diag[:, :3, :3]) > 1.0
+
+
+def test_odometry_jacobian_matches_the_finite_difference_gradient() -> None:
+    """The assembled gradient is the true derivative of the odometry energy.
+
+    Near ``||rotvec|| ~ 2 rad`` the prediction ``log(dR @ R(x))`` moves
+    against the previous frame's vector by a full ``3 x 3`` matrix, not by
+    ``-I``; a Jacobian that ignores this points the Gauss-Newton step off the
+    energy gradient and the solve drifts under the strong prior.
+    """
+    from tennis_analytics.court import trajectory
+    from tennis_analytics.court.rig import matrix_to_rodrigues, rodrigues_to_matrix
+
+    rig, x_true, odom_dR, odom_conf = _yaw_sweep_setup()
+    n = len(x_true)
+    dt = 1.0 / FPS
+    sigma_odom = 0.02
+    k_base = 1.0 / (sigma_odom**2 * dt)
+
+    def energy(x: np.ndarray) -> float:
+        total = 0.0
+        for t in range(1, n):
+            k = odom_conf[t - 1] * k_base
+            pred = matrix_to_rodrigues(odom_dR[t - 1] @ rodrigues_to_matrix(x[t - 1, :3]))
+            e = x[t, :3] - pred
+            total += 0.5 * k * float(e @ e)
+        return total
+
+    rng = np.random.default_rng(11)
+    x_pert = x_true + rng.normal(0.0, 0.01, size=(n, 3))
+
+    _, _, _, grad = trajectory._assemble(
+        x_pert,
+        [t * dt for t in range(n)],
+        _empty_observations(n),
+        rig,
+        odom_dR,
+        odom_conf,
+        dt,
+        allow_zoom=False,
+        sigma_odom=sigma_odom,
+        sigma_accel=1e12,
+        huber_f_scale=trajectory.HUBER_F_SCALE,
+    )
+    assert np.max(np.abs(grad)) > 1.0, "the perturbation must leave a real gradient"
+
+    step = 1e-5
+    worst = 0.0
+    for t in range(n):
+        for axis in range(3):
+            plus = x_pert.copy()
+            minus = x_pert.copy()
+            plus[t, axis] += step
+            minus[t, axis] -= step
+            fd = (energy(plus) - energy(minus)) / (2.0 * step)
+            worst = max(worst, abs(grad[t, axis] - fd) / max(1.0, abs(fd)))
+    assert worst < 1e-5, f"analytic gradient deviates from FD by {worst:.2e}"
+
+
+# ---------------------------------------------------------------------------
+# Vectorised assembly: equivalence with the scalar reference and RAM bound
+# ---------------------------------------------------------------------------
+
+
+def _reference_assemble(x, times, observations, rig, odom_dR, odom_conf, dt, **kwargs):
+    """The banded assembly built straight from the scalar frame residual.
+
+    This is deliberately the slow, obvious construction: corridor rows come
+    from :func:`_frame_residual_jacobian` one frame at a time, the odometry
+    and acceleration blocks are written out in full. The vectorised
+    ``_assemble`` must reproduce it entry for entry.
+    """
+    from tennis_analytics.court import trajectory
+
+    allow_zoom = kwargs["allow_zoom"]
+    huber_f_scale = kwargs["huber_f_scale"]
+    n = len(times)
+    d = 4 if allow_zoom else 3
+    eye3 = np.eye(3)
+    diag = np.zeros((n, d, d))
+    off1 = np.zeros((max(n - 1, 0), d, d))
+    off2 = np.zeros((max(n - 2, 0), d, d))
+    grad = np.zeros((n, d))
+    for t in range(n):
+        raw, J = trajectory._frame_residual_jacobian(
+            rig, observations[t], x[t], times[t], rig.segment_id, allow_zoom
+        )
+        valid = np.isfinite(raw) & np.isfinite(J).all(axis=1)
+        if not valid.all():
+            raw = np.where(valid, raw, 0.0)
+            J = np.where(valid[:, np.newaxis], J, 0.0)
+        huber = np.minimum(1.0, huber_f_scale / np.maximum(np.abs(raw), 1e-9))
+        w = observations[t]["weights"] * huber
+        diag[t] += J.T @ (w[:, np.newaxis] * J)
+        grad[t] += J.T @ (w * raw)
+    k_base = 1.0 / (kwargs["sigma_odom"] ** 2 * dt)
+    for t in range(1, n):
+        k = max(odom_conf[t - 1], trajectory.ODOM_CONF_FLOOR) * k_base
+        prev = x[t - 1, :3]
+        e = x[t, :3] - trajectory._odometry_prediction(odom_dR[t - 1], prev, x[t, :3])
+        D = np.zeros((3, 3))
+        for axis in range(3):
+            plus = prev.copy()
+            minus = prev.copy()
+            plus[axis] += trajectory.FD_STEP_ROT_RAD
+            minus[axis] -= trajectory.FD_STEP_ROT_RAD
+            D[:, axis] = (
+                trajectory._odometry_prediction(odom_dR[t - 1], plus, x[t, :3])
+                - trajectory._odometry_prediction(odom_dR[t - 1], minus, x[t, :3])
+            ) / (2.0 * trajectory.FD_STEP_ROT_RAD)
+        diag[t, :3, :3] += k * eye3
+        diag[t - 1, :3, :3] += k * (D.T @ D)
+        off1[t - 1, :3, :3] -= k * D.T
+        grad[t, :3] += k * e
+        grad[t - 1, :3] -= k * (D.T @ e)
+    if n >= 3:
+        k_accel = 1.0 / (kwargs["sigma_accel"] ** 2 * dt**3)
+        for t in range(1, n - 1):
+            a = x[t + 1, :3] - 2.0 * x[t, :3] + x[t - 1, :3]
+            diag[t + 1, :3, :3] += k_accel * eye3
+            diag[t, :3, :3] += 4.0 * k_accel * eye3
+            diag[t - 1, :3, :3] += k_accel * eye3
+            off1[t, :3, :3] -= 2.0 * k_accel * eye3
+            off1[t - 1, :3, :3] -= 2.0 * k_accel * eye3
+            off2[t - 1, :3, :3] += k_accel * eye3
+            grad[t + 1, :3] += k_accel * a
+            grad[t, :3] -= 2.0 * k_accel * a
+            grad[t - 1, :3] += k_accel * a
+    if allow_zoom:
+        diag[:, 3, 3] += trajectory.ZOOM_RIDGE
+        grad[:, 3] += trajectory.ZOOM_RIDGE * x[:, 3]
+    for t in range(n):
+        diag[t] += trajectory.DIAG_RIDGE * np.eye(d)
+    return diag, off1, off2, grad
+
+
+def _mixed_observations(rig, n: int) -> tuple[list[dict[str, np.ndarray]], np.ndarray]:
+    """Per-frame corridor sets with empty, behind-camera and zero-weight rows.
+
+    The vectorised assembly must mask exactly the rows the scalar path masks:
+    a point behind the pinhole (NaN pixel), a zero-weight sample and whole
+    frames without samples all appear here.
+    """
+    rng = np.random.default_rng(5)
+    base = _look_at_rotvec(CAM_POS_M, TARGET_M)
+    observations = []
+    x = np.zeros((n, 4))
+    for t in range(n):
+        pose = _panned(_pose(base, t_s=t / FPS), 0.004 * t)
+        x[t, :3] = np.asarray(pose.rotvec_rad) + rng.normal(0.0, 0.002, size=3)
+        x[t, 3] = 0.001 * t
+        observation = _frozen_corridor_observation(rig, pose)
+        count = len(observation["points"])
+        keep = max(0, count - t % 7)  # vary the sample count per frame
+        for key in ("points", "targets", "normals", "weights"):
+            observation[key] = observation[key][:keep]
+        if t % 5 == 0:  # a point behind the pinhole
+            observation["points"] = np.vstack([observation["points"], [[0.0, -60.0, 0.0]]])
+            observation["targets"] = np.vstack([observation["targets"], [100.0, 100.0]])
+            observation["normals"] = np.vstack([observation["normals"], [1.0, 0.0]])
+            observation["weights"] = np.append(observation["weights"], 1.0)
+        if t % 3 == 0 and len(observation["weights"]) > 2:
+            observation["weights"][1] = 0.0  # a sample the tracker discarded
+        if t % 11 == 0:  # a frame the corridor never reached
+            for key in ("points", "targets", "normals", "weights"):
+                observation[key] = np.empty_like(observation[key])
+        observations.append(observation)
+    return observations, x
+
+
+def test_vectorised_assemble_matches_the_scalar_reference() -> None:
+    """Chunked vectorisation must not move a single entry of the system.
+
+    The two paths sum in different orders, so the bound is relative; a wrong
+    mask, a mislabelled finite-difference axis or a lost huber weight shows
+    up as an O(1) deviation, orders of magnitude above this.
+    """
+    from tennis_analytics.court import trajectory
+
+    rig = _rig()
+    n = 40
+    observations, x = _mixed_observations(rig, n)
+    times = [t / FPS for t in range(n)]
+    rng = np.random.default_rng(9)
+    odom_dR = [cv2.Rodrigues(rng.normal(0.0, 0.004, size=3))[0] for _ in range(n - 1)]
+    odom_conf = [0.0 if t % 7 == 0 else 0.5 + 0.5 * (t % 3) / 2.0 for t in range(n - 1)]
+    kwargs = {
+        "allow_zoom": True,
+        "sigma_odom": 0.02,
+        "sigma_accel": 0.05,
+        "huber_f_scale": trajectory.HUBER_F_SCALE,
+    }
+    got = trajectory._assemble(x, times, observations, odom_dR=odom_dR, odom_conf=odom_conf, dt=1.0 / FPS, rig=rig, **kwargs)
+    want = _reference_assemble(x, times, observations, rig, odom_dR, odom_conf, 1.0 / FPS, **kwargs)
+    for name, a, b in zip(("diag", "off1", "off2", "grad"), got, want, strict=True):
+        scale = max(float(np.max(np.abs(b))), 1.0)
+        delta = float(np.max(np.abs(a - b)))
+        assert delta <= 1e-10 * scale, f"{name}: max deviation {delta:.3e} vs scale {scale:.3e}"
+
+
+def test_assemble_peak_ram_stays_under_30_mb() -> None:
+    """A 3000-frame assembly must never hold more than 30 MB over baseline.
+
+    Vectorising the corridor over every frame at once would materialise
+    hundreds of thousands of per-sample rotation matrices; the chunked loop
+    keeps the working set to one chunk, which is what lets a 20-minute
+    segment solve inside a laptop. The peak is sampled from ``/proc`` inside
+    the child, not ``ru_maxrss``: Linux keeps a forked child's inherited
+    peak across ``execve``, so the parent's history would poison the number.
+    """
+    script = r"""
+import gc
+import os
+import threading
+import time
+
+import numpy as np
+
+from tennis_analytics.court import trajectory
+from tennis_analytics.court.rig import SegmentRig
+
+rig = SegmentRig(
+    segment_id=0,
+    start_s=0.0,
+    end_s=120.0,
+    camera_pos_m=(0.0, -22.0, 8.0),
+    base_focal_px=520.0,
+    k1=-0.05,
+    image_shape=(360, 640),
+)
+n, m = 3000, 150
+rng = np.random.default_rng(3)
+x = rng.normal(0.0, 0.005, size=(n, 4))
+x[:, :3] += [0.1, 1.9, 0.05]
+observations = [
+    {
+        "points": rng.uniform([-5.0, -12.0, 0.0], [5.0, 12.0, 0.01], size=(m, 3)),
+        "targets": rng.normal(0.0, 1.0, size=(m, 2)),
+        "normals": rng.normal(size=(m, 2)),
+        "weights": np.ones(m),
+    }
+    for _ in range(n)
+]
+odom_dR = [np.eye(3) for _ in range(n - 1)]
+odom_conf = [0.9] * (n - 1)
+
+
+def rss_bytes() -> int:
+    with open(f"/proc/{os.getpid()}/statm") as fh:
+        return int(fh.read().split()[1]) * 4096
+
+
+stop = threading.Event()
+samples = []
+
+
+def poll() -> None:
+    while not stop.is_set():
+        samples.append(rss_bytes())
+        time.sleep(0.005)
+
+
+gc.collect()
+before = rss_bytes()
+watcher = threading.Thread(target=poll, daemon=True)
+watcher.start()
+trajectory._assemble(
+    x,
+    [t / 25.0 for t in range(n)],
+    observations,
+    rig,
+    odom_dR,
+    odom_conf,
+    1.0 / 25.0,
+    allow_zoom=True,
+    sigma_odom=0.02,
+    sigma_accel=0.05,
+    huber_f_scale=trajectory.HUBER_F_SCALE,
+)
+stop.set()
+watcher.join()
+print(int(max(max(samples), rss_bytes()) - before))
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=600,
+        env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "4"},
+        check=True,
+    )
+    peak_bytes = int(result.stdout.strip())
+    assert peak_bytes < 30e6, f"assembly peaked {peak_bytes / 1e6:.1f} MB over baseline"
+
+
+# ---------------------------------------------------------------------------
+# Streaming odometry exclusion, micro-batching and relock
+# ---------------------------------------------------------------------------
+
+
+def test_streaming_odometry_excludes_player_boxes(monkeypatch):
+    """The player boxes must reach the odometry, not just the corridors.
+
+    A white kit is the strongest corner source in a soft-tennis frame; if
+    ``goodFeaturesToTrack`` is allowed to seed corners on it, the tracked
+    player motion — not the camera pan — becomes the dominant RANSAC set and
+    the whole segment rides on the wrong rotation. The streaming tracker has
+    the boxes on hand, so it must hand the estimator a mask that blanks them
+    (inflated by ``BBOX_INFLATE_PX``) before corners are ever picked.
+    """
+    from tennis_analytics.court import trajectory
+    from tennis_analytics.court.ridge import BBOX_INFLATE_PX
+
+    seen: list[np.ndarray | None] = []
+    real_estimate = trajectory._estimate_interframe_rotation
+
+    def spy(prev_gray, curr_gray, rig_, prev_pose, curr_pose, **kwargs):
+        seen.append(kwargs.get("exclude_mask"))
+        return real_estimate(prev_gray, curr_gray, rig_, prev_pose, curr_pose, **kwargs)
+
+    monkeypatch.setattr(trajectory, "_estimate_interframe_rotation", spy)
+
+    rig = _rig()
+    pose_true = _pose(_look_at_rotvec(CAM_POS_M, TARGET_M), t_s=0.0)
+    clean = _render(rig, pose_true)
+    times = [i / FPS for i in range(10)]
+    frames = [_noisy(clean, np.random.default_rng(3), 4.0) for _ in times]
+    anchors = [_pose(pose_true.rotvec_rad, t_s=0.0)]
+    bbox = (100.0, 80.0, 200.0, 160.0)
+
+    track_segment_rotations_streaming(
+        ((t, frame, [bbox]) for t, frame in zip(times, frames, strict=True)), rig, anchors
+    )
+
+    assert len(seen) == len(times) - 1
+    for mask in seen:
+        assert mask is not None, "streaming odometry ran without an exclusion mask"
+        assert mask.shape == SHAPE and mask.dtype == np.uint8
+        assert mask[120, 150] == 255, "the box interior is not excluded"
+        assert mask[
+            int(80 - BBOX_INFLATE_PX - 1), 150
+        ] == 0, "the mask is inflated far beyond BBOX_INFLATE_PX"
+        assert mask[10, 10] == 0, "the mask excludes the whole frame"
+
+
+def test_interframe_rotation_exclude_mask_ignores_a_moving_player():
+    """A textured kit running across the frame must not bias the odometry.
+
+    The mask is the only defence the Wahba solve has: a noise-textured kit
+    out-shines every court line as a corner source, and its 30 px jump dwarfs
+    the 0.3 deg pan. With the kit's previous-frame footprint masked out, the
+    estimator must recover the pan as cleanly as on the unspoiled pair.
+    """
+    from tennis_analytics.court import trajectory
+
+    rig = _rig()
+    pose_a = _pose(_look_at_rotvec(CAM_POS_M, TARGET_M), t_s=0.0)
+    pose_b = _panned(pose_a, np.radians(0.3))
+    frame_a = _render(rig, pose_a)
+    frame_b = _render(rig, pose_b)
+
+    rng = np.random.default_rng(7)
+    kit = rng.integers(0, 256, size=(150, 250), dtype=np.uint8)
+    kit_a = frame_a.copy()
+    kit_b = frame_b.copy()
+    kit_a[80:230, 150:400] = kit
+    kit_b[80:230, 180:430] = kit
+
+    mask = np.zeros(SHAPE, dtype=np.uint8)
+    mask[80 - 4 : 230 + 5, 150 - 4 : 400 + 5] = 255
+
+    R_a = cv2.Rodrigues(np.asarray(pose_a.rotvec_rad, dtype=float))[0]
+    R_b = cv2.Rodrigues(np.asarray(pose_b.rotvec_rad, dtype=float))[0]
+    true_dR = R_b @ R_a.T
+
+    def angle_err(dR: np.ndarray) -> float:
+        return float(np.degrees(np.linalg.norm(cv2.Rodrigues(dR @ true_dR.T)[0])))
+
+    clean, _ = trajectory._estimate_interframe_rotation(frame_a, frame_b, rig, pose_a, pose_b)
+    blind, _ = trajectory._estimate_interframe_rotation(kit_a, kit_b, rig, pose_a, pose_b)
+    masked, conf = trajectory._estimate_interframe_rotation(
+        kit_a, kit_b, rig, pose_a, pose_b, exclude_mask=mask
+    )
+    assert angle_err(clean) < 0.05, "the clean pair stopped recovering the pan"
+    assert angle_err(blind) > 0.2, "the running kit did not bias the unmasked odometry"
+    assert angle_err(masked) < 0.05, f"masked odometry {angle_err(masked):.3f} deg off"
+    assert conf > 0.5, f"masked confidence {conf:.2f}"
+
+
+def test_streaming_measures_corridors_in_micro_batches(monkeypatch):
+    """One frame at a time never reaches the torch corridor path.
+
+    ``measure_corridor_profiles`` only switches to the GPU batch sampler at
+    ``TORCH_MIN_BATCH`` frames, so a stream that measures every frame on its
+    own leaves the accelerator idle for the whole segment. The tracker must
+    buffer a short micro-batch — small enough that the closed-loop prediction
+    still holds inside the corridor across it — and measure it in one call.
+    """
+    from tennis_analytics.court import trajectory
+
+    seen: list[int] = []
+    real_measure = trajectory.measure_corridor_profiles
+
+    def spy(gray_frames, rig, poses, **kwargs):
+        frames = np.asarray(gray_frames)
+        seen.append(1 if frames.ndim == 2 else int(frames.shape[0]))
+        return real_measure(gray_frames, rig, poses, **kwargs)
+
+    monkeypatch.setattr(trajectory, "measure_corridor_profiles", spy)
+
+    rig = _rig()
+    pose_true = _pose(_look_at_rotvec(CAM_POS_M, TARGET_M), t_s=0.0)
+    clean = _render(rig, pose_true)
+    rng = np.random.default_rng(17)
+    n_frames = 50
+    times = [i / FPS for i in range(n_frames)]
+    frames = [_noisy(clean, rng, 4.0) for _ in times]
+    anchors = [_pose(pose_true.rotvec_rad, t_s=0.0), _pose(pose_true.rotvec_rad, t_s=times[-1])]
+
+    streamed = track_segment_rotations_streaming(
+        ((t, frame, []) for t, frame in zip(times, frames, strict=True)), rig, anchors
+    )
+
+    assert sum(seen) == n_frames, f"corridor calls cover {sum(seen)} of {n_frames} frames"
+    assert max(seen) == trajectory.STREAM_BATCH_FRAMES
+    assert all(b >= 8 for b in seen[:-1]), f"trailing micro-batches below torch floor: {seen}"
+    assert all(pose.state == POSE_LOCKED for pose in streamed)
+
+
+def test_streaming_relocks_after_a_sudden_camera_jump():
+    """A mid-segment cutaway the odometry cannot follow must not coast forever.
+
+    The stream cuts to a blank replay card for half a second and returns 5 deg
+    off: the odometry across the gap is blind, and the running rotation never
+    finds the lines again. Once the corridor has been lost for
+    ``RELOCK_AFTER_S``, the tracker must ask the supplied ``relock_fn`` for a
+    fresh pose, re-measure the current frame through a wide corridor to
+    confirm it, and carry on locked from there.
+    """
+    rig = _rig()
+    pose_a = _pose(_look_at_rotvec(CAM_POS_M, TARGET_M), t_s=0.0)
+    pose_b = _panned(pose_a, np.radians(5.0))
+    frame_a = _render(rig, pose_a)
+    frame_b = _render(rig, pose_b)
+
+    n_frames = 100
+    cut, back = 50, 64
+    times = [i / FPS for i in range(n_frames)]
+    rng = np.random.default_rng(19)
+    frames = [_noisy(frame_a, rng, 4.0) for _ in range(cut)]
+    blank = np.full(SHAPE, 90, dtype=np.uint8)
+    frames += [blank.copy() for _ in range(back - cut)]
+    frames += [_noisy(frame_b, rng, 4.0) for _ in range(n_frames - back)]
+    anchors = [_pose(pose_a.rotvec_rad, t_s=0.0)]
+
+    calls: list[float] = []
+
+    def relock_fn(t, gray):
+        calls.append(float(t))
+        return _pose(pose_b.rotvec_rad, t_s=float(t))
+
+    streamed = track_segment_rotations_streaming(
+        ((t, frame, []) for t, frame in zip(times, frames, strict=True)),
+        rig,
+        anchors,
+        relock_fn=relock_fn,
+    )
+
+    assert calls, "relock_fn was never consulted after the corridor was lost"
+    after = [pose for pose in streamed if pose.t_s >= back / FPS + 0.5]
+    locked = sum(1 for pose in after if pose.state == POSE_LOCKED)
+    assert locked > 0.9 * len(after), f"only {locked}/{len(after)} locked after the jump"
+    medians = [float(_corner_errors(pose_b, pose).mean()) for pose in after]
+    corner_median = float(np.median(medians))
+    assert corner_median < 2.0, f"corner median after relock {corner_median:.2f} px"
+
+
+def test_streaming_relock_throttles_when_court_stays_absent():
+    """Heavy initializers cannot run at 15-30 Hz through an absent gap.
+
+    Once ``relock_fn`` declines (or finds nothing useful), the tracker must wait
+    at least ``RELOCK_COOLDOWN_S`` before polling it again instead of hammering
+    it on every frame of a long cut.
+    """
+    rig = _rig()
+    pose_a = _pose(_look_at_rotvec(CAM_POS_M, TARGET_M), t_s=0.0)
+    frame_a = _render(rig, pose_a)
+    blank = np.full(SHAPE, 90, dtype=np.uint8)
+
+    n_frames = 140  # 5.6 s at 25 fps
+    cut = 10
+    times = [i / FPS for i in range(n_frames)]
+    frames = [frame_a for _ in range(cut)] + [blank for _ in range(n_frames - cut)]
+    anchors = [_pose(pose_a.rotvec_rad, t_s=0.0)]
+
+    calls: list[float] = []
+
+    def relock_fn(t, _gray):
+        calls.append(float(t))
+
+    track_segment_rotations_streaming(
+        ((t, frame, []) for t, frame in zip(times, frames, strict=True)),
+        rig,
+        anchors,
+        relock_fn=relock_fn,
+    )
+
+    assert 1 <= len(calls) <= 4, f"relock_fn hammered {len(calls)} times during 5.2s absent"
+
+
+def test_streaming_wide_corridor_recovers_moderate_pan_without_relock_fn():
+    """A sudden ~3 deg whip-pan pushes the court just past the narrow 16 px
+    corridor yet still sits inside ``RELOCK_WINDOW_FACTOR * half_window``;
+    wide-corridor nudge on the running pose recovers without ``relock_fn``."""
+    rig = _rig()
+    pose_a = _pose(_look_at_rotvec(CAM_POS_M, TARGET_M), t_s=0.0)
+    pose_b = _panned(pose_a, np.radians(2.8))
+    frame_a = _render(rig, pose_a)
+    frame_b = _render(rig, pose_b)
+
+    n_frames = 90
+    cut, back = 25, 39
+    times = [i / FPS for i in range(n_frames)]
+    rng = np.random.default_rng(23)
+    frames = [_noisy(frame_a, rng, 3.0) for _ in range(cut)]
+    frames += [np.full(SHAPE, 90, dtype=np.uint8) for _ in range(back - cut)]
+    frames += [_noisy(frame_b, rng, 3.0) for _ in range(n_frames - back)]
+    anchors = [_pose(pose_a.rotvec_rad, t_s=0.0)]
+
+    streamed = track_segment_rotations_streaming(
+        ((t, frame, []) for t, frame in zip(times, frames, strict=True)),
+        rig,
+        anchors,
+    )
+
+    after = [pose for pose in streamed if pose.t_s >= back / FPS + 1.0]
+    locked = sum(1 for pose in after if pose.state == POSE_LOCKED)
+    assert locked > 0.9 * len(after), f"only {locked}/{len(after)} recovered via wide corridor"

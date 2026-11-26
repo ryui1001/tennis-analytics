@@ -124,6 +124,32 @@ def matrix_to_rodrigues(R: np.ndarray) -> np.ndarray:
     return cv2.Rodrigues(np.asarray(R, dtype=float).reshape(3, 3))[0].reshape(3)
 
 
+def rotvecs_to_matrices(rotvecs: np.ndarray) -> np.ndarray:
+    """Return the ``(n, 3, 3)`` rotation matrices of ``(n, 3)`` Rodrigues vectors.
+
+    Vectorised twin of :func:`rodrigues_to_matrix` for the assembly loop,
+    which converts thousands of per-frame vectors in one pass. Vectors
+    shorter than ``1e-6`` take the Taylor branch of the two ``sin``/``cos``
+    coefficients so a near-zero angle is never divided into them.
+    """
+    rotvecs = np.asarray(rotvecs, dtype=float)
+    if rotvecs.ndim != 2 or rotvecs.shape[1] != 3:
+        raise ValueError("rotvecs must have shape (n, 3)")
+    theta = np.linalg.norm(rotvecs, axis=1)
+    skew = np.zeros((len(rotvecs), 3, 3))
+    skew[:, 0, 1] = -rotvecs[:, 2]
+    skew[:, 0, 2] = rotvecs[:, 1]
+    skew[:, 1, 0] = rotvecs[:, 2]
+    skew[:, 1, 2] = -rotvecs[:, 0]
+    skew[:, 2, 0] = -rotvecs[:, 1]
+    skew[:, 2, 1] = rotvecs[:, 0]
+    small = theta < 1e-6
+    safe = np.where(small, 1.0, theta)
+    a = np.where(small, 1.0 - theta**2 / 6.0, np.sin(safe) / safe)
+    b = np.where(small, 0.5 - theta**2 / 24.0, (1.0 - np.cos(safe)) / safe**2)
+    return np.eye(3) + a[:, None, None] * skew + b[:, None, None] * (skew @ skew)
+
+
 def focal_at(rig: SegmentRig, pose: FrameCameraPose) -> float:
     """Return the focal length in pixels the pose's zoom leaves on the lens."""
     return float(rig.base_focal_px * math.exp(pose.log_zoom))

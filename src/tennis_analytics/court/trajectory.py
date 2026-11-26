@@ -34,7 +34,7 @@ below the absent support floor.
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import replace
 
 import cv2
@@ -42,9 +42,10 @@ import numpy as np
 from scipy.linalg import solveh_banded
 
 from tennis_analytics.court.geometry import court_markings_3d
-from tennis_analytics.court.homography import undistort_points
-from tennis_analytics.court.ridge import measure_corridor_profiles
+from tennis_analytics.court.homography import distort_points, undistort_points
+from tennis_analytics.court.ridge import BBOX_INFLATE_PX, measure_corridor_profiles
 from tennis_analytics.court.rig import (
+    MIN_CAMERA_DEPTH_M,
     POSE_ABSENT,
     POSE_COASTING,
     POSE_LOCKED,
@@ -54,6 +55,7 @@ from tennis_analytics.court.rig import (
     matrix_to_rodrigues,
     project_points_3d,
     rodrigues_to_matrix,
+    rotvecs_to_matrices,
 )
 
 # Odometry: a 480 px wide grey frame is enough to pin a rotation, and 120
@@ -86,6 +88,11 @@ SIGMA_ACCEL_RAD_SQRT_S3 = 0.02
 ZOOM_RIDGE = 1e4
 # Absolute central-difference steps for the per-frame corridor Jacobians.
 FD_STEP_ROT_RAD = 1e-4
+# Corridor samples per vectorised assembly pass: the working set scales with
+# the sample count, not the frame count, so capping samples bounds the chunk
+# at a few tens of MB whatever the corridor density — a 20-minute segment
+# never stacks more than one chunk of temporaries at a time.
+ASSEMBLE_CHUNK_SAMPLES = 49152
 FD_STEP_LOG_ZOOM = 1e-4
 # A Gauss-Newton step this long is a runaway, not a refinement.
 MAX_STEP_RAD = 0.05
@@ -113,6 +120,19 @@ SCALE_REF_WIDTH_PX = 1920.0
 CLOSED_LOOP_MIN_SUPPORT = 0.35
 # Relative Levenberg damping on the closed-loop 3x3 solve.
 CLOSED_LOOP_RIDGE = 1e-4
+# Frames held before one corridor call: below the ridge sampler's torch floor
+# the GPU path stays idle, and holding more would let the closed-loop
+# prediction wander out of the corridor before the next nudge corrects it.
+STREAM_BATCH_FRAMES = 16
+# Seconds the corridor may stay lost before the tracker stops trusting its
+# own odometry chain and asks the caller's relock_fn for a fresh pose.
+RELOCK_AFTER_S = 0.5
+# Minimum time between heavy relock_fn attempts while a gap stays dark so a
+# multi-second cut never polls an initializer at frame rate.
+RELOCK_COOLDOWN_S = 2.0
+# A relock candidate is confirmed through a corridor this many times wider:
+# a jump the odometry could not follow is by definition outside the window.
+RELOCK_WINDOW_FACTOR = 4
 
 
 def _resolution_scale(rig: SegmentRig) -> float:
@@ -436,6 +456,108 @@ def _frame_residual_jacobian(
 # ---------------------------------------------------------------------------
 
 
+def _odometry_prediction(dR: np.ndarray, rotvec: np.ndarray, reference: np.ndarray) -> np.ndarray:
+    """Rotvec of the pose the odometry step ``dR`` predicts from ``rotvec``.
+
+    The odometry measures ``dR = R_t R_{t-1}^T`` in camera coordinates, so the
+    prediction is the left composition ``dR @ R(rotvec)`` — the rotvec
+    difference ``x[t] - x[t-1]`` is not the rotation error once the base tilt
+    is large. Near ``||rotvec|| ~ pi`` the logarithm can land on the antipodal
+    branch; the guard flips it back next to ``reference`` so the residual
+    reads as the small correction it is instead of a ``2*pi`` jump.
+    """
+    pred = matrix_to_rodrigues(dR @ rodrigues_to_matrix(rotvec))
+    if float(pred @ reference) < 0.0:
+        norm = float(np.linalg.norm(pred))
+        if norm > 0.0:
+            pred = pred - (2.0 * math.pi) * pred / norm
+    return pred
+
+
+def _corridor_chunk(
+    x_chunk: np.ndarray,
+    obs_chunk: Sequence[dict[str, np.ndarray]],
+    rig: SegmentRig,
+    allow_zoom: bool,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Vectorised corridor residuals and Jacobians for a run of frames.
+
+    Every sample of the chunk is flattened into one array tagged with its
+    frame, so the seven projections of the finite-difference Jacobian become
+    seven big vector passes instead of ``7 x frames`` tiny ones. The
+    arithmetic mirrors :func:`_frame_residual_jacobian` row for row — same
+    behind-camera NaN, same finite-difference steps, same masking — so the
+    banded system is unchanged. ``counts`` gives each frame's sample count.
+    """
+    d = 4 if allow_zoom else 3
+    counts = np.array([len(obs["weights"]) for obs in obs_chunk])
+    total = int(counts.sum())
+    if total == 0:
+        return counts, np.zeros(0), np.zeros((0, d)), np.zeros(0)
+    points = np.concatenate([obs["points"] for obs in obs_chunk])
+    targets = np.concatenate([obs["targets"] for obs in obs_chunk])
+    normals = np.concatenate([obs["normals"] for obs in obs_chunk])
+    weights = np.concatenate([obs["weights"] for obs in obs_chunk])
+    frame_idx = np.repeat(np.arange(len(obs_chunk)), counts)
+
+    rotvecs = np.ascontiguousarray(x_chunk[:, :3])
+    zooms = x_chunk[:, 3].copy() if allow_zoom else np.zeros(len(x_chunk))
+    camera = np.asarray(rig.camera_pos_m, dtype=float)
+    height, width = rig.image_shape
+    cx, cy = width / 2.0, height / 2.0
+
+    def evaluate(rv: np.ndarray, zm: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Normal offsets (px) of every sample and their finiteness."""
+        R = rotvecs_to_matrices(rv)
+        offset = points - camera
+        camera_points = np.empty_like(offset)
+        for i in range(3):
+            camera_points[:, i] = (
+                R[frame_idx, i, 0] * offset[:, 0]
+                + R[frame_idx, i, 1] * offset[:, 1]
+                + R[frame_idx, i, 2] * offset[:, 2]
+            )
+        depth = camera_points[:, 2]
+        pixels = np.full((total, 2), np.nan)
+        in_front = depth > MIN_CAMERA_DEPTH_M
+        if in_front.any():
+            focal = rig.base_focal_px * np.exp(zm[frame_idx[in_front]])
+            ideal = np.empty((int(in_front.sum()), 2))
+            ideal[:, 0] = focal * camera_points[in_front, 0] + cx * depth[in_front]
+            ideal[:, 1] = focal * camera_points[in_front, 1] + cy * depth[in_front]
+            ideal /= depth[in_front, np.newaxis]
+            pixels[in_front] = distort_points(ideal, rig.k1, tuple(rig.image_shape))
+        raw = np.einsum("ki,ki->k", pixels - targets, normals)
+        return raw, np.isfinite(pixels).all(axis=1)
+
+    raw, finite_pixels = evaluate(rotvecs, zooms)
+    jacobian = np.zeros((total, d))
+    for axis in range(d):
+        step = FD_STEP_ROT_RAD if axis < 3 else FD_STEP_LOG_ZOOM
+        if axis < 3:
+            plus = rotvecs.copy()
+            minus = rotvecs.copy()
+            plus[:, axis] += step
+            minus[:, axis] -= step
+            raw_plus, finite_plus = evaluate(plus, zooms)
+            raw_minus, finite_minus = evaluate(minus, zooms)
+        else:
+            raw_plus, finite_plus = evaluate(rotvecs, zooms + step)
+            raw_minus, finite_minus = evaluate(rotvecs, zooms - step)
+        finite_pixels &= finite_plus & finite_minus
+        jacobian[:, axis] = (raw_plus - raw_minus) / (2.0 * step)
+
+    valid = (
+        (weights > 0.0)
+        & finite_pixels
+        & np.isfinite(raw)
+        & np.isfinite(jacobian).all(axis=1)
+    )
+    raw = np.where(valid, raw, 0.0)
+    jacobian = np.where(valid[:, np.newaxis], jacobian, 0.0)
+    return counts, raw, jacobian, weights
+
+
 def _assemble(
     x: np.ndarray,
     times: Sequence[float],
@@ -465,31 +587,57 @@ def _assemble(
     off2 = np.zeros((max(n - 2, 0), d, d))
     grad = np.zeros((n, d))
 
-    for t in range(n):
-        raw, J = _frame_residual_jacobian(
-            rig, observations[t], x[t], times[t], rig.segment_id, allow_zoom
+    t0 = 0
+    while t0 < n:
+        t1 = t0 + 1
+        pending = len(observations[t0]["weights"])
+        while t1 < n and pending + len(observations[t1]["weights"]) <= ASSEMBLE_CHUNK_SAMPLES:
+            pending += len(observations[t1]["weights"])
+            t1 += 1
+        counts, raw, J, obs_weights = _corridor_chunk(
+            x[t0:t1], observations[t0:t1], rig, allow_zoom
         )
-        # Defence in depth: a non-finite row escaping the Jacobian must never
-        # reach the banded matrix, where it would crash the solve.
-        valid = np.isfinite(raw) & np.isfinite(J).all(axis=1)
-        if not valid.all():
-            raw = np.where(valid, raw, 0.0)
-            J = np.where(valid[:, np.newaxis], J, 0.0)
-        huber = np.minimum(1.0, huber_f_scale / np.maximum(np.abs(raw), 1e-9))
-        w = observations[t]["weights"] * huber
-        diag[t] += J.T @ (w[:, np.newaxis] * J)
-        grad[t] += J.T @ (w * raw)
+        if len(raw):
+            huber = np.minimum(1.0, huber_f_scale / np.maximum(np.abs(raw), 1e-9))
+            w = obs_weights * huber
+            frame_idx = np.repeat(np.arange(t1 - t0), counts)
+            for i in range(d):
+                grad[t0:t1, i] += np.bincount(
+                    frame_idx, weights=w * raw * J[:, i], minlength=t1 - t0
+                )
+                for j in range(i, d):
+                    block = np.bincount(
+                        frame_idx, weights=J[:, i] * w * J[:, j], minlength=t1 - t0
+                    )
+                    diag[t0:t1, i, j] += block
+                    if j != i:
+                        diag[t0:t1, j, i] += block
+        t0 = t1
 
     k_base = 1.0 / (sigma_odom**2 * dt)
     for t in range(1, n):
         k = max(odom_conf[t - 1], ODOM_CONF_FLOOR) * k_base
-        omega = matrix_to_rodrigues(odom_dR[t - 1])
-        e = x[t, :3] - x[t - 1, :3] - omega
+        dR = odom_dR[t - 1]
+        prev = x[t - 1, :3]
+        e = x[t, :3] - _odometry_prediction(dR, prev, x[t, :3])
+        # The prediction moves against the previous frame's rotvec by the full
+        # SO(3) derivative, not by -I; central differences keep this Jacobian
+        # exact for the residual above, as for the corridor term.
+        D = np.zeros((3, 3))
+        for axis in range(3):
+            plus = prev.copy()
+            minus = prev.copy()
+            plus[axis] += FD_STEP_ROT_RAD
+            minus[axis] -= FD_STEP_ROT_RAD
+            D[:, axis] = (
+                _odometry_prediction(dR, plus, x[t, :3])
+                - _odometry_prediction(dR, minus, x[t, :3])
+            ) / (2.0 * FD_STEP_ROT_RAD)
         diag[t, :3, :3] += k * eye3
-        diag[t - 1, :3, :3] += k * eye3
-        off1[t - 1, :3, :3] -= k * eye3
+        diag[t - 1, :3, :3] += k * (D.T @ D)
+        off1[t - 1, :3, :3] -= k * D.T
         grad[t, :3] += k * e
-        grad[t - 1, :3] -= k * e
+        grad[t - 1, :3] -= k * (D.T @ e)
 
     if n >= 3:
         k_accel = 1.0 / (sigma_accel**2 * dt**3)
@@ -926,6 +1074,34 @@ def _closed_loop_nudge(
     return rodrigues_to_matrix(theta + step)
 
 
+def _odometry_exclude_mask(
+    image_shape: tuple[int, int],
+    bboxes: Sequence[tuple[float, float, float, float]],
+) -> np.ndarray | None:
+    """uint8 mask (255 = ignore) of the player boxes, for corner seeding.
+
+    ``goodFeaturesToTrack`` refuses corners wherever its mask is zero, so the
+    boxes — inflated by ``BBOX_INFLATE_PX`` exactly as the corridor inflates
+    them — are painted 255 here and inverted by
+    :func:`_estimate_interframe_rotation`. Without it a white kit is the
+    strongest corner source in the frame and its motion, not the camera's,
+    becomes the dominant RANSAC set.
+    """
+    if not bboxes:
+        return None
+    height, width = image_shape
+    pad = math.ceil(BBOX_INFLATE_PX)
+    mask = np.zeros((height, width), dtype=np.uint8)
+    for u0, v0, u1, v1 in bboxes:
+        r0 = max(0, int(v0) - pad)
+        r1 = min(height, int(v1) + pad + 1)
+        c0 = max(0, int(u0) - pad)
+        c1 = min(width, int(u1) + pad + 1)
+        if r1 > r0 and c1 > c0:
+            mask[r0:r1, c0:c1] = 255
+    return mask
+
+
 def track_segment_rotations_streaming(
     frames: Iterable[tuple[float, np.ndarray, Sequence[tuple[float, float, float, float]]]],
     rig: SegmentRig,
@@ -942,17 +1118,23 @@ def track_segment_rotations_streaming(
     lock_median_error_px: float = LOCK_MEDIAN_ERROR_PX,
     absent_support: float = ABSENT_SUPPORT,
     absent_min_s: float = ABSENT_MIN_S,
+    relock_fn: Callable[[float, np.ndarray], FrameCameraPose | None] | None = None,
 ) -> list[FrameCameraPose]:
     """Track one segment from a single streaming pass over its frames.
 
     ``frames`` yields ``(t_s, gray or BGR, exclude_bboxes)`` triples in time
-    order and is consumed lazily: each frame is measured the moment it arrives
-    and then dropped, so a long segment costs one decode and a flat amount of
-    memory — the batch :func:`track_segment_rotations` keeps every grey frame
-    to re-measure it under the Gauss-Newton iterations, which a live detection
-    pass cannot afford. ``exclude_bboxes`` are the player boxes detected on
-    that frame; they reach :func:`measure_corridor_profiles` unchanged, which
-    is what stops a white kit or a shadow riding a line from posing as it.
+    order and is consumed lazily: frames are measured in micro-batches of
+    ``STREAM_BATCH_FRAMES`` and then dropped, so a long segment costs one
+    decode and a flat amount of memory — the batch
+    :func:`track_segment_rotations` keeps every grey frame to re-measure it
+    under the Gauss-Newton iterations, which a live detection pass cannot
+    afford. The micro-batch exists because the ridge sampler only reaches its
+    torch path at ``TORCH_MIN_BATCH`` frames: measured one frame at a time,
+    the accelerator would sit idle for the whole segment. ``exclude_bboxes``
+    are the player boxes detected on that frame; they hide samples in the
+    corridor and, seeded on the previous frame, blank the same inflated
+    regions before odometry ever picks a corner — which is what stops a white
+    kit or a shadow riding a line from posing as it.
 
     The corridor of each frame is measured against a closed-loop running
     rotation: the odometry chain propagates it from the latest anchor at or
@@ -961,13 +1143,17 @@ def track_segment_rotations_streaming(
     court reads back — so the prediction stays within a pixel or two of the
     white lines however long the segment is, where open-loop integration from
     anchors tens of seconds apart would drift out of the corridor. Every
-    reading is frozen into a fixed observed point on the spot. Once the
-    stream ends, the anchors are integrated through the full chain for the
-    initial trajectory and the banded solve refines it against the frozen
-    targets — the same block-tridiagonal system the batch tracker solves,
-    only fed from the stream instead of a second look at the frames. As in
-    the batch tracker, the corridor and the lock gate scale with the frame
-    width against the 1920 px reference.
+    reading is frozen into a fixed observed point on the spot. If the
+    corridor stays lost for ``RELOCK_AFTER_S`` — a cut or a whip-pan the
+    odometry cannot follow — and ``relock_fn`` is supplied, the tracker asks
+    it for a fresh pose at that time and confirms it by re-measuring the
+    current frame through a ``RELOCK_WINDOW_FACTOR``-wide corridor before
+    carrying on from there. Once the stream ends, the anchors are integrated
+    through the full chain for the initial trajectory and the banded solve
+    refines it against the frozen targets — the same block-tridiagonal system
+    the batch tracker solves, only fed from the stream instead of a second
+    look at the frames. As in the batch tracker, the corridor and the lock
+    gate scale with the frame width against the 1920 px reference.
 
     A segment with no anchor pose cannot be tracked and raises; an empty
     stream returns an empty list.
@@ -987,55 +1173,201 @@ def track_segment_rotations_streaming(
     odom_dR: list[np.ndarray] = []
     odom_conf: list[float] = []
     measurements: list = []
-    chain = np.eye(3)
     R_curr = anchor_rots[0].copy()
-    chain_at_anchor: list[np.ndarray | None] = [None] * len(anchor_poses)
+    anchor_seen = [False] * len(anchor_poses)
+    lost_since: float | None = None
+    last_relock_t: float | None = None
     previous_gray: np.ndarray | None = None
+    previous_bboxes: Sequence[tuple[float, float, float, float]] = ()
 
-    for t, frame, exclude_bboxes in frames:
-        gray = _as_gray(frame)
-        if previous_gray is not None:
-            dR, conf = _estimate_interframe_rotation(
-                previous_gray, gray, rig, zero_pose, zero_pose
-            )
-            odom_dR.append(dR)
-            odom_conf.append(conf)
-            chain = dR @ chain
-            R_curr = dR @ R_curr
-        previous_gray = gray
-
-        # Predict from the closed-loop running rotation, re-anchored at the
-        # latest anchor at or before this time; frames before the first anchor
-        # assume the stream starts in its pose. The banded solve below
-        # re-integrates the anchors exactly, so a wrong assumption here only
-        # costs the corridor search a wider window.
-        k = 0
-        for j, anchor_t in enumerate(anchor_times):
-            if t + 1e-9 >= anchor_t:
-                k = j
-        if chain_at_anchor[k] is None:
-            chain_at_anchor[k] = chain.copy()
-            R_curr = anchor_rots[k].copy()
+    def _try_wide_nudge(
+        t: float,
+        gray: np.ndarray,
+        bboxes: Sequence[tuple[float, float, float, float]],
+        R_seed: np.ndarray,
+        window_px: int,
+    ) -> np.ndarray | None:
         pose = FrameCameraPose(
-            t_s=float(t),
+            t_s=t,
             segment_id=rig.segment_id,
-            rotvec_rad=tuple(float(value) for value in matrix_to_rodrigues(R_curr)),
+            rotvec_rad=tuple(float(v) for v in matrix_to_rodrigues(R_seed)),
         )
-        batch = measure_corridor_profiles(
+        wide = measure_corridor_profiles(
             gray,
             rig,
             pose,
-            exclude_bboxes_per_frame=[list(exclude_bboxes)],
-            half_window_px=effective_half_window,
+            exclude_bboxes_per_frame=[list(bboxes)],
+            half_window_px=window_px,
             samples_per_line=samples_per_line,
         )
-        if _frame_support(batch, n_markings) >= CLOSED_LOOP_MIN_SUPPORT:
-            observation = _freeze_observations(batch, 1, n_markings, samples_per_line)[0]
-            R_curr = _closed_loop_nudge(rig, observation, R_curr, float(t), huber_f_scale)
-        index = len(times)
+        if _frame_support(wide, n_markings) < CLOSED_LOOP_MIN_SUPPORT:
+            return None
+        obs = _freeze_observations(
+            [replace(m, frame_index=0) for m in wide], 1, n_markings, samples_per_line
+        )[0]
+        return _closed_loop_nudge(rig, obs, R_seed, t, huber_f_scale)
+
+    def flush(
+        buffer: list[tuple[float, np.ndarray, list[tuple[float, float, float, float]]]],
+    ) -> None:
+        nonlocal R_curr, lost_since, last_relock_t, previous_gray, previous_bboxes
+        if not buffer:
+            return
+        # Odometry first: corners are seeded on the previous frame, so the
+        # exclusion mask is built from that frame's player boxes.
+        dRs: list[np.ndarray | None] = []
+        for _t, gray, bboxes in buffer:
+            if previous_gray is None:
+                dRs.append(None)
+            else:
+                dR, conf = _estimate_interframe_rotation(
+                    previous_gray,
+                    gray,
+                    rig,
+                    zero_pose,
+                    zero_pose,
+                    exclude_mask=_odometry_exclude_mask(rig.image_shape, previous_bboxes),
+                )
+                odom_dR.append(dR)
+                odom_conf.append(conf)
+                dRs.append(dR)
+            previous_gray = gray
+            previous_bboxes = bboxes
+
+        # Predict through the chain, re-anchored at the first frame at or
+        # after each anchor, and relocked once the corridor has been lost
+        # too long: the candidate must read the lines through a wide
+        # corridor before it is trusted to steer the next measurements.
+        R_preds: list[np.ndarray] = []
+        resets: list[np.ndarray | None] = []
+        R_run = R_curr.copy()
+        for i, (t, gray, bboxes) in enumerate(buffer):
+            reset: np.ndarray | None = None
+            k = 0
+            for j, anchor_t in enumerate(anchor_times):
+                if t + 1e-9 >= anchor_t:
+                    k = j
+            if not anchor_seen[k]:
+                anchor_seen[k] = True
+                reset = anchor_rots[k].copy()
+            if reset is not None:
+                R_run = reset
+            elif dRs[i] is not None:
+                R_run = dRs[i] @ R_run
+            if (
+                lost_since is not None
+                and t - lost_since >= RELOCK_AFTER_S
+                and (last_relock_t is None or t - last_relock_t >= RELOCK_COOLDOWN_S)
+            ):
+                last_relock_t = t
+                recovered: np.ndarray | None = None
+                if relock_fn is not None:
+                    candidate = relock_fn(t, gray)
+                    if candidate is not None:
+                        recovered = _try_wide_nudge(
+                            t,
+                            gray,
+                            bboxes,
+                            rodrigues_to_matrix(candidate.rotvec_rad),
+                            RELOCK_WINDOW_FACTOR * effective_half_window,
+                        )
+                if recovered is None:
+                    recovered = _try_wide_nudge(
+                        t, gray, bboxes, R_run, 2 * effective_half_window
+                    )
+                if recovered is not None:
+                    reset = recovered
+                    R_run = recovered
+                    R_curr = recovered.copy()
+                    lost_since = None
+                    last_relock_t = None
+            resets.append(reset)
+            R_preds.append(R_run.copy())
+
+        stacked = np.stack([gray for _, gray, _ in buffer])
+        bboxes_per_frame = [b for _, _, b in buffer]
+
+        def measure_at(rots: Sequence[np.ndarray]) -> list:
+            return measure_corridor_profiles(
+                stacked,
+                rig,
+                [
+                    FrameCameraPose(
+                        t_s=t,
+                        segment_id=rig.segment_id,
+                        rotvec_rad=tuple(float(v) for v in matrix_to_rodrigues(R)),
+                    )
+                    for (t, _, _), R in zip(buffer, rots, strict=True)
+                ],
+                exclude_bboxes_per_frame=bboxes_per_frame,
+                half_window_px=effective_half_window,
+                samples_per_line=samples_per_line,
+            )
+
+        def replay(batch_meas: list) -> list[np.ndarray]:
+            """Chain through the batch and nudge every frame the corridor
+            holds, so the next batch starts from a rotation the lines agree
+            with; frames the corridor missed keep the chain but mark the loss."""
+            nonlocal lost_since, last_relock_t
+            per_frame: list[list] = [[] for _ in buffer]
+            for meas in batch_meas:
+                per_frame[meas.frame_index].append(meas)
+            R_run = R_batch_start.copy()
+            rots: list[np.ndarray] = []
+            for i, (t, _gray, _bboxes) in enumerate(buffer):
+                if resets[i] is not None:
+                    R_run = resets[i].copy()
+                elif dRs[i] is not None:
+                    R_run = dRs[i] @ R_run
+                frame_meas = per_frame[i]
+                if _frame_support(frame_meas, n_markings) >= CLOSED_LOOP_MIN_SUPPORT:
+                    observation = _freeze_observations(
+                        [replace(meas, frame_index=0) for meas in frame_meas],
+                        1,
+                        n_markings,
+                        samples_per_line,
+                    )[0]
+                    R_run = _closed_loop_nudge(rig, observation, R_run, t, huber_f_scale)
+                    lost_since = None
+                    last_relock_t = None
+                elif lost_since is None:
+                    lost_since = t
+                rots.append(R_run.copy())
+            return rots
+
+        R_batch_start = R_curr.copy()
+        batch = measure_at(R_preds)
+        R_nudged = replay(batch)
+        # A batch measured from a reset pose that was off — a coarse anchor,
+        # a jump the odometry missed — has every corridor centred away from
+        # its lines: the frozen targets stay right and the solve still lands,
+        # but the offset would read as a bad fit at the lock gate, so one
+        # re-measure against the corrected rotations closes the loop.
+        if any(reset is not None for reset in resets):
+            deltas = np.concatenate([meas.deltas_px for meas in batch])
+            weights = np.concatenate([meas.weights for meas in batch])
+            good = np.isfinite(deltas) & (weights >= SUPPORT_MIN_WEIGHT)
+            worst = float(np.median(np.abs(deltas[good]))) if good.any() else math.inf
+            if worst > effective_half_window / 2.0:
+                batch = measure_at(R_nudged)
+                R_nudged = replay(batch)
+        R_curr = R_nudged[-1]
+        per_frame = [[] for _ in buffer]
         for meas in batch:
-            measurements.append(replace(meas, frame_index=index))
-        times.append(float(t))
+            per_frame[meas.frame_index].append(meas)
+        for i, (t, _gray, _bboxes) in enumerate(buffer):
+            index = len(times)
+            for meas in per_frame[i]:
+                measurements.append(replace(meas, frame_index=index))
+            times.append(t)
+
+    buffer: list[tuple[float, np.ndarray, list[tuple[float, float, float, float]]]] = []
+    for t, frame, exclude_bboxes in frames:
+        buffer.append((float(t), _as_gray(frame), list(exclude_bboxes)))
+        if len(buffer) >= STREAM_BATCH_FRAMES:
+            flush(buffer)
+            buffer.clear()
+    flush(buffer)
 
     n = len(times)
     if n == 0:

@@ -37,6 +37,7 @@ from tennis_analytics.court.calibration import (
 from tennis_analytics.court.evaluation import per_marking_median_distance_px
 from tennis_analytics.court.initializers import build_initializer
 from tennis_analytics.court.lines import court_line_mask
+from tennis_analytics.court.rig import FrameCameraPose
 from tennis_analytics.court.solve import Keypoint
 from tennis_analytics.court.track_io import (
     CourtTrack,
@@ -449,6 +450,7 @@ def ensure_court_track(
     target_hz: float = 15.0,
     initializer_mode: str = "auto",
     allow_zoom: bool = False,
+    force: bool = False,
 ) -> CourtTrack:
     """Build the continuous per-frame track for ``video``, or load the cache.
 
@@ -456,17 +458,25 @@ def ensure_court_track(
     answers every later time lookup, so the pipeline - first lock, pooled rig
     refinement, per-frame odometry - runs at most once. A segment whose rig
     cannot be refined against anchors is skipped rather than tracked blind.
+    ``force=True`` ignores an existing cache and rebuilds it, overwriting the
+    file: the repair path when a track was built by an older rig or tracker.
 
     Memory stays flat by construction: the refinement samples a small anchor
     pool (at most ~48 frames, >= 1 s apart) and the per-frame pass streams
     the window lazily through :func:`track_segment_rotations_streaming`, so
     a 4K video at ``target_hz`` never materialises its frames - a full
     ``list(iter_frames_window(...))`` here would need hundreds of gigabytes.
+    The scan already thinned and retained that anchor pool, so it is reused
+    instead of decoded a second time, and its per-frame lock poses seed the
+    refinement. The same initializer that found the court answers the
+    tracker's relock calls: when a segment's corridor stays lost, one lost
+    frame goes back through ``propose`` and the best credible lock pose - if
+    any - restarts the chain.
     """
     video = Path(video)
     cache_dir = Path(cache_dir)
     path = court_track_cache_path(video, cache_dir)
-    if path.is_file():
+    if not force and path.is_file():
         track = load_court_track(path)
         version = _file_version(path)
         if version is not None:
@@ -474,19 +484,34 @@ def ensure_court_track(
         return track
 
     initializer = build_initializer(initializer_mode)
+
+    def relock_fn(t_s: float, gray: np.ndarray) -> FrameCameraPose | None:
+        """One lost frame back through first lock; None if nothing credible."""
+        proposals = initializer.propose([(float(t_s), gray)])
+        credible = [p for p in proposals if p.rig_init is not None]
+        if not credible:
+            return None
+        best = max(credible, key=lambda p: p.score)
+        return replace(best.rig_init[1], t_s=float(t_s))
+
     step_s = 1.0 / float(target_hz)
     built: list[TrackSegment] = []
-    for segment in discover_rig_segments(video, initializer):
+    for segment in discover_rig_segments(video, initializer, collect_frames=True):
         if segment.rig_init is None:
             continue
         rig_init, pose_init = segment.rig_init
-        anchor_step_s = max(1.0, (segment.end_s - segment.start_s) / 48.0)
-        anchor_frames = list(
-            iter_frames_window(
-                video, start_s=segment.start_s, stop_s=segment.end_s, step_s=anchor_step_s
+        if segment.retained_frames:
+            anchor_frames = list(segment.retained_frames)
+        else:
+            anchor_step_s = max(1.0, (segment.end_s - segment.start_s) / 48.0)
+            anchor_frames = list(
+                iter_frames_window(
+                    video, start_s=segment.start_s, stop_s=segment.end_s, step_s=anchor_step_s
+                )
             )
+        rig, anchors = refine_segment_rig(
+            anchor_frames, rig_init, pose_init, init_poses=segment.anchor_inits or None
         )
-        rig, anchors = refine_segment_rig(anchor_frames, rig_init, pose_init)
         if not anchors:
             continue
 
@@ -500,7 +525,9 @@ def ensure_court_track(
             ):
                 yield timestamp, frame, []
 
-        poses = track_segment_rotations_streaming(stream(), rig, anchors, allow_zoom=allow_zoom)
+        poses = track_segment_rotations_streaming(
+            stream(), rig, anchors, allow_zoom=allow_zoom, relock_fn=relock_fn
+        )
         if not poses:
             continue
         rig = replace(rig, start_s=segment.start_s, end_s=segment.end_s)

@@ -940,8 +940,13 @@ class GeometricCourtInitializerV2:
 # YOLO plugin
 # ---------------------------------------------------------------------------
 
-YOLO_KEYPOINT_NAMES = tuple(k.name for k in court_keypoints_3d())
-YOLO_GROUND_POINTS = {k.name: (k.xyz_m[0], k.xyz_m[1]) for k in court_keypoints_3d()}
+# Only the 14 ground intersections may enter ``cv2.findHomography``: the two
+# net top corners stand at ``NET_HEIGHT_M`` above the court plane, and one
+# elevated correspondence is enough to warp the whole ground homography.
+YOLO_KEYPOINT_NAMES = tuple(k.name for k in court_keypoints_3d(include_net=False))
+YOLO_GROUND_POINTS = {
+    k.name: (k.xyz_m[0], k.xyz_m[1]) for k in court_keypoints_3d(include_net=False)
+}
 
 
 class YoloKeypointCourtInitializer:

@@ -20,6 +20,8 @@ Frames for the bundle test are rendered analytically from a known
 the projected 3D markings themselves.
 """
 
+import itertools
+import math
 from dataclasses import replace
 
 import cv2
@@ -427,6 +429,269 @@ def test_discover_re_proposes_after_the_locked_court_is_lost(tmp_path):
     # The locked stretch costs one propose; the blank run must re-propose,
     # but nowhere near the 13 windows the stride alone would demand.
     assert 2 <= initializer.calls < 10
+
+
+# ---------------------------------------------------------------------------
+# discover_rig_segments: the lock follows a pan
+#
+# A tripod that turns its head is not a new camera setup, so the lock must
+# not stay frozen on the pose of the window that acquired it: every 1 Hz
+# frame the corridor nudges the pose onto the lines it really sees, and the
+# per-time poses are what later stages want as bundle initialisations.
+# ---------------------------------------------------------------------------
+
+
+def _rot_angle_deg(first: FrameCameraPose, second: FrameCameraPose) -> float:
+    R = cv2.Rodrigues(first.rotvec_rad)[0] @ cv2.Rodrigues(second.rotvec_rad)[0].T
+    return float(np.degrees(np.linalg.norm(cv2.Rodrigues(R)[0])))
+
+
+def test_corridor_lock_nudges_pose_to_follow_a_pan():
+    """A held lock answers with the pose the frame actually shows, not its own."""
+    rig = _fast_lock_rig()
+    base = _look_at_rotvec(FAST_CAM, (0.0, 0.0, 0.0))
+    lock_pose = FrameCameraPose(
+        t_s=0.0, segment_id=0, rotvec_rad=tuple(float(v) for v in base)
+    )
+    delta = np.radians([0.3, 0.5, 0.0])  # pitch + yaw: a few px on every line
+    seen_rot = cv2.Rodrigues(cv2.Rodrigues(delta)[0] @ cv2.Rodrigues(base)[0])[0].reshape(3)
+    seen_pose = FrameCameraPose(
+        t_s=0.0, segment_id=0, rotvec_rad=tuple(float(v) for v in seen_rot)
+    )
+    frame = _render_gray(rig, seen_pose)
+
+    held = bundle._corridor_lock_holds(frame, (rig, lock_pose))
+
+    assert held is not None
+    held_rig, held_pose = held
+    assert held_rig == rig, "the rig is physical and shared; only the head turns"
+    before = _rot_angle_deg(lock_pose, seen_pose)
+    after = _rot_angle_deg(held_pose, seen_pose)
+    assert after < 0.2 * before, f"nudge moved {before:.3f} deg to {after:.3f} deg"
+
+
+class _TimeAwareRigInitializer:
+    """A ``CourtInitializer`` handing back the exact pose of the centre frame.
+
+    A pan test needs the first lock right at its own instant — the question
+    under test is what the corridor does from there, not what propose found.
+    """
+
+    def __init__(self, rig: SegmentRig, poses_by_t: dict[int, FrameCameraPose]) -> None:
+        self.calls = 0
+        self._rig = rig
+        self._poses = poses_by_t
+
+    def propose(self, sampled_frames):
+        self.calls += 1
+        centre_t, centre_frame = sampled_frames[len(sampled_frames) // 2]
+        if not (centre_frame > 200).any():
+            return []
+        return [
+            FrameProposal(
+                t_s=centre_t,
+                H=np.eye(3),
+                k1=0.0,
+                score=0.5,
+                rig_init=(self._rig, self._poses[round(centre_t)]),
+            )
+        ]
+
+
+def _pan_segment_frames(n_frames: int, deg_per_s: float):
+    """One tripod turning its head at ``deg_per_s``, with its true poses.
+
+    The turn carries a pitch at 0.6x the yaw rate, as a real operator's does:
+    a pure yaw would leave every horizontal line exactly where the frozen
+    pose predicts it, and the corridor would never notice the drift.
+    """
+    rig = _fast_lock_rig()
+    base = _look_at_rotvec(FAST_CAM, (0.0, 0.0, 0.0))
+    frames: list[tuple[float, np.ndarray]] = []
+    poses_by_t: dict[int, FrameCameraPose] = {}
+    for index in range(n_frames):
+        delta = np.radians([0.6 * deg_per_s * index, deg_per_s * index, 0.0])
+        rot = cv2.Rodrigues(
+            cv2.Rodrigues(delta)[0] @ cv2.Rodrigues(base)[0]
+        )[0].reshape(3)
+        pose = FrameCameraPose(
+            t_s=float(index), segment_id=0, rotvec_rad=tuple(float(v) for v in rot)
+        )
+        frames.append((pose.t_s, cv2.cvtColor(_render_gray(rig, pose), cv2.COLOR_GRAY2BGR)))
+        poses_by_t[index] = pose
+    return rig, frames, poses_by_t
+
+
+def test_discover_lock_follows_a_slow_pan_without_re_proposing(tmp_path):
+    """1 deg/s for 15 s: the corridor nudge keeps one lock alive throughout."""
+    rig, frames, poses_by_t = _pan_segment_frames(16, 1.0)
+    _write_video(tmp_path / "v.mp4", [frame for _, frame in frames], fps=1.0)
+
+    initializer = _TimeAwareRigInitializer(rig, poses_by_t)
+    segments = discover_rig_segments(tmp_path / "v.mp4", initializer)
+
+    assert len(segments) == 1
+    assert segments[0].end_s >= 15.0
+    # One window to acquire the lock; every later frame stays explained by the
+    # nudged pose, so propose must not run again. A frozen lock rides the
+    # corridor to drift 13 s and pays for a second propose at the tail.
+    assert initializer.calls == 1
+
+
+# ---------------------------------------------------------------------------
+# discover_rig_segments: collecting the frames a later bundle will want
+#
+# refine_segment_rig needs real anchor frames, and re-decoding the video for
+# them costs a second sequential pass. The scan already holds every 1 Hz
+# frame once, so it can keep an evenly thinned set — with the nudged pose of
+# each kept frame, which is the per-frame initialisation the bundle wants on
+# a panned segment.
+# ---------------------------------------------------------------------------
+
+
+def test_discover_collect_frames_retains_thinned_frames_with_anchor_inits(tmp_path):
+    """``collect_frames=True`` keeps <= max frames, evenly spaced, with poses."""
+    rig, frames, poses_by_t = _pan_segment_frames(16, 1.0)
+    _write_video(tmp_path / "v.mp4", [frame for _, frame in frames], fps=1.0)
+
+    initializer = _TimeAwareRigInitializer(rig, poses_by_t)
+    segments = discover_rig_segments(
+        tmp_path / "v.mp4",
+        initializer,
+        collect_frames=True,
+        max_retained_frames=4,
+    )
+
+    assert len(segments) == 1
+    segment = segments[0]
+    assert 2 <= len(segment.retained_frames) <= 4
+    times = [t for t, _ in segment.retained_frames]
+    assert times == sorted(times)
+    assert all(segment.start_s <= t <= segment.end_s for t in times)
+    gaps = {round(b - a, 6) for a, b in itertools.pairwise(times)}
+    assert len(gaps) == 1, f"retention must stay evenly thinned, gaps={gaps}"
+    for _, gray in segment.retained_frames:
+        assert gray.ndim == 2
+        assert gray.shape == FAST_SHAPE
+    assert len(segment.anchor_inits) == len(times)
+    for t, pose in zip(times, segment.anchor_inits):
+        error = _rot_angle_deg(pose, poses_by_t[round(t)])
+        assert error < 0.5, f"anchor init at {t}s is {error:.2f} deg off the truth"
+
+
+def test_refine_with_init_poses_tracks_per_frame_rotation(tmp_path):
+    """A panned segment bundles as one rig when each anchor starts on its own.
+
+    Broadcasting the segment's first-lock pose to every anchor leaves the
+    late frames of a pan several degrees — tens of pixels — outside the
+    corridor, so their anchors are dropped and the pan is never bundled.
+    The per-time poses the lock recorded while it followed the pan start
+    each anchor inside its own corridor instead.
+    """
+    rig, frames, poses_by_t = _pan_segment_frames(6, 1.0)
+
+    _, poses_out = refine_segment_rig(
+        frames,
+        rig,
+        poses_by_t[0],
+        init_poses=[poses_by_t[t] for t in range(6)],
+        max_anchors=6,
+        ba_iterations=1,
+    )
+
+    assert len(poses_out) == 6, "every anchor must start inside its own corridor"
+    for pose in poses_out:
+        error = _rot_angle_deg(pose, poses_by_t[round(pose.t_s)])
+        assert error < 0.5, f"anchor at {pose.t_s}s ended {error:.2f} deg off"
+
+
+def test_discover_without_collect_frames_keeps_nothing(tmp_path):
+    """The default scan stays as memory-flat as it was."""
+    rig, frames, poses_by_t = _pan_segment_frames(6, 0.0)
+    _write_video(tmp_path / "v.mp4", [frame for _, frame in frames], fps=1.0)
+
+    segments = discover_rig_segments(tmp_path / "v.mp4", _TimeAwareRigInitializer(rig, poses_by_t))
+
+    assert len(segments) == 1
+    assert segments[0].retained_frames == ()
+    assert segments[0].anchor_inits == ()
+
+
+# ---------------------------------------------------------------------------
+# resolution scaling of the corridor windows
+#
+# LOCK_CHECK_HALF_WINDOW_PX, refine_segment_rig's half_window_px and
+# FINE_WINDOW_MIN_PX are all calibrated at 1920 px. A 4K frame shows the
+# same physical misalignment as twice as many pixels, so every window has
+# to grow with the frame — otherwise a lock that is comfortable at 1080p
+# reads as a lost court at 2160p, and the bundle's first pass finds no
+# anchor at all.
+# ---------------------------------------------------------------------------
+
+SHAPE_4K = (2160, 3840)
+CAM_4K = (0.0, -60.0, 28.0)  # far and tele: the court fills the frame as it
+FOCAL_4K = 2240.0  # does at 1080p, so only the pixel scale changes
+OFF_PAN_PX = 30.0  # inside the scaled windows, outside the unscaled ones
+
+
+def test_resolution_scale_never_shrinks_below_one():
+    assert bundle._resolution_scale(_stub_rig(1111.0)) == pytest.approx(1.0)
+    rig_4k = replace(
+        _fast_lock_rig(), image_shape=SHAPE_4K, base_focal_px=FOCAL_4K
+    )
+    assert bundle._resolution_scale(rig_4k) == pytest.approx(2.0)
+
+
+@pytest.fixture(scope="module")
+def _court_4k():
+    """One 4K frame and the lock whose lines sit ~30 px off its own.
+
+    A pitch and a yaw of ``atan(30 / focal)`` together displace every line —
+    horizontal or vertical — by ~30 px along its normal: comfortably inside
+    the 48 px / 32 px windows a 4K check and bundle must use, hopelessly
+    outside the 24 px / 16 px ones they would use unscaled.
+    """
+    rig = SegmentRig(
+        segment_id=0,
+        start_s=0.0,
+        end_s=1.0,
+        camera_pos_m=CAM_4K,
+        base_focal_px=FOCAL_4K,
+        image_shape=SHAPE_4K,
+    )
+    base = _look_at_rotvec(CAM_4K, (0.0, 0.0, 0.0))
+    lock_pose = FrameCameraPose(
+        t_s=0.0, segment_id=0, rotvec_rad=tuple(float(v) for v in base)
+    )
+    angle = math.atan2(OFF_PAN_PX, FOCAL_4K)
+    delta = np.array([angle, angle, 0.0])  # pitch + yaw
+    off_rot = cv2.Rodrigues(cv2.Rodrigues(delta)[0] @ cv2.Rodrigues(base)[0])[0].reshape(3)
+    off_pose = FrameCameraPose(
+        t_s=0.0, segment_id=0, rotvec_rad=tuple(float(v) for v in off_rot)
+    )
+    return rig, lock_pose, off_pose, _render_gray(rig, off_pose)
+
+
+def test_corridor_lock_scales_its_window_to_4k(_court_4k):
+    rig, lock_pose, _, frame = _court_4k
+
+    held = bundle._corridor_lock_holds(frame, (rig, lock_pose))
+
+    assert held, "a 30 px pan is inside the 48 px window a 4K lock check must use"
+
+
+def test_refine_scales_its_windows_to_4k(_court_4k):
+    rig, lock_pose, _, frame = _court_4k
+
+    _, poses_out = refine_segment_rig(
+        [(0.0, frame)], rig, lock_pose, max_anchors=4, ba_iterations=1
+    )
+
+    assert poses_out, "the 32 px window a 4K bundle must use still sees the lines"
+    assert poses_out[0].support > 0.8, (
+        f"support {poses_out[0].support:.2f}: an unscaled 16 px window reads "
+        "a 4K frame almost blind"
+    )
 
 
 # ---------------------------------------------------------------------------
