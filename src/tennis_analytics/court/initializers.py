@@ -42,6 +42,7 @@ from typing import Protocol, runtime_checkable
 import cv2
 import numpy as np
 
+from .calibration import court_coverage
 from .geometry import (
     COURT_CORNERS_M,
     court_keypoints_3d,
@@ -127,6 +128,13 @@ MAX_CANDIDATE_LINES = 24
 MAX_FIT_LINES = 256
 MIN_LINE_WEIGHT_PX = 100.0
 MAX_CANDIDATE_HOMOGRAPHIES = 40
+
+# Candidate collection gate: a projected court smaller than this share of the
+# frame is far-background scenery, never the court to lock. On sample4-low the
+# phantom readings sat at cov=0.002..0.019 - miniature courts over the back
+# fence that feed the same combinatorics as the main one - while even the
+# shallowest real low-angle camera keeps its court above 0.09.
+MIN_COURT_COVERAGE = 0.05
 
 # Outer-rectangle path: how many plausible rectangles reach the gate, and the
 # heaviest-line share a "converging" far edge may keep.
@@ -604,8 +612,17 @@ def _candidate_homographies(
     def add(H: np.ndarray | None, prior_bonus: float) -> None:
         if H is None or len(candidates) >= MAX_CANDIDATE_HOMOGRAPHIES:
             return
-        projected = court_to_image(H, corners, image_shape=gray.shape)
+        try:
+            projected = court_to_image(H, corners, image_shape=gray.shape)
+        except ValueError:
+            # A corner maps to the horizon: an unprojectable reading, the
+            # same rejection the isfinite guard below makes.
+            return
         if not np.isfinite(projected).all():
+            return
+        if court_coverage(H, gray.shape) < MIN_COURT_COVERAGE:
+            # A court covering a sliver of the frame is a distant miniature
+            # in the background; drop it before it takes a candidate slot.
             return
         for index, (H2, bonus2, rig2, pose2) in enumerate(candidates):
             other = court_to_image(H2, corners, image_shape=gray.shape)

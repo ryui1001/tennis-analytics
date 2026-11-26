@@ -20,11 +20,14 @@ Frames are rendered analytically from a known ``(rig, pose)`` exactly like
 court corners themselves.
 """
 
+import itertools
+
 import cv2
 import numpy as np
 import pytest
 
 from tennis_analytics.court import initializers
+from tennis_analytics.court.calibration import court_coverage
 from tennis_analytics.court.geometry import (
     COURT_CORNERS_M,
     HALF_LENGTH_M,
@@ -379,6 +382,52 @@ def test_stripped_bleachers_yield_no_proposals() -> None:
 def test_blank_frame_yields_no_proposals() -> None:
     frame = np.full((IMAGE_SHAPE[0], IMAGE_SHAPE[1], 3), 100, dtype=np.uint8)
     assert GeometricCourtInitializerV2().propose([(0.0, frame)]) == []
+
+
+# ---------------------------------------------------------------------------
+# far-background phantom rejection (sample4-low)
+# ---------------------------------------------------------------------------
+
+
+def _draw_phantom_court(frame: np.ndarray, rig, pose) -> None:
+    """Paint a second, distant court's markings into ``frame`` from its rig."""
+    H = pose_to_ground_homography(rig, pose)
+    for marking in court_markings_3d():
+        pts = np.linspace(marking.p0, marking.p1, 40)[:, :2]
+        img = court_to_image(H, pts, image_shape=IMAGE_SHAPE)
+        if not np.isfinite(img).all():
+            continue
+        img = np.round(img).astype(np.int32)
+        for a, b in itertools.pairwise(img):
+            cv2.line(frame, tuple(a), tuple(b), (235, 235, 235), 2)
+
+
+def test_tiny_far_background_phantom_is_rejected() -> None:
+    """A miniature court in the far background must never become a proposal.
+
+    On ``sample4-low`` the candidate pool carried phantom readings whose
+    projected court covered only 0.002..0.019 of the frame: a distant
+    practice court over the back fence feeds the same line combinatorics
+    as the main one, and its crisp lines keep the corridor score high. A
+    court that small is scenery, so the candidate gate must drop it, while
+    the real low-angle court (cov ~0.09 on the shallow fixture) passes.
+    """
+    rig, pose = _setup(LOW_SHALLOW_CAM)
+    frame = _render_frame(rig, pose)
+    phantom_rig = _rig((0.0, -50.0, 2.2), 889.0)
+    phantom_pose = _pose(_look_at_rotvec((0.0, -50.0, 2.2), (0.0, 0.0, -1.5)))
+    _draw_phantom_court(frame, phantom_rig, phantom_pose)
+
+    proposals = GeometricCourtInitializerV2().propose([(0.0, frame)])
+
+    assert proposals, "the real low-angle court must still be offered"
+    coverages = [court_coverage(p.H, IMAGE_SHAPE) for p in proposals]
+    assert min(coverages) >= 0.05, (
+        f"a reading whose court covers only {min(coverages):.3f} of the "
+        "frame is background scenery, not a lockable court"
+    )
+    error = _corner_error_px(proposals[0], rig, pose)
+    assert error < 3.0, f"corner error {error:.2f} px with a phantom in the background"
 
 
 # ---------------------------------------------------------------------------
