@@ -1,4 +1,10 @@
-"""Sub-pixel camera drift between a static shot's anchor frame and any frame.
+"""Deprecated by tennis_analytics.court.trajectory (S1 v2).
+
+The 4-DoF partial-affine drift could not follow perspective change and snapped
+back at ``ok=False`` boundaries; the per-frame rotation track replaces it.
+This module is kept only so the existing tests guard the old behaviour.
+
+Sub-pixel camera drift between a static shot's anchor frame and any frame.
 
 Unlike :mod:`tennis_analytics.video.motion`, which scores adjacent samples for
 shot detection, every estimate here is measured against the *anchor* so
