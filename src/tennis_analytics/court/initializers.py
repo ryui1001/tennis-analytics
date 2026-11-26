@@ -126,6 +126,12 @@ HORIZONTAL_PAIRS = (
 CLEAN_IMAGE_WIDTH = 640
 CLEAN_MAX_FRAMES = 7
 
+# Step A warp verification: a frame whose affine was estimated from crowd
+# texture can still slide the court lines by pixels. Such a frame must not
+# enter the median, or the lines it moved get averaged away.
+MIN_WARP_RIDGE_KEEP = 0.7
+WARP_RIDGE_TOLERANCE_PX = 4
+
 # Step B line pool: every line long enough to be a marking, heaviest first.
 # The vanishing-point and cross-ratio combinatorics are quadratic in the line
 # count and only need the heaviest lines; fit_court caps its own families and
@@ -194,6 +200,12 @@ def _to_gray(frame: np.ndarray) -> np.ndarray:
     return frame
 
 
+def _to_bgr(frame: np.ndarray) -> np.ndarray:
+    if frame.ndim == 3:
+        return frame
+    return cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
+
+
 def _affine_to_full_res(M_small: np.ndarray, scale: float) -> np.ndarray:
     """Re-express a small-image affine map in full-resolution coordinates."""
     M = np.vstack([np.asarray(M_small, dtype=float), [0.0, 0.0, 1.0]])
@@ -228,7 +240,14 @@ def _alignment_affine(gray_small_a: np.ndarray, gray_small_b: np.ndarray) -> np.
 
 
 def _build_clean_court_image(frames: list[np.ndarray]) -> np.ndarray:
-    """Median of motion-aligned frames; unalignable (cut) frames are dropped."""
+    """Median of motion-aligned frames; misaligned or cut frames are dropped.
+
+    ORB alignment can lock onto crowd or terrace texture and return an
+    affine that looks converged but slides the court lines by several
+    pixels. Averaging those frames into the median erases the very lines
+    the initializer needs, so each warped frame must still reproduce the
+    centre frame's white ridge before it joins the stack.
+    """
     if not frames:
         raise ValueError("at least one frame is required")
     if len(frames) == 1:
@@ -242,6 +261,12 @@ def _build_clean_court_image(frames: list[np.ndarray]) -> np.ndarray:
     ]
     centre = len(frames) // 2
 
+    centre_ridge = white_ridge_mask(_to_bgr(frames[centre]))
+    ridge_total = int(np.count_nonzero(centre_ridge))
+    tolerance_kernel = np.ones(
+        (2 * WARP_RIDGE_TOLERANCE_PX + 1, 2 * WARP_RIDGE_TOLERANCE_PX + 1), np.uint8
+    )
+
     warped = [frames[centre]]
     for index, frame in enumerate(frames):
         if index == centre:
@@ -250,7 +275,13 @@ def _build_clean_court_image(frames: list[np.ndarray]) -> np.ndarray:
         if M_small is None:
             continue  # a shot cut: this frame shows a different scene
         M_full = _affine_to_full_res(M_small, scale)
-        warped.append(cv2.warpAffine(frame, M_full, (width, height)))
+        warped_frame = cv2.warpAffine(frame, M_full, (width, height))
+        if ridge_total > 0:
+            warped_ridge = cv2.dilate(white_ridge_mask(_to_bgr(warped_frame)), tolerance_kernel)
+            keep = float(np.count_nonzero(centre_ridge & warped_ridge)) / ridge_total
+            if keep < MIN_WARP_RIDGE_KEEP:
+                continue  # the affine moved the lines: the median must not see it
+        warped.append(warped_frame)
 
     stack = np.stack(warped).astype(np.float32)
     return np.median(stack, axis=0).astype(np.uint8)

@@ -232,6 +232,60 @@ def test_build_clean_court_image_removes_moving_players() -> None:
     assert clean[580:596, 400:900].max() >= 200
 
 
+def test_build_clean_court_image_drops_misaligned_warps(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A wrong affine must not bury the court lines under the median.
+
+    On ``sample2-wide-2160p60`` ORB matched the terrace rows instead of the
+    court and returned a slightly rotated affine for four of seven frames.
+    The per-pixel median then wiped the left doubles sideline out of the
+    clean image, so the true court never entered the candidate pool. A
+    warped frame that no longer carries the centre frame's ridge pixels is
+    therefore dropped before the median.
+    """
+    rig, pose = _setup(STRAIGHT_CAM)
+    base = _render_frame(rig, pose)
+    frames = []
+    for index in range(5):
+        frame = base.copy()
+        u0 = 60 + 200 * index
+        cv2.rectangle(frame, (u0, 600), (u0 + 90, 690), (10, 10, 10), -1)
+        frames.append(frame)
+
+    # Every non-centre frame is "aligned" 14 px off in v: the horizontal
+    # lines land on dark court in four of the five frames.
+    shifted = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 14.0]])
+    monkeypatch.setattr(initializers, "_alignment_affine", lambda a, b: shifted)
+
+    clean = initializers._build_clean_court_image(frames)
+
+    assert clean[580:596, 400:900].max() >= 200, (
+        "misaligned warps erased the near baseline"
+    )
+
+
+def test_build_clean_court_image_keeps_aligned_warps(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verification must not throw away frames that really do line up."""
+    rig, pose = _setup(STRAIGHT_CAM)
+    base = _render_frame(rig, pose)
+    blobs = [(60, 600), (1050, 620), (40, 40)]
+    frames = []
+    for u0, v0 in blobs:
+        frame = base.copy()
+        cv2.rectangle(frame, (u0, v0), (u0 + 90, v0 + 90), (245, 245, 245), -1)
+        frames.append(frame)
+
+    identity = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    monkeypatch.setattr(initializers, "_alignment_affine", lambda a, b: identity)
+
+    clean = initializers._build_clean_court_image(frames)
+
+    for u0, v0 in blobs:
+        interior = (slice(v0 + 15, v0 + 75), slice(u0 + 15, u0 + 75))
+        assert np.max(np.abs(clean[interior].astype(int) - base[interior].astype(int))) <= 8, (
+            f"aligned warp was dropped and its blob at {(u0, v0)} survived the median"
+        )
+
+
 # ---------------------------------------------------------------------------
 # mandated lock cases
 # ---------------------------------------------------------------------------
