@@ -389,10 +389,12 @@ def test_blank_frame_yields_no_proposals() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _draw_phantom_court(frame: np.ndarray, rig, pose) -> None:
+def _draw_phantom_court(frame: np.ndarray, rig, pose, names=None) -> None:
     """Paint a second, distant court's markings into ``frame`` from its rig."""
     H = pose_to_ground_homography(rig, pose)
     for marking in court_markings_3d():
+        if names is not None and marking.name not in names:
+            continue
         pts = np.linspace(marking.p0, marking.p1, 40)[:, :2]
         img = court_to_image(H, pts, image_shape=IMAGE_SHAPE)
         if not np.isfinite(img).all():
@@ -428,6 +430,63 @@ def test_tiny_far_background_phantom_is_rejected() -> None:
     )
     error = _corner_error_px(proposals[0], rig, pose)
     assert error < 3.0, f"corner error {error:.2f} px with a phantom in the background"
+
+
+def test_wall_phantom_crammed_above_mid_frame_is_rejected() -> None:
+    """A court-shaped reading on the building wall must never be a proposal.
+
+    On ``sample4-low-1080p60`` the white concrete roof and wall behind the
+    court fed the line combinatorics a phantom whose four projected corners
+    were all crammed above mid-frame (mean corner v / height = 0.32), and it
+    polluted the segment lock. Every real court — sample1 0.67, sample2 0.60,
+    sample3 0.59, sample4 0.57 — keeps its corner mean between 0.42 and 0.85,
+    so a reading that high in the frame is scenery, not a court. The fixture
+    paints the outer quartet of a distant telephoto court (corner mean at
+    v = 0.27 of the frame) on the white wall band above the real low-angle
+    court: the phantom must not reach the proposal list, and the real court
+    must still lock.
+    """
+    rig, pose = _setup(LOW_SHALLOW_CAM)
+    frame = _render_frame(rig, pose)
+    frame[0:280, :] = (150, 150, 150)  # the white concrete wall band
+    phantom_rig = _rig((0.0, -45.0, 2.0), 4000.0)
+    phantom_pose = _pose(_look_at_rotvec((0.0, -45.0, 2.0), (0.0, 0.0, -2.0)))
+    boundary = {"baseline_near", "baseline_far", "sideline_left", "sideline_right"}
+    _draw_phantom_court(frame, phantom_rig, phantom_pose, names=boundary)
+
+    proposals = GeometricCourtInitializerV2().propose([(0.0, frame)])
+
+    assert proposals, "the real low-angle court must still be offered"
+    for proposal in proposals:
+        pts = court_to_image(proposal.H, COURT_CORNERS_M, image_shape=IMAGE_SHAPE)
+        mean_v = float(np.mean(pts[:, 1])) / IMAGE_SHAPE[0]
+        assert 0.40 <= mean_v <= 0.88, (
+            f"a reading whose corners average v={mean_v:.2f} of the frame is "
+            "the wall behind the court, not a lockable court"
+        )
+    error = _corner_error_px(proposals[0], rig, pose)
+    assert error < 3.0, f"corner error {error:.2f} px with a wall phantom in view"
+
+
+def test_noisy_low_score_proposals_never_reach_the_tracker() -> None:
+    """A reading that scores below 0.25 is noise, and noise must not lock.
+
+    On ``sample4-low`` @6..12s a ground-edge sliver with a total score of
+    0.16 became the segment lock: it found *some* white near enough of the
+    markings to pass the binary corridor acceptance, but the reading as a
+    whole was far too weak to trust. The clean synthetic frame below carries
+    a junk candidate of its own — 365 px off every corner, and its corners
+    sit well inside the vertical band, so the band gate alone cannot drop
+    it. ``propose`` must filter the tail by score.
+    """
+    rig, pose = _setup(STRAIGHT_CAM)
+    frame = _render_frame(rig, pose)
+
+    proposals = GeometricCourtInitializerV2().propose([(0.0, frame)])
+
+    assert proposals, "the real court must still be offered"
+    weak = [round(p.score, 3) for p in proposals if p.score < 0.25]
+    assert not weak, f"propose returned readings scoring {weak}: below 0.25 is noise"
 
 
 # ---------------------------------------------------------------------------

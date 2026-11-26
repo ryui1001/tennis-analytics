@@ -89,6 +89,13 @@ TIGHT_LINE_PX = 1.5  # per-marking median |delta| that still counts as an inlier
 TIGHT_REPROJ_PX = 2.0  # RMS |delta| at which the sharpness factor halves
 TIGHT_INLIER_WEIGHT = 0.5  # share of the score carried by the inlier-line count
 
+# Proposal floor: a reading whose total score lands below this is noise and
+# must never lock a segment. On sample4-low @6..12s a ground-edge sliver
+# scored 0.16 - the binary corridor acceptance lets a weak reading through,
+# but the tightness and agreement terms expose how little of the frame it
+# really explains.
+MIN_PROPOSAL_SCORE = 0.25
+
 # Theoretical line coordinates of the main court.
 X_LINE_SETS = (-5.485, -4.115, 0.0, 4.115, 5.485)
 Y_LINE_SET = (-11.885, -6.40, 6.40, 11.885)
@@ -135,6 +142,14 @@ MAX_CANDIDATE_HOMOGRAPHIES = 40
 # fence that feed the same combinatorics as the main one - while even the
 # shallowest real low-angle camera keeps its court above 0.09.
 MIN_COURT_COVERAGE = 0.05
+
+# Vertical-placement gate: a court whose projected corners all crowd into the
+# top of the frame is the white building behind it, not the court. On
+# sample4-low the roof/wall phantom averaged v=0.32 of the frame and a
+# ground-edge sliver 0.90, while every real court (sample1 0.67, sample2
+# 0.60, sample3 0.59, sample4 0.57) keeps its corner mean inside [0.42, 0.85].
+COURT_MEAN_V_MIN = 0.40
+COURT_MEAN_V_MAX = 0.88
 
 # Outer-rectangle path: how many plausible rectangles reach the gate, and the
 # heaviest-line share a "converging" far edge may keep.
@@ -570,10 +585,11 @@ def _candidate_homographies(
     zeroes the a and b channels, so the chroma gate sees every pixel as
     neutral and coloured banners and court surfaces pass as "white" lines.
 
-    The physical gate runs inside ``add`` before the cap is counted, so a
-    phantom court can never fill a slot that a real one needed, and the
-    ``fit_court`` fallback is added first: it is the only path that explains
-    a bare outer rectangle, and the combinatorics must not starve it.
+    The physical gate and the vertical-placement band run inside ``add``
+    before the cap is counted, so a phantom court can never fill a slot that
+    a real one needed, and the ``fit_court`` fallback is added first: it is
+    the only path that explains a bare outer rectangle, and the combinatorics
+    must not starve it.
     """
     mask = white_ridge_mask(clean_bgr)
     segments = detect_segments(mask)
@@ -623,6 +639,11 @@ def _candidate_homographies(
         if court_coverage(H, gray.shape) < MIN_COURT_COVERAGE:
             # A court covering a sliver of the frame is a distant miniature
             # in the background; drop it before it takes a candidate slot.
+            return
+        mean_v = float(np.mean(projected[:, 1])) / gray.shape[0]
+        if not COURT_MEAN_V_MIN <= mean_v <= COURT_MEAN_V_MAX:
+            # Corners crammed into the top (or bottom) of the frame: the
+            # white wall behind the court, not the court itself.
             return
         for index, (H2, bonus2, rig2, pose2) in enumerate(candidates):
             other = court_to_image(H2, corners, image_shape=gray.shape)
@@ -841,6 +862,9 @@ class GeometricCourtInitializerV2:
                 projected = court_to_image(entry[0], corners, image_shape=gray.shape)
                 if not np.isfinite(projected).all():
                     continue
+                mean_v = float(np.mean(projected[:, 1])) / gray.shape[0]
+                if not COURT_MEAN_V_MIN <= mean_v <= COURT_MEAN_V_MAX:
+                    continue  # the same vertical-placement gate as ``add``
                 if any(
                     np.max(
                         np.linalg.norm(
@@ -866,8 +890,8 @@ class GeometricCourtInitializerV2:
                 total = score + prior_bonus + AGREEMENT_WEIGHT * agreement
                 if best is None or total > best:
                     best = total
-            if best is None:
-                continue
+            if best is None or best < MIN_PROPOSAL_SCORE:
+                continue  # too weak an explanation of the frame to lock on
             proposals.append(
                 FrameProposal(
                     t_s=centre_time,
