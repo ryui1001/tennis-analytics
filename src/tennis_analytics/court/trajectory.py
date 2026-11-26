@@ -352,12 +352,24 @@ def _freeze_observations(
         start = slots[meas.frame_index]
         stop = start + samples_per_line
         delta = np.where(np.isfinite(meas.deltas_px), meas.deltas_px, 0.0)
-        entry["points"][start:stop] = meas.points_xyz_m
-        entry["targets"][start:stop] = np.nan_to_num(
-            meas.pixels_uv + delta[:, np.newaxis] * meas.normals
+        normals = np.nan_to_num(meas.normals)
+        # A sample only feeds the residual when every value it carries is
+        # finite: a behind-camera point or a degenerate (NaN) normal turns the
+        # row into NaN, and 0.0 * NaN is NaN, so even a zero weight cannot
+        # neutralise it downstream. Sanitise the arrays and force such samples
+        # to zero weight so nothing poisons the block matrix.
+        finite = (
+            np.isfinite(meas.points_xyz_m).all(axis=1)
+            & np.isfinite(meas.pixels_uv).all(axis=1)
+            & np.isfinite(meas.normals).all(axis=1)
+            & np.isfinite(meas.deltas_px)
         )
-        entry["normals"][start:stop] = meas.normals
-        entry["weights"][start:stop] = np.where(np.isfinite(meas.deltas_px), meas.weights, 0.0)
+        entry["points"][start:stop] = np.nan_to_num(meas.points_xyz_m)
+        entry["targets"][start:stop] = np.nan_to_num(
+            meas.pixels_uv + delta[:, np.newaxis] * normals
+        )
+        entry["normals"][start:stop] = normals
+        entry["weights"][start:stop] = np.where(finite, meas.weights, 0.0)
         slots[meas.frame_index] = stop
     return frames
 
@@ -379,7 +391,7 @@ def _frame_residual_jacobian(
     """
     d = 4 if allow_zoom else 3
 
-    def raw_at(vec: np.ndarray) -> np.ndarray:
+    def raw_at(vec: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         pose = FrameCameraPose(
             t_s=t_s,
             segment_id=segment_id,
@@ -387,11 +399,13 @@ def _frame_residual_jacobian(
             log_zoom=float(vec[3]) if allow_zoom else 0.0,
         )
         pixels, _ = project_points_3d(observation["points"], rig, pose)
-        return np.einsum(
-            "ki,ki->k", np.nan_to_num(pixels) - observation["targets"], observation["normals"]
-        )
+        # Let a behind-camera point's NaN flow into the residual instead of
+        # snapping it to (0, 0): a fake pixel there reads as a huge jump and
+        # corrupts the finite-difference Jacobian. The row is masked below.
+        raw = np.einsum("ki,ki->k", pixels - observation["targets"], observation["normals"])
+        return raw, np.isfinite(pixels).all(axis=1)
 
-    raw = raw_at(theta)
+    raw, finite_pixels = raw_at(theta)
     jacobian = np.zeros((len(raw), d))
     for axis in range(d):
         step = FD_STEP_ROT_RAD if axis < 3 else FD_STEP_LOG_ZOOM
@@ -399,7 +413,21 @@ def _frame_residual_jacobian(
         minus = theta.copy()
         plus[axis] += step
         minus[axis] -= step
-        jacobian[:, axis] = (raw_at(plus) - raw_at(minus)) / (2.0 * step)
+        raw_plus, finite_plus = raw_at(plus)
+        raw_minus, finite_minus = raw_at(minus)
+        finite_pixels &= finite_plus & finite_minus
+        jacobian[:, axis] = (raw_plus - raw_minus) / (2.0 * step)
+
+    # A row only reaches the system when it carries weight and every reading it
+    # depends on is finite; otherwise 0.0 * NaN would poison diag and grad.
+    valid = (
+        (observation["weights"] > 0.0)
+        & finite_pixels
+        & np.isfinite(raw)
+        & np.isfinite(jacobian).all(axis=1)
+    )
+    raw = np.where(valid, raw, 0.0)
+    jacobian = np.where(valid[:, np.newaxis], jacobian, 0.0)
     return raw, jacobian
 
 
@@ -441,6 +469,12 @@ def _assemble(
         raw, J = _frame_residual_jacobian(
             rig, observations[t], x[t], times[t], rig.segment_id, allow_zoom
         )
+        # Defence in depth: a non-finite row escaping the Jacobian must never
+        # reach the banded matrix, where it would crash the solve.
+        valid = np.isfinite(raw) & np.isfinite(J).all(axis=1)
+        if not valid.all():
+            raw = np.where(valid, raw, 0.0)
+            J = np.where(valid[:, np.newaxis], J, 0.0)
         huber = np.minimum(1.0, huber_f_scale / np.maximum(np.abs(raw), 1e-9))
         w = observations[t]["weights"] * huber
         diag[t] += J.T @ (w[:, np.newaxis] * J)

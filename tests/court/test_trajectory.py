@@ -602,6 +602,74 @@ def test_streaming_closed_loop_survives_odometry_drift(monkeypatch):
     assert corner_median < 2.0, f"corner median error {corner_median:.2f} px"
 
 
+def test_streaming_masks_a_zero_weight_nan_measurement_instead_of_crashing(monkeypatch):
+    """An ultra-low angle sends a marking sample behind the pinhole: its
+    projection is NaN, its tangent (hence normal) is NaN and the corridor
+    gives it zero weight. ``_freeze_observations`` used to copy that NaN normal
+    straight through, so the residual came back NaN and ``0.0 * NaN`` poisoned
+    the block matrix — ``solveh_banded`` then died with "array must not contain
+    infs or NaNs" at the very end of the segment. A zero-weight sample with a
+    NaN normal / behind-camera point must be masked out, and the stream must
+    still return finite poses."""
+    from tennis_analytics.court.ridge import CorridorMeasurement
+
+    rig = _rig()
+    pose_true = _pose(_look_at_rotvec(CAM_POS_M, TARGET_M), t_s=0.0)
+    clean = _render(rig, pose_true)
+
+    # A point behind the pinhole: project_points_3d has no pixel for it, and
+    # _marking_geometry turns its degenerate tangent into a NaN normal.
+    behind = np.array([0.0, -64.0, 24.0])
+    assert not np.isfinite(project_points_3d(behind, rig, pose_true)[0]).all()
+
+    n_frames = 8
+    times = [i / FPS for i in range(n_frames)]
+    frames = [clean for _ in times]
+    anchors = [
+        _pose(pose_true.rotvec_rad, t_s=0.0),
+        _pose(pose_true.rotvec_rad, t_s=times[-1]),
+    ]
+
+    from tennis_analytics.court import trajectory
+
+    real_measure = trajectory.measure_corridor_profiles
+
+    def measure_with_a_nan_line(gray, rig_, pose, **kwargs):
+        batch = real_measure(gray, rig_, pose, **kwargs)
+        k = int(kwargs["samples_per_line"])
+        nan_meas = CorridorMeasurement(
+            frame_index=0,
+            t_s=float(pose.t_s),
+            line_name="behind_camera",
+            points_xyz_m=np.tile(behind, (k, 1)),
+            pixels_uv=np.full((k, 2), np.nan),
+            normals=np.full((k, 2), np.nan),
+            widths_px=np.full(k, 2.0),
+            deltas_px=np.full(k, np.nan),
+            snr=np.zeros(k),
+            weights=np.zeros(k),
+            support=0.0,
+        )
+        # Keep two real readings so the solve stays well posed, and drop the
+        # rest to hold support under the closed-loop threshold: the banded
+        # solve, not the per-frame nudge, is what crashes on the poisoned row.
+        return list(batch[:2]) + [nan_meas]
+
+    monkeypatch.setattr(trajectory, "measure_corridor_profiles", measure_with_a_nan_line)
+
+    poses = track_segment_rotations_streaming(
+        ((t, frame, []) for t, frame in zip(times, frames, strict=True)), rig, anchors
+    )
+
+    assert len(poses) == n_frames
+    for pose in poses:
+        assert np.isfinite(pose.rotvec_rad).all(), f"NaN rotvec at t={pose.t_s:.2f}"
+        assert np.isfinite(pose.log_zoom), f"NaN zoom at t={pose.t_s:.2f}"
+        assert pose.rot_cov is not None and np.isfinite(pose.rot_cov).all(), (
+            f"NaN rot_cov at t={pose.t_s:.2f}"
+        )
+
+
 # ---------------------------------------------------------------------------
 # _closed_loop_nudge: the Gauss-Newton step lives in rotvec space
 # ---------------------------------------------------------------------------
