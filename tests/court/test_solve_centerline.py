@@ -288,3 +288,21 @@ def test_the_always_on_centre_residuals_stay_capped_at_four_k() -> None:
     cap_at_4k = MASK_FIT_CAP_PX * 2.0
     assert residuals.size == rows_per_line + 2  # 常時参加のセンター 1 本 ＋ T 字路 2 点
     assert np.all(residuals == cap_at_4k)  # 遠い白なしでも 12 px（1080p 基準）以上の引き込みはない
+
+
+def test_service_t_residuals_clamp_a_junction_that_rounds_off_the_right_edge() -> None:
+    """A junction at u = width - 0.4 passes the ``u < width`` guard but rounds
+    to index ``width``: the optimiser's fractional corner steps put a junction
+    half a pixel from the border on real frames (sample4-low crashed here)."""
+    from tennis_analytics.court.solve_refine import _service_t_distance_residuals
+
+    height, width = IMAGE_SHAPE
+    distance = np.full((height, width), 3.0, dtype=np.float32)
+    junctions = np.array([[0.0, -SERVICE_LINE_Y_M], [0.0, SERVICE_LINE_Y_M]])
+    projected = court_to_image(sample_camera_H(), junctions, image_shape=(height, width))
+    shift = np.eye(3)
+    shift[0, 2] = (width - 0.4) - projected[0, 0]
+    residuals = _service_t_distance_residuals(shift @ sample_camera_H(), 0.0, distance, 12.0)
+    assert residuals.shape == (2,)
+    assert np.isfinite(residuals).all()
+    assert np.all(residuals <= 12.0)

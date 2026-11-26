@@ -201,8 +201,11 @@ def _service_t_distance_residuals(
     on_paint = np.full(2, cap)
     for index, (u, v) in enumerate(junction_points):
         if np.isfinite(u) and 0.0 <= u < width and 0.0 <= v < height:
-            sample = distance[np.round(v).astype(int), np.round(u).astype(int)]
-            on_paint[index] = min(float(sample), cap)
+            # A junction within 0.5 px of the border passes the guard but
+            # rounds onto it: clamp the rounded index back inside the map.
+            ui = min(int(np.round(u)), width - 1)
+            vi = min(int(np.round(v)), height - 1)
+            on_paint[index] = min(float(distance[vi, ui]), cap)
     return on_paint
 
 

@@ -9,6 +9,7 @@ never touch a GPU or the real shot scanner.
 
 import importlib.util
 import json
+import math
 import os
 import subprocess
 import sys
@@ -19,6 +20,21 @@ import numpy as np
 import pytest
 
 from tennis_analytics.court.calibration import Calibration, save_calibration
+from tennis_analytics.court.project import estimate_stature_3d_m, to_court_meters
+from tennis_analytics.court.rig import (
+    POSE_ABSENT,
+    POSE_LOCKED,
+    FrameCameraPose,
+    SegmentRig,
+    pose_to_calibration,
+)
+from tennis_analytics.court.track_io import (
+    CourtTrack,
+    TrackSegment,
+    court_track_cache_path,
+    load_court_track,
+    save_court_track,
+)
 from tennis_analytics.detect.appearance import extract_appearance
 from tennis_analytics.detect.base import PersonObservation
 from tennis_analytics.io.thinning import write_thinned_video
@@ -478,3 +494,379 @@ def test_decoder_flag_defaults_to_opencv_and_nvdec_falls_back_cleanly(
         (out_nvdec / video.stem / "observations.csv").read_text(encoding="utf-8")
         == (out_default / video.stem / "observations.csv").read_text(encoding="utf-8")
     )
+
+
+# ---------------------------------------------------------------------------
+# --court-mode: the S1 v2 tracked paths (track_v2 / one_pass) and legacy
+# ---------------------------------------------------------------------------
+
+# A tripod rig for the synthetic v2 track: it looks at the court from 14 m out,
+# so the stub players' 200 px bboxes read as a real stature through the rig
+# instead of the flat 10 m the test homography gives.
+TRACK_CAM_POS_M = (0.0, -14.0, 4.0)
+TRACK_TARGET_M = (0.0, -1.0, 0.0)
+TRACK_FOCAL_PX = 1200.0
+GRID_STEP_S = 4.0 / FPS
+
+
+def _look_at_rotvec(cam_pos_m, target_m) -> np.ndarray:
+    cam = np.asarray(cam_pos_m, dtype=float)
+    target = np.asarray(target_m, dtype=float)
+    z_axis = target - cam
+    z_axis /= np.linalg.norm(z_axis)
+    x_axis = np.array([1.0, 0.0, 0.0])
+    x_axis = x_axis - float(x_axis @ z_axis) * z_axis
+    x_axis /= np.linalg.norm(x_axis)
+    y_axis = np.cross(z_axis, x_axis)
+    R = np.vstack([x_axis, y_axis, z_axis])
+    return cv2.Rodrigues(R)[0].reshape(3)
+
+
+def _track_rig(*, start_s: float = 0.0, end_s: float = DURATION_S) -> SegmentRig:
+    return SegmentRig(
+        segment_id=0,
+        start_s=start_s,
+        end_s=end_s,
+        camera_pos_m=TRACK_CAM_POS_M,
+        base_focal_px=TRACK_FOCAL_PX,
+        k1=0.0,
+        image_shape=(FRAME_HEIGHT, FRAME_WIDTH),
+    )
+
+
+def _track_pose(t_s: float, *, state: str = POSE_LOCKED) -> FrameCameraPose:
+    return FrameCameraPose(
+        t_s=float(t_s),
+        segment_id=0,
+        rotvec_rad=tuple(float(v) for v in _look_at_rotvec(TRACK_CAM_POS_M, TRACK_TARGET_M)),
+        state=state,
+    )
+
+
+def _write_track_cache(
+    video: Path, cache: Path, *, absent_s: tuple[float, float] | None = None
+) -> CourtTrack:
+    """Pre-place a v2 npz whose pose samples sit exactly on the export grid."""
+    times = [k * GRID_STEP_S for k in range(GRID_FRAMES)]
+    poses = [
+        _track_pose(
+            t,
+            state=(
+                POSE_ABSENT
+                if absent_s is not None and absent_s[0] - 1e-9 <= t <= absent_s[1] + 1e-9
+                else POSE_LOCKED
+            ),
+        )
+        for t in times
+    ]
+    track = CourtTrack(
+        video=video.name, segments=(TrackSegment(rig=_track_rig(), poses=tuple(poses)),)
+    )
+    cache.mkdir(parents=True, exist_ok=True)
+    save_court_track(track, court_track_cache_path(video, cache))
+    return track
+
+
+def _track_projection() -> tuple[SegmentRig, FrameCameraPose, Calibration]:
+    rig = _track_rig()
+    pose = _track_pose(0.0)
+    return rig, pose, pose_to_calibration(rig, pose)
+
+
+def _expected_metres_and_stature(item: dict) -> tuple[float, float, float | None]:
+    rig, pose, cal = _track_projection()
+    contact = tuple(float(value) for value in item["contact"])
+    bbox = tuple(float(value) for value in item["bbox"])
+    foot = to_court_meters(cal, np.array(contact))
+    top_uv = ((bbox[0] + bbox[2]) / 2.0, bbox[1])
+    height = estimate_stature_3d_m((float(foot[0]), float(foot[1])), top_uv, rig, pose)
+    return float(foot[0]), float(foot[1]), height
+
+
+def test_court_mode_legacy_keeps_the_static_shot_pipeline(tmp_path: Path) -> None:
+    video = _prepare(tmp_path)
+    out = tmp_path / "out"
+    proc = _run(video, out, tmp_path / "cache", _two_person_plan(), "--court-mode", "legacy")
+    assert proc.returncode == 0, proc.stderr
+    result_dir = out / video.stem
+    report = _report(result_dir)
+    assert report["court_mode"] == "legacy"
+    assert report["frames_kept"] == GRID_FRAMES
+    assert report["detections"] == 2 * GRID_FRAMES
+    header = (result_dir / "observations.csv").read_text(encoding="utf-8").splitlines()[0]
+    assert header == CSV_HEADER
+
+
+def test_court_mode_rejects_an_unknown_choice(tmp_path: Path) -> None:
+    video = _prepare(tmp_path)
+    proc = _run(video, tmp_path / "out", tmp_path / "cache", [], "--court-mode", "warp")
+    assert proc.returncode != 0
+    assert "court-mode" in proc.stdout + proc.stderr
+
+
+def test_auto_falls_back_to_legacy_when_the_scanner_sees_no_court(tmp_path: Path) -> None:
+    """The new default must not change what a court-less clip answers.
+
+    The scene video carries no court, so the v2 segment scanner finds nothing
+    and ``auto`` hands the clip to the legacy shot pipeline it used before.
+    """
+    video = _prepare(tmp_path)
+    plan = _two_person_plan()
+    auto = _run(video, tmp_path / "out-auto", tmp_path / "cache", plan)
+    assert auto.returncode == 0, auto.stderr
+    legacy = _run(
+        video, tmp_path / "out-legacy", tmp_path / "cache", plan, "--court-mode", "legacy"
+    )
+    assert legacy.returncode == 0, legacy.stderr
+    auto_dir = tmp_path / "out-auto" / video.stem
+    legacy_dir = tmp_path / "out-legacy" / video.stem
+    assert _report(auto_dir)["court_mode"] == "legacy"
+    assert (auto_dir / "observations.csv").read_text(
+        encoding="utf-8"
+    ) == (legacy_dir / "observations.csv").read_text(encoding="utf-8")
+
+
+def test_auto_reads_the_cached_v2_track_and_reports_3d_stature(tmp_path: Path) -> None:
+    """With a v2 npz in the cache, ``auto`` tracks through it, not the shots."""
+    video = _prepare(tmp_path)
+    _write_track_cache(video, tmp_path / "cache")
+    out = tmp_path / "out"
+    proc = _run(video, out, tmp_path / "cache", _two_person_plan())
+    assert proc.returncode == 0, proc.stderr
+    result_dir = out / video.stem
+    report = _report(result_dir)
+    assert report["court_mode"] == "track_v2"
+    assert report["frames_kept"] == GRID_FRAMES
+    assert report["skipped_outside_visible"] == 0
+    rows = _read_rows(result_dir)
+    assert len(rows) == 2 * GRID_FRAMES
+
+    for row, item in zip(rows[:2], (_PERSON_1, _PERSON_2), strict=True):
+        x_m, y_m, height = _expected_metres_and_stature(item)
+        assert float(row["x_m"]) == pytest.approx(x_m, abs=1e-3)
+        assert float(row["y_m"]) == pytest.approx(y_m, abs=1e-3)
+        assert height is not None
+        assert float(row["height_m"]) == pytest.approx(height, abs=1e-3)
+        # the 3D stature replaces the flat-homography answer: a 200 px player
+        # is a person here, not the 10 m the old scale produced
+        assert 1.2 <= height <= 2.15
+        assert float(row["height_m"]) != pytest.approx(10.0, abs=1.0)
+    assert {row["shot"] for row in rows} == {"0.000"}
+
+
+def test_track_v2_skips_grid_times_the_track_calls_absent(tmp_path: Path) -> None:
+    video = _prepare(tmp_path)
+    _write_track_cache(video, tmp_path / "cache", absent_s=(2.0, 3.0))
+    out = tmp_path / "out"
+    proc = _run(
+        video, out, tmp_path / "cache", _two_person_plan(), "--court-mode", "track_v2"
+    )
+    assert proc.returncode == 0, proc.stderr
+    result_dir = out / video.stem
+    report = _report(result_dir)
+    absent = [k for k in range(GRID_FRAMES) if 2.0 - 1e-9 <= k * GRID_STEP_S <= 3.0 + 1e-9]
+    assert report["skipped_outside_visible"] == len(absent)
+    assert report["frames_kept"] == GRID_FRAMES - len(absent)
+    rows = _read_rows(result_dir)
+    assert len(rows) == 2 * (GRID_FRAMES - len(absent))
+    times = {float(row["t"]) for row in rows}
+    assert all(not 2.0 - 1e-6 <= t <= 3.0 + 1e-6 for t in times)
+
+
+def test_one_pass_masks_detected_bboxes_and_decodes_the_segment_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``one_pass`` interleaves detection with the corridor pass.
+
+    Stage 1 (segment discovery, rig refinement) and the streaming tracker are
+    replaced here; what this pins is the script's own contract: the segment is
+    decoded once at the thinned rate, every detected player bbox is handed to
+    the tracker as ``exclude_bboxes``, the legacy shot chain is never touched,
+    the stream's poses are saved as the v2 cache, and the buffered rows are
+    projected through the final poses with the 3D stature.
+    """
+    video = _prepare(tmp_path)
+    cache = tmp_path / "cache"
+    out = tmp_path / "out"
+    monkeypatch.setenv("S3_STUB_PLAN", json.dumps(_two_person_plan()))
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "tests"))
+
+    module = _load_export_module()
+    rig = _track_rig()
+    pose_init = _track_pose(0.0)
+    anchors = [_track_pose(0.0), _track_pose(DURATION_S)]
+
+    from tennis_analytics.court.bundle import RigSegment
+
+    monkeypatch.setattr(module, "build_initializer", lambda mode: object())
+    monkeypatch.setattr(
+        module,
+        "discover_rig_segments",
+        lambda video_, initializer: [RigSegment(0, 0.0, DURATION_S, 1.0, (rig, pose_init))],
+    )
+    monkeypatch.setattr(module, "refine_segment_rig", lambda frames, r, p: (r, anchors))
+
+    filtered_calls: list[dict] = []
+    window_calls: list[dict] = []
+    real_filtered = module.iter_frames_filtered
+    real_window = module.iter_frames_window
+
+    def counting_filtered(path, **kwargs):
+        filtered_calls.append(kwargs)
+        return real_filtered(path, **kwargs)
+
+    def counting_window(path, **kwargs):
+        window_calls.append(kwargs)
+        return real_window(path, **kwargs)
+
+    monkeypatch.setattr(module, "iter_frames_filtered", counting_filtered)
+    monkeypatch.setattr(module, "iter_frames_window", counting_window)
+    legacy_calls: list[str] = []
+    for name in ("scan_shots", "cached_shot_calibration", "cached_shot_drift"):
+        def poisoned(*args, _name=name, **kwargs):
+            legacy_calls.append(_name)
+            raise AssertionError(f"{_name} must not run in one_pass")
+
+        monkeypatch.setattr(module, name, poisoned)
+
+    seen: list[tuple[float, list[tuple[float, ...]]]] = []
+
+    def fake_streaming(source, rig_, anchor_poses, **kwargs):
+        poses = []
+        for t, frame, bboxes in source:
+            seen.append((float(t), [tuple(float(v) for v in b) for b in bboxes]))
+            poses.append(_track_pose(t))
+        return poses
+
+    monkeypatch.setattr(module, "track_segment_rotations_streaming", fake_streaming)
+
+    code = module.main(
+        [
+            "--video",
+            str(video),
+            "--backend",
+            "s3_stub",
+            "--backend-module",
+            STUB_MODULE,
+            "--out",
+            str(out),
+            "--cache-dir",
+            str(cache),
+            "--court-mode",
+            "one_pass",
+        ]
+    )
+    assert code == 0
+
+    # Stage 1 samples the segment once at 1 Hz; the detection pass decodes it
+    # once at the thinned rate, and the corridor pass saw every detection.
+    assert len(window_calls) == 1
+    assert window_calls[0]["step_s"] == pytest.approx(1.0)
+    assert len(filtered_calls) == 1
+    assert filtered_calls[0]["step_s"] == pytest.approx(GRID_STEP_S)
+    assert len(seen) == GRID_FRAMES
+    want = [(80.0, 240.0, 120.0, 440.0), (480.0, 240.0, 520.0, 440.0)]
+    assert [b for _, b in seen] == [want for _ in range(GRID_FRAMES)]
+    assert legacy_calls == []
+
+    # the stream's poses were saved as the v2 cache
+    track = load_court_track(court_track_cache_path(video, cache))
+    assert len(track.segments) == 1
+    assert len(track.segments[0].poses) == GRID_FRAMES
+
+    result_dir = out / video.stem
+    report = _report(result_dir)
+    assert report["court_mode"] == "one_pass"
+    assert report["frames_kept"] == GRID_FRAMES
+    header = (result_dir / "observations.csv").read_text(encoding="utf-8").splitlines()[0]
+    assert header == CSV_HEADER
+    rows = _read_rows(result_dir)
+    assert len(rows) == 2 * GRID_FRAMES
+    for row, item in zip(rows[:2], (_PERSON_1, _PERSON_2), strict=True):
+        x_m, y_m, height = _expected_metres_and_stature(item)
+        assert float(row["x_m"]) == pytest.approx(x_m, abs=1e-3)
+        assert float(row["y_m"]) == pytest.approx(y_m, abs=1e-3)
+        assert height is not None
+        assert float(row["height_m"]) == pytest.approx(height, abs=1e-3)
+
+
+def test_one_pass_anchor_sampling_caps_a_long_segment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``one_pass`` Stage 1 must not load a long segment's anchors at 1 Hz.
+
+    The 45 GB regression: a 588 s segment sampled at ``ANCHOR_STEP_S`` = 1.0
+    handed ``refine_segment_rig`` ~589 4K frames, which needs at most ~48 well
+    spread ones. The step must widen with the segment exactly as
+    ``ensure_court_track`` does, so the anchor pool stays capped at 49 frames.
+    """
+    video = _prepare(tmp_path)
+    cache = tmp_path / "cache"
+    out = tmp_path / "out"
+    long_end_s = 588.0
+    monkeypatch.setenv("S3_STUB_PLAN", json.dumps(_two_person_plan()))
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "tests"))
+
+    module = _load_export_module()
+    rig = _track_rig()
+    pose_init = _track_pose(0.0)
+    anchors = [_track_pose(0.0), _track_pose(DURATION_S)]
+
+    from tennis_analytics.court.bundle import RigSegment
+
+    monkeypatch.setattr(module, "build_initializer", lambda mode: object())
+    monkeypatch.setattr(
+        module,
+        "discover_rig_segments",
+        lambda video_, initializer: [RigSegment(0, 0.0, long_end_s, 1.0, (rig, pose_init))],
+    )
+
+    window_steps: list[float] = []
+    anchor_counts: list[int] = []
+
+    def fake_window(path, *, start_s, stop_s, step_s):
+        # The same grid iter_frames_window walks, on a video long enough to
+        # cover the whole requested window.
+        window_steps.append(float(step_s))
+        k_min = math.ceil((start_s - 1e-9) / step_s)
+        k_max = math.floor((stop_s + 1e-9) / step_s)
+        return iter(
+            [
+                (k * step_s, np.zeros((FRAME_HEIGHT, FRAME_WIDTH, 3), np.uint8))
+                for k in range(k_min, k_max + 1)
+            ]
+        )
+
+    monkeypatch.setattr(module, "iter_frames_window", fake_window)
+
+    def fake_refine(frames, rig_, pose_):
+        anchor_counts.append(len(frames))
+        return rig_, anchors
+
+    monkeypatch.setattr(module, "refine_segment_rig", fake_refine)
+
+    def fake_streaming(source, rig_, anchor_poses, **kwargs):
+        return [_track_pose(t) for t, _frame, _bboxes in source]
+
+    monkeypatch.setattr(module, "track_segment_rotations_streaming", fake_streaming)
+
+    code = module.main(
+        [
+            "--video",
+            str(video),
+            "--backend",
+            "s3_stub",
+            "--backend-module",
+            STUB_MODULE,
+            "--out",
+            str(out),
+            "--cache-dir",
+            str(cache),
+            "--court-mode",
+            "one_pass",
+        ]
+    )
+    assert code == 0
+
+    assert window_steps == [pytest.approx(long_end_s / 48.0)]
+    assert anchor_counts == [49]

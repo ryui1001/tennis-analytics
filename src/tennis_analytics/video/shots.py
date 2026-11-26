@@ -1,4 +1,8 @@
-"""Detect static-camera shots in a fixed-rig video with four safeguards.
+"""Deprecated by tennis_analytics.court.trajectory (S1 v2).
+
+The static-shot gate dropped any rally where the camera moved at all, so the
+continuous rig tracker replaced it; this module is kept only so the existing
+tests keep guarding the old behaviour.
 
 Frames are decoded sequentially within a window, sampled every
 ``sample_interval_s``, and consecutive pairs are

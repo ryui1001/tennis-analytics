@@ -172,6 +172,27 @@ def test_cluster_records_total_segment_length() -> None:
     assert np.isclose(lines[0].weight, 60.0)
 
 
+def test_cluster_collinear_survives_a_canonical_normal_flip() -> None:
+    """A canonical flip must not leave the running sums pointing the other way.
+
+    Hough returns segment endpoints in an arbitrary order, so pieces of one
+    line can carry opposite normals. When _canonical flips the group's normal
+    and offset, normal_sum and offset_sum must flip with them; otherwise the
+    next segment cancels normal_sum to zero and the cluster raises
+    ValueError("line has no direction").
+    """
+    segs = [
+        Segment(np.array([0.0, 0.0]), np.array([-20.0, -2e-10])),
+        Segment(np.array([0.0, 0.0]), np.array([20.0, -2e-10])),
+        Segment(np.array([0.0, 0.0]), np.array([40.0, -4e-10])),
+    ]
+    lines = cluster_collinear(segs)
+    assert len(lines) == 1
+    assert np.allclose(lines[0].normal, (0.0, 1.0))
+    assert np.isclose(lines[0].offset, 0.0)
+    assert np.isclose(lines[0].weight, 80.0)
+
+
 def test_line_intersection_of_crossing_lines() -> None:
     horizontal = InfiniteLine(np.array([0.0, 1.0]), -20.0)
     vertical = InfiniteLine(np.array([1.0, 0.0]), -10.0)

@@ -14,7 +14,19 @@ from collections.abc import Callable
 import numpy as np
 
 from tennis_analytics.court.calibration import Calibration
-from tennis_analytics.court.homography import court_to_image, image_to_court
+from tennis_analytics.court.homography import court_to_image, image_to_court, undistort_points
+from tennis_analytics.court.rig import (
+    MIN_CAMERA_DEPTH_M,
+    FrameCameraPose,
+    SegmentRig,
+    intrinsic_matrix,
+    rodrigues_to_matrix,
+)
+
+# The height range a standing adult player can have: outside it the head pixel
+# does not belong to an upright person at that foot, and the answer is no estimate.
+STATURE_MIN_M = 1.20
+STATURE_MAX_M = 2.15
 
 
 def to_court_meters(cal: Calibration, pts_px: np.ndarray) -> np.ndarray:
@@ -48,3 +60,48 @@ def _convert(points: np.ndarray, forward: Callable[[np.ndarray], np.ndarray]) ->
         pts = pts.reshape(1, 2)
     result = forward(pts)
     return result[0] if single else result
+
+
+def estimate_stature_3d_m(
+    foot_xy_m: tuple[float, float],
+    top_uv_px: tuple[float, float],
+    rig: SegmentRig,
+    pose: FrameCameraPose,
+) -> float | None:
+    """Return the standing height in metres that puts a head at ``top_uv_px``.
+
+    Perspective is the whole reason this needs the rig: the same head pixel
+    means a child over the near baseline and an adult over the far one. Given
+    the foot on the ground, the body is the vertical line through it, and the
+    height is read off in closed form. Writing the head as ``P(h) = foot + h
+    e_z``, its camera coordinates are ``a + h b`` with ``a = R (foot - C)`` and
+    ``b = R e_z``, so ``v(h) = cy + fy (a_y + h b_y) / (a_z + h b_z)`` is a
+    ratio of two linear functions of ``h`` and inverts in one step.
+
+    ``None`` means the head pixel cannot be an upright person at that foot:
+    the foot is behind the camera, the pixel is not finite, or the height it
+    implies falls outside :data:`STATURE_MIN_M`..:data:`STATURE_MAX_M`.
+    """
+    top = np.asarray(top_uv_px, dtype=float).reshape(2)
+    if not np.isfinite(top).all():
+        return None
+    ideal = undistort_points(top.reshape(1, 2), rig.k1, tuple(rig.image_shape))[0]
+
+    R = rodrigues_to_matrix(pose.rotvec_rad)
+    camera = np.asarray(rig.camera_pos_m, dtype=float)
+    foot = np.array([float(foot_xy_m[0]), float(foot_xy_m[1]), 0.0])
+    foot_in_camera = R @ (foot - camera)
+    if foot_in_camera[2] <= MIN_CAMERA_DEPTH_M:
+        return None
+
+    K = intrinsic_matrix(rig, pose)
+    focal_y, centre_y = float(K[1, 1]), float(K[1, 2])
+    up_in_camera = R[:, 2]
+    delta_v = float(ideal[1]) - centre_y
+    denominator = delta_v * up_in_camera[2] - focal_y * up_in_camera[1]
+    if abs(denominator) < 1e-12:
+        return None
+    height = (focal_y * foot_in_camera[1] - delta_v * foot_in_camera[2]) / denominator
+    if not np.isfinite(height) or not STATURE_MIN_M <= height <= STATURE_MAX_M:
+        return None
+    return float(height)

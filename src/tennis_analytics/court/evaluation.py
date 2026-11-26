@@ -2,6 +2,8 @@
 
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from itertools import pairwise
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -15,12 +17,15 @@ from tennis_analytics.court.calibration import (
 )
 from tennis_analytics.court.geometry import (
     COURT_CORNERS_M,
+    HALF_LENGTH_M,
     MARKING_SAMPLES,
     MIN_SAMPLES_INSIDE,
     court_markings,
     sample_segment,
 )
 from tennis_analytics.court.homography import court_to_image
+from tennis_analytics.court.rig import POSE_ABSENT, focal_at, pose_to_calibration, project_points_3d
+from tennis_analytics.court.track_io import CourtTrack
 
 MARKING_EVIDENCE_SAMPLES = MARKING_SAMPLES
 MIN_MARKING_SAMPLES = MIN_SAMPLES_INSIDE
@@ -338,3 +343,82 @@ _VERDICT_CHECKS: tuple[tuple[str, Callable[[dict], str]], ...] = (
     ("negative_false_successes", _negative_false_successes_verdict),
     ("corner_drift", _corner_drift_verdict),
 )
+
+
+def evaluate_court_track(
+    track: CourtTrack,
+    annotations: Sequence[CornerAnnotation],
+    *,
+    video: str | Path | None = None,
+    negatives: Sequence[float] = (),
+) -> dict:
+    """Score a continuous CourtTrack: coverage, corner error, jitter, jumps.
+
+    ``locked_or_coasting_rate`` is the share of tracked samples the rig could
+    actually see the court in. ``far_baseline_jitter_median_m`` is the median
+    far-baseline corner displacement between consecutive visible samples,
+    converted to metres at the far baseline's depth - the tripod-stability
+    number the per-shot chain could never produce. ``max_corner_step_jump_px``
+    is the largest single-step corner movement; steps are never taken across
+    segments, where a different rig legitimately looks elsewhere. Annotation
+    and negative-frame scoring follow the same rules as
+    :func:`evaluate_calibration`, but against the interpolated pose at the
+    annotation's own time instead of the shot's representative matrix.
+    """
+    video_name = Path(video).name if video is not None else track.video
+
+    all_poses = [pose for segment in track.segments for pose in segment.poses]
+    visible_count = sum(1 for pose in all_poses if pose.state != POSE_ABSENT)
+    locked_rate = visible_count / len(all_poses) if all_poses else 0.0
+
+    corner_errors: list[float] = []
+    for annotation in annotations:
+        if annotation.video != video_name:
+            continue
+        cal = track.calibration_at(annotation.frame_time_s)
+        if cal is None:
+            continue
+        predicted = court_to_image(cal.H, COURT_CORNERS_M, k1=cal.k1, image_shape=cal.image_shape)
+        actual = np.asarray(annotation.corners_px, dtype=float)
+        corner_errors.append(float(np.median(np.linalg.norm(predicted - actual, axis=1))))
+
+    negative_frames = 0
+    false_success_on_negative = 0
+    for t_s in negatives:
+        negative_frames += 1
+        cal = track.calibration_at(float(t_s))
+        if cal is not None and cal.confidence == CONFIDENCE_HIGH:
+            false_success_on_negative += 1
+
+    jitter_samples_m: list[float] = []
+    max_jump_px: float | None = None
+    for segment in track.segments:
+        visible = [pose for pose in segment.poses if pose.state != POSE_ABSENT]
+        for first, second in pairwise(visible):
+            cal_first = pose_to_calibration(segment.rig, first)
+            cal_second = pose_to_calibration(segment.rig, second)
+            points_first = court_to_image(
+                cal_first.H, COURT_CORNERS_M, k1=cal_first.k1, image_shape=cal_first.image_shape
+            )
+            points_second = court_to_image(
+                cal_second.H, COURT_CORNERS_M, k1=cal_second.k1, image_shape=cal_second.image_shape
+            )
+            step_px = np.linalg.norm(points_second - points_first, axis=1)
+            jump = float(step_px.max())
+            max_jump_px = jump if max_jump_px is None else max(max_jump_px, jump)
+            _, depths = project_points_3d(np.array([0.0, HALF_LENGTH_M, 0.0]), segment.rig, first)
+            metres_per_px = float(depths[0]) / focal_at(segment.rig, first)
+            jitter_samples_m.append(float(np.median(step_px[2:4])) * metres_per_px)
+
+    return {
+        "poses": len(all_poses),
+        "segments": len(track.segments),
+        "locked_or_coasting_rate": locked_rate,
+        "median_corner_error_px": float(np.median(corner_errors)) if corner_errors else None,
+        "negative_frames": negative_frames,
+        "false_success_on_negative": false_success_on_negative,
+        "far_baseline_jitter_median_m": (
+            float(np.median(jitter_samples_m)) if jitter_samples_m else None
+        ),
+        "max_corner_step_jump_px": max_jump_px,
+    }

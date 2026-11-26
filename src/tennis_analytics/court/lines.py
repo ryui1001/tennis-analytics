@@ -272,7 +272,18 @@ def cluster_collinear(
             continue
         group, sign, offset = match
         group.weight += weight
-        group.normal_sum = group.normal_sum + sign * line.normal * weight
+        candidate_sum = group.normal_sum + sign * line.normal * weight
+        if np.isclose(np.linalg.norm(candidate_sum), 0.0):
+            # The incoming segment cancels the accumulator to zero, which
+            # means the group's canonical normal already points the other
+            # way: flip the running sums so they stay aligned with it and
+            # the norm guard inside _canonical never trips. Flipping on
+            # every canonical flip instead would reweight ordinary merges
+            # and change the solver's golden fits.
+            group.normal_sum = -group.normal_sum
+            group.offset_sum = -group.offset_sum
+            candidate_sum = group.normal_sum + sign * line.normal * weight
+        group.normal_sum = candidate_sum
         group.offset_sum += offset * weight
         normal, canonical_offset = _canonical(
             group.normal_sum, group.offset_sum / group.weight
